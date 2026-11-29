@@ -124,6 +124,7 @@ function factTokens(fact: string): FactTokens {
  */
 function containsFigure(haystack: string, figure: string): boolean {
   const escaped = figure.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // nosemgrep internal offline CLI/benchmark script, not exposed to external user input
   return new RegExp(`(?<![\\d,])${escaped}(?![\\d,])`).test(haystack);
 }
 

@@ -40,7 +40,7 @@ export interface GapDetectionInput {
 }
 
 /** WhatsApp wraps RTL runs in bidi controls; they must not defeat a match. */
-const BIDI_CONTROLS = /[‎‏‪-‮]/g;
+const BIDI_CONTROLS = /[\u200e\u200f\u202a-\u202e]/g;
 
 /**
  * Collapses whitespace and strips bidi marks before comparison.

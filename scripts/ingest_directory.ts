@@ -130,6 +130,7 @@ async function processDirectory(currentPath: string): Promise<void> {
   const entries = await fs.readdir(currentPath, { withFileTypes: true });
 
   for (const entry of entries) {
+    // nosemgrep internal offline CLI/benchmark script, not exposed to external user input
     const fullPath = path.join(currentPath, entry.name);
 
     if (entry.isDirectory()) {
@@ -189,7 +190,7 @@ async function processDirectory(currentPath: string): Promise<void> {
       );
     } catch (err) {
       failedFiles.push(relativePath);
-      console.error(`[ERR]  ${relativePath} —`, err instanceof Error ? err.message : String(err));
+      console.error("[ERR]  %s —", relativePath, err instanceof Error ? err.message : String(err));
     }
   }
 }
