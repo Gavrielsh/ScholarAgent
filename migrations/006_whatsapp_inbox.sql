@@ -28,10 +28,16 @@
 -- even when the caller is the migrator.
 --
 -- Flood guard (BEFORE INSERT, SECURITY DEFINER so the count is global rather
--- than the caller's RLS view):
---   20 rows / 10 minutes for every sender, including registered users.
+-- than the caller's RLS view). Caps live in whatsapp_inbox_limits, which the
+-- app role cannot update — a session GUC would let the caller raise its own
+-- cap. Defaults:
+--   20 rows / 10 minutes for senders absent from users.
+--   120 rows / 10 minutes for senders present in users.
 --   300 rows / 1 minute globally, but only for senders absent from users.
 --   A registered sender is never rejected by the global cap.
+-- The advisory lock is intentional. Two concurrent inserts must not both
+-- observe 119 and both commit. Inserts therefore run one at a time for the
+-- length of the insert transaction.
 -- =============================================================================
 
 SET ROLE scholaragent_migrator;
@@ -168,6 +174,27 @@ CREATE TRIGGER whatsapp_inbox_guard
 -- and never trip the global cap).
 -- =============================================================================
 
+-- Operator knob for the caps. Owned by the migrator. scholaragent_app and
+-- scholaragent_runtime have no privileges: 001's default privileges would
+-- otherwise grant the app role full DML, and a caller must not raise its cap.
+CREATE TABLE IF NOT EXISTS whatsapp_inbox_limits (
+  singleton            boolean PRIMARY KEY DEFAULT true
+                         CONSTRAINT whatsapp_inbox_limits_singleton_check
+                         CHECK (singleton),
+  unknown_per_10m      integer NOT NULL DEFAULT 20
+                         CONSTRAINT whatsapp_inbox_limits_unknown_check
+                         CHECK (unknown_per_10m BETWEEN 1 AND 1000),
+  registered_per_10m   integer NOT NULL DEFAULT 120
+                         CONSTRAINT whatsapp_inbox_limits_registered_check
+                         CHECK (registered_per_10m BETWEEN 1 AND 10000),
+  CONSTRAINT whatsapp_inbox_limits_registered_above_unknown
+    CHECK (registered_per_10m >= unknown_per_10m)
+);
+
+INSERT INTO whatsapp_inbox_limits (singleton)
+VALUES (true)
+ON CONFLICT (singleton) DO NOTHING;
+
 CREATE OR REPLACE FUNCTION whatsapp_inbox_flood()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -178,8 +205,18 @@ DECLARE
   sender_count integer;
   global_count integer;
   registered boolean;
+  unknown_cap integer := 20;
+  registered_cap integer := 120;
 BEGIN
+  -- Transaction-scoped. Serialises the count and the insert that follows.
   PERFORM pg_advisory_xact_lock(hashtext('whatsapp_inbox_flood')::bigint);
+
+  SELECT unknown_per_10m, registered_per_10m
+    INTO unknown_cap, registered_cap
+    FROM whatsapp_inbox_limits
+   WHERE singleton;
+  unknown_cap := COALESCE(unknown_cap, 20);
+  registered_cap := COALESCE(registered_cap, 120);
 
   SELECT EXISTS (
     SELECT 1 FROM users WHERE phone_number = NEW.sender_id
@@ -190,15 +227,21 @@ BEGIN
    WHERE sender_id = NEW.sender_id
      AND created_at > now() - interval '10 minutes';
 
-  IF sender_count >= 20 THEN
-    RAISE EXCEPTION 'inbox_sender_flood'
-      USING ERRCODE = 'SAF01';
+  -- Registered senders are not subject to the global cap, and their per-sender
+  -- cap is higher: a distressed person sending many short messages must not be
+  -- dropped at 20. SAF04 is the over-cap signal the webhook acknowledges.
+  -- Unknown senders stay at the low cap (SAF01) and then the global cap.
+  IF registered THEN
+    IF sender_count >= registered_cap THEN
+      RAISE EXCEPTION 'inbox_sender_flood'
+        USING ERRCODE = 'SAF04';
+    END IF;
+    RETURN NEW;
   END IF;
 
-  -- Registered senders are not subject to the global cap. A burst of unknown
-  -- numbers must not stop a volunteer who is already in the directory.
-  IF registered THEN
-    RETURN NEW;
+  IF sender_count >= unknown_cap THEN
+    RAISE EXCEPTION 'inbox_sender_flood'
+      USING ERRCODE = 'SAF01';
   END IF;
 
   SELECT count(*) INTO global_count
@@ -330,6 +373,8 @@ REVOKE ALL ON TABLE whatsapp_inbox FROM scholaragent_app, scholaragent_runtime;
 GRANT SELECT, INSERT, UPDATE ON TABLE whatsapp_inbox TO scholaragent_app;
 REVOKE DELETE ON TABLE whatsapp_inbox FROM scholaragent_app;
 
+REVOKE ALL ON TABLE whatsapp_inbox_limits FROM PUBLIC, scholaragent_app, scholaragent_runtime;
+
 REVOKE ALL ON FUNCTION reclaim_stale_inbox() FROM scholaragent_app;
 REVOKE ALL ON FUNCTION release_inbox_lease(text) FROM scholaragent_app;
 REVOKE ALL ON FUNCTION purge_whatsapp_inbox() FROM scholaragent_app;
@@ -411,6 +456,21 @@ BEGIN
     SELECT 1 FROM pg_constraint WHERE conname = 'whatsapp_inbox_last_error_check'
   ) THEN
     RAISE EXCEPTION 'whatsapp_inbox last_error check is missing.';
+  END IF;
+
+  IF has_table_privilege('scholaragent_app', 'whatsapp_inbox_limits', 'SELECT')
+     OR has_table_privilege('scholaragent_app', 'whatsapp_inbox_limits', 'INSERT')
+     OR has_table_privilege('scholaragent_app', 'whatsapp_inbox_limits', 'UPDATE')
+     OR has_table_privilege('scholaragent_app', 'whatsapp_inbox_limits', 'DELETE')
+     OR has_table_privilege('scholaragent_runtime', 'whatsapp_inbox_limits', 'SELECT')
+     OR has_table_privilege('scholaragent_runtime', 'whatsapp_inbox_limits', 'UPDATE') THEN
+    RAISE EXCEPTION 'app and runtime must not read or write whatsapp_inbox_limits.';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM whatsapp_inbox_limits WHERE singleton AND registered_per_10m >= unknown_per_10m
+  ) THEN
+    RAISE EXCEPTION 'whatsapp_inbox_limits is missing its default row.';
   END IF;
 END
 $$;

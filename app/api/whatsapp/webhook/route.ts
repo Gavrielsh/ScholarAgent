@@ -21,6 +21,7 @@ import {
   INBOX_GLOBAL_FLOOD_WINDOW_MS,
   insertInboxMessage,
   noteGlobalInboxFlood,
+  noteRegisteredFloodAck,
 } from "@/lib/domain/whatsapp/inbox";
 import { enqueueWhatsAppIncomingMessage } from "@/lib/domain/whatsapp/worker";
 import {
@@ -42,6 +43,9 @@ import type { WhatsAppWebhookPayload } from "@/lib/domain/whatsapp/types";
 export const runtime = "nodejs";
 
 const DOCUMENT_RECEIPT_MESSAGE = "המסמך התקבל ונכנס לתור עיבוד.";
+
+/** One short notice when a registered sender is over the high inbox cap. Not a claim that the extra messages were stored. */
+const REGISTERED_FLOOD_ACK = "ההודעה התקבלה, נטפל בה בהקדם";
 
 /**
  * Budget for the receipt send, well inside Meta's webhook patience.
@@ -81,6 +85,38 @@ function ack(): Response {
  * Postgres round trip and runs in the worker. An unauthorised sender therefore
  * gets this confirmation and then the permission error.
  */
+/**
+ * One acknowledgment for a registered sender over the high cap. Fired, not
+ * awaited. Awaiting sendWhatsAppTextMessage can take tens of seconds of
+ * retries, and Meta would redeliver the webhook. The abort signal bounds the
+ * attempt; every path resolves, so the floating promise cannot reject.
+ */
+async function sendRegisteredFloodAck(to: string): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), RECEIPT_TIMEOUT_MS);
+
+  try {
+    await sendWhatsAppTextMessage({
+      to,
+      body: REGISTERED_FLOOD_ACK,
+      signal: controller.signal,
+    });
+    logInfo(
+      "inbox_sender_flood_ack_sent",
+      "Registered sender over the inbox cap was acknowledged.",
+      { senderId: redactPhone(to) }
+    );
+  } catch (err) {
+    logWarn(
+      "inbox_sender_flood_ack_failed",
+      err instanceof Error ? err.message : String(err),
+      { senderId: redactPhone(to), timeoutMs: RECEIPT_TIMEOUT_MS }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function sendQueuedReceipt(to: string, messageId: string | null): Promise<void> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), RECEIPT_TIMEOUT_MS);
@@ -271,6 +307,14 @@ export async function POST(request: NextRequest): Promise<Response> {
             "Global inbox cap exceeded. Unknown senders are dropped until the window passes. Registered senders are not subject to this cap.",
             { windowMs: INBOX_GLOBAL_FLOOD_WINDOW_MS }
           );
+        }
+      } else if (err.scope === "registered") {
+        logWarn("inbox_sender_flood", "Registered sender exceeded the inbox rate cap.", {
+          senderId: redactPhone(senderId),
+          kind: delivery.kind,
+        });
+        if (noteRegisteredFloodAck(senderId, Date.now())) {
+          void sendRegisteredFloodAck(senderId);
         }
       } else {
         logWarn("inbox_sender_flood", "Sender exceeded the inbox rate cap.", {

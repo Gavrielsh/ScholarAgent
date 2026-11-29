@@ -15,6 +15,8 @@ import type {
 } from "@/lib/domain/whatsapp/types";
 
 export const INBOX_GLOBAL_FLOOD_WINDOW_MS = 60_000;
+/** Matches the SQL window in whatsapp_inbox_flood(). One acknowledgment per sender per window. */
+export const INBOX_REGISTERED_FLOOD_WINDOW_MS = 10 * 60 * 1000;
 
 const FILENAME_MAX_CHARS = 512;
 const LAST_ERROR_RE = /^[a-z0-9_]{1,64}$/;
@@ -43,9 +45,9 @@ export class InboxPayloadError extends Error {
 }
 
 export class InboxFloodError extends Error {
-  readonly scope: "sender" | "global";
+  readonly scope: "sender" | "registered" | "global";
 
-  constructor(scope: "sender" | "global") {
+  constructor(scope: "sender" | "registered" | "global") {
     super(scope === "global" ? "inbox_global_flood" : "inbox_sender_flood");
     this.name = "InboxFloodError";
     this.scope = scope;
@@ -138,6 +140,31 @@ export function resetGlobalInboxFloodLogForTests(): void {
   lastGlobalFloodLogAt = Number.NEGATIVE_INFINITY;
 }
 
+/**
+ * Whether this process should send the one Hebrew acknowledgment for a
+ * registered sender who is over the high cap. Further messages in the window
+ * are still rejected and logged; they do not send again.
+ */
+const registeredFloodAckAt = new Map<string, number>();
+
+export function noteRegisteredFloodAck(
+  senderId: string,
+  nowMs: number,
+  windowMs = INBOX_REGISTERED_FLOOD_WINDOW_MS
+): boolean {
+  for (const [sender, at] of registeredFloodAckAt) {
+    if (nowMs - at >= windowMs) registeredFloodAckAt.delete(sender);
+  }
+  const previous = registeredFloodAckAt.get(senderId);
+  if (previous !== undefined && nowMs - previous < windowMs) return false;
+  registeredFloodAckAt.set(senderId, nowMs);
+  return true;
+}
+
+export function resetRegisteredFloodAckForTests(): void {
+  registeredFloodAckAt.clear();
+}
+
 export async function insertInboxMessage(input: {
   messageId: string;
   senderId: string;
@@ -157,6 +184,7 @@ export async function insertInboxMessage(input: {
   } catch (err) {
     const code = postgresCode(err);
     if (code === "SAF01") throw new InboxFloodError("sender");
+    if (code === "SAF04") throw new InboxFloodError("registered");
     if (code === "SAF02") throw new InboxFloodError("global");
     throw err;
   }

@@ -27,6 +27,7 @@ import {
   claimInboxMessage,
   insertInboxMessage,
   reclaimStaleInbox,
+  resetRegisteredFloodAckForTests,
   runInboxJob,
   type InboxJobRef,
 } from "@/lib/domain/whatsapp/inbox";
@@ -93,7 +94,7 @@ async function inboxStatus(messageId: string): Promise<{
   });
 }
 
-function webhookBody(messageId: string, text: string): string {
+function webhookBody(messageId: string, text: string, sender = SENDER): string {
   return JSON.stringify({
     entry: [
       {
@@ -102,7 +103,7 @@ function webhookBody(messageId: string, text: string): string {
             value: {
               messages: [
                 {
-                  from: SENDER,
+                  from: sender,
                   id: messageId,
                   type: "text",
                   text: { body: text },
@@ -130,9 +131,77 @@ function signedRequest(rawBody: string): NextRequest {
   });
 }
 
-async function postWebhook(messageId: string, text: string): Promise<number> {
-  const response = await POST(signedRequest(webhookBody(messageId, text)));
+async function postWebhook(messageId: string, text: string, sender = SENDER): Promise<number> {
+  const response = await POST(signedRequest(webhookBody(messageId, text, sender)));
   return response.status;
+}
+
+function graphUrl(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.toString();
+  return input.url;
+}
+
+async function registeredCapAck(): Promise<void> {
+  console.log(chalk.bold("\n  Registered sender over the high cap\n"));
+  const sender = `+1555120${RUN}`;
+  const originalFetch = globalThis.fetch;
+  const graph = { calls: 0 };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = graphUrl(input);
+    if (url.includes("graph.facebook.com") || url.includes("/messages")) {
+      graph.calls += 1;
+      return new Response(JSON.stringify({ messages: [{ id: "wamid.OUT" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    await check("a registered sender above 120 gets exactly one acknowledgment", async () => {
+      resetRegisteredFloodAckForTests();
+      await withServiceClient(async (client) => {
+        await client.query(
+          `INSERT INTO users (phone_number, display_name, permission_level)
+           VALUES ($1, 'inbox cap', 3)`,
+          [sender]
+        );
+        await client.query(
+          `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+           SELECT 'wamid.inbox.${RUN}.cap.' || i, $1, 'chat', '{"messageBody":"cap"}'::jsonb
+             FROM generate_series(1, 120) AS i`,
+          [sender]
+        );
+      });
+      const first = await postWebhook(`wamid.inbox.${RUN}.cap.over.1`, "still here", sender);
+      for (let attempt = 0; attempt < 50 && graph.calls < 1; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const second = await postWebhook(`wamid.inbox.${RUN}.cap.over.2`, "and again", sender);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert(first === 200 && second === 200, `statuses ${first} ${second}`);
+      assert(graph.calls === 1, `Graph calls: ${graph.calls}`);
+      const extra = await withServiceClient(async (client) => {
+        const result = await client.query<{ count: string }>(
+          `SELECT count(*)::text AS count
+             FROM whatsapp_inbox
+            WHERE sender_id = $1
+              AND message_id LIKE $2`,
+          [sender, `wamid.inbox.${RUN}.cap.over.%`]
+        );
+        return Number(result.rows[0]?.count ?? 0);
+      });
+      assert(extra === 0, `stored ${extra} rows past the cap`);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    await withServiceClient(async (client) => {
+      await client.query(`DELETE FROM whatsapp_inbox WHERE sender_id = $1`, [sender]);
+      await client.query(`DELETE FROM users WHERE phone_number = $1`, [sender]);
+    }).catch(() => undefined);
+  }
 }
 
 async function duplicateDelivery(): Promise<void> {
@@ -357,6 +426,7 @@ async function main(): Promise<void> {
     await duplicateDelivery();
     await crashBeforeEnqueue();
     await killedWorker();
+    await registeredCapAck();
     await redisDown();
     await postgresDown();
   } finally {

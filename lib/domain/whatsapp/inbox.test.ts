@@ -2,7 +2,9 @@ import {
   chatInboxPayload,
   documentInboxPayload,
   noteGlobalInboxFlood,
+  noteRegisteredFloodAck,
   resetGlobalInboxFloodLogForTests,
+  resetRegisteredFloodAckForTests,
 } from "@/lib/domain/whatsapp/inbox";
 
 const SENDER = "+15550000001";
@@ -18,6 +20,22 @@ describe("noteGlobalInboxFlood", () => {
     expect(noteGlobalInboxFlood(60_999)).toBe(false);
     expect(noteGlobalInboxFlood(61_000)).toBe(true);
     expect(noteGlobalInboxFlood(61_001)).toBe(false);
+  });
+});
+
+describe("noteRegisteredFloodAck", () => {
+  const windowMs = 10 * 60 * 1000;
+
+  beforeEach(() => {
+    resetRegisteredFloodAckForTests();
+  });
+
+  it("sends one acknowledgment per registered sender per window", () => {
+    expect(noteRegisteredFloodAck("+15550000001", 1_000, windowMs)).toBe(true);
+    expect(noteRegisteredFloodAck("+15550000001", 1_001, windowMs)).toBe(false);
+    expect(noteRegisteredFloodAck("+15550000001", windowMs, windowMs)).toBe(false);
+    expect(noteRegisteredFloodAck("+15550000002", 2_000, windowMs)).toBe(true);
+    expect(noteRegisteredFloodAck("+15550000001", 1_000 + windowMs, windowMs)).toBe(true);
   });
 });
 

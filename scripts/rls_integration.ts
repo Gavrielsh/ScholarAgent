@@ -193,6 +193,12 @@ async function cleanup(): Promise<void> {
            OR sender_id LIKE $3`,
       [`rlsit${RUN}%`, allPhones, `+1998${RUN}%`]
     );
+    await client.query(
+      `DELETE FROM whatsapp_inbox
+        WHERE sender_id = $1 OR sender_id = $2 OR message_id LIKE $3`,
+      [`155${RUN}9`, `+1997${RUN}01`, `rlsit${RUN}-reg-%`]
+    );
+    await client.query(`DELETE FROM users WHERE phone_number = $1`, [`155${RUN}9`]);
   });
 }
 
@@ -1072,29 +1078,66 @@ async function whatsappInbox(): Promise<void> {
     assert(removedAgain === 0, `second purge removed ${removedAgain} rows`);
   });
 
-  await check("per-sender flood cap still applies to a registered user", async () => {
-    const existing = await withServiceClient(async (client) => {
+  const capPhone = `155${RUN}9`;
+  const unknownCapPhone = `+1997${RUN}01`;
+  await withServiceClient((client) =>
+    client.query(
+      `INSERT INTO users (phone_number, display_name, permission_level)
+       VALUES ($1, 'inbox cap', 3)
+       ON CONFLICT (phone_number) DO NOTHING`,
+      [capPhone]
+    )
+  );
+
+  await check("registered sender is accepted from 21 through 120", async () => {
+    await withServiceClient((client) =>
+      client.query(
+        `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+         SELECT 'rlsit${RUN}-reg-' || i, $1, 'chat', '{"messageBody":"cap"}'::jsonb
+           FROM generate_series(1, 20) AS i`,
+        [capPhone]
+      )
+    );
+    await insertInbox(capPhone, `rlsit${RUN}-reg-21`);
+    const at21 = await inboxRow(`rlsit${RUN}-reg-21`);
+    assert(at21?.status === "received", "registered sender was dropped at 21");
+    await withServiceClient((client) =>
+      client.query(
+        `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+         SELECT 'rlsit${RUN}-reg-b-' || i, $1, 'chat', '{"messageBody":"cap"}'::jsonb
+           FROM generate_series(1, 99) AS i`,
+        [capPhone]
+      )
+    );
+    const filled = await withServiceClient(async (client) => {
       const result = await client.query<{ count: string }>(
         `SELECT count(*)::text AS count
            FROM whatsapp_inbox
           WHERE sender_id = $1
             AND created_at > now() - interval '10 minutes'`,
-        [phones.l3]
+        [capPhone]
       );
       return Number(result.rows[0]?.count ?? 0);
     });
-    const need = Math.max(0, 20 - existing);
-    if (need > 0) {
-      await withServiceClient((client) =>
-        client.query(
-          `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
-           SELECT 'rlsit${RUN}-cap-' || i, $1, 'chat', '{"messageBody":"cap"}'::jsonb
-             FROM generate_series(1, $2::int) AS i`,
-          [phones.l3, need]
-        )
-      );
-    }
-    await expectSqlState("SAF01", () => insertInbox(phones.l3, `rlsit${RUN}-cap-over`));
+    assert(filled === 120, `expected 120 rows before the high cap, have ${filled}`);
+  });
+
+  await check("registered sender above 120 is rejected", async () => {
+    await expectSqlState("SAF04", () => insertInbox(capPhone, `rlsit${RUN}-reg-over`));
+    assert((await inboxRow(`rlsit${RUN}-reg-over`)) === null, "row was stored past the high cap");
+  });
+
+  await check("unknown sender is capped at 20", async () => {
+    await withServiceClient((client) =>
+      client.query(
+        `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+         SELECT 'rlsit${RUN}-unk-' || i, $1, 'chat', '{"messageBody":"cap"}'::jsonb
+           FROM generate_series(1, 20) AS i`,
+        [unknownCapPhone]
+      )
+    );
+    await expectSqlState("SAF01", () => insertInbox(unknownCapPhone, `rlsit${RUN}-unk-over`));
+    assert((await inboxRow(`rlsit${RUN}-unk-over`)) === null, "unknown sender stored a 21st row");
   });
 
   await check("global flood cap does not block a sender who is already in users", async () => {

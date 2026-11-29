@@ -255,6 +255,13 @@ seconds. The order is fixed:
 3. Insert one `whatsapp_inbox` row (`received`). That unique `message_id` is the
    accept record. Postgres down → 503. A duplicate or a flood cap → 200.
    The BullMQ job carries `{ messageId, senderId, kind }` only.
+   Unknown senders are capped at 20 rows / 10 minutes (`SAF01`, silent 200).
+   Registered senders (a row in `users`) are capped at 120 / 10 minutes
+   (`whatsapp_inbox_limits`, migrator-owned). Past that cap the insert is
+   rejected (`SAF04`) and the route sends one Hebrew acknowledgment per
+   sender per 10 minutes, fired and not awaited, aborted at
+   `WHATSAPP_WEBHOOK_RECEIPT_TIMEOUT_MS`. The global 300 / minute cap still
+   applies only to senders absent from `users`.
 4. Enqueue. Failure or a 2s timeout still ACKs: the row stays `received` and the
    sweeper in `scripts/whatsapp_worker.ts` re-enqueues it. Redis down is no
    longer a 503.
@@ -291,9 +298,10 @@ first and the permission error second. The worker's inbox lease, not a Redis
 `reclaim_stale_inbox` and `purge_whatsapp_inbox` are migrator-owned definer
 functions; `scholaragent_app` cannot execute them.
 
-Two deliberate non-200s: Redis unavailable at claim time, and enqueue failure
-(which also releases the claim). Both return 503 so Meta's redelivery acts as
-the durability mechanism. Do not "fix" these into 200s.
+Postgres down on the inbox insert is the 503. Enqueue failure or a flood cap
+ACKs 200: the row is either durable for the sweeper, or the insert was
+rejected on purpose and a redelivery would not help. Do not turn those into
+503s.
 
 ---
 
