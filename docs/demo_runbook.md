@@ -14,8 +14,9 @@ Companion documents:
 
 ```sh
 docker compose up -d                              # postgres + redis
-npm run migrate                                   # creates scholaragent_app; self-check must pass
-npm test                                          # expect: 271 passed, 21 suites
+npm run migrate                                   # creates the three identities; self-check must pass
+npm test                                          # expect: 285 passed, 23 suites
+npm run test:rls                                  # multi-table RLS matrix against live Postgres
 npm run ingest -- --base local_data/eval_corpus   # 15 docs across L0/L1/L2
 npm run eval:seed                                 # MUST exit 0 — see below
 ```
@@ -29,14 +30,16 @@ a 0% leakage result would be a test that cannot fail.
 Confidence checks to have in your pocket:
 
 ```sh
-# The role exists and cannot bypass RLS — both columns must read f
+# Three identities. app: rolcanlogin=f, rolbypassrls=f. runtime: rolcanlogin=t, rolbypassrls=f.
+# migrator: rolcanlogin=t, rolbypassrls=t. None of them rolsuper.
 docker exec -it scholaragent-pg psql -U user -d scholaragent -c \
-  "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname='scholaragent_app';"
+  "SELECT rolname, rolsuper, rolbypassrls, rolcanlogin FROM pg_roles
+   WHERE rolname LIKE 'scholaragent_%' ORDER BY rolname;"
 
-# FORCE RLS is on for all three protected tables — both columns must read t
+# FORCE RLS is on for all four protected tables — both columns must read t
 docker exec -it scholaragent-pg psql -U user -d scholaragent -c \
   "SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class
-   WHERE relname IN ('knowledge_base','ingested_documents','chat_history');"
+   WHERE relname IN ('knowledge_base','ingested_documents','chat_history','user_memories');"
 ```
 
 **Fallback if live infrastructure misbehaves:** present from
@@ -147,24 +150,22 @@ into a deterministic one.** That sentence is the thesis.
 Have both files open in split panes before you start. Navigate by line number;
 do not scroll looking for things.
 
-### Pane 1 — `migrations/001_initial_schema.sql` (§8–§10)
+### Pane 1 — `migrations/001_extensions_and_roles.sql` + `004` + `005`
 
-| Lines | What to show | What to say |
+| File / lines | What to show | What to say |
 |---|---|---|
-| **25–36** | The "Security model (defense in depth)" header | "Two identities, separated by design. The owner/migrator may be a superuser — the Docker image makes it one — so it never serves a request. Every request runs as `scholaragent_app`." |
-| **37–38** | The section order | "Tables → role → grants → ENABLE + FORCE → policies → self-check. Dependency-safe, in one file." |
-| **290–310** | The `DO` block that creates the role | — |
-| **292–299** | `CREATE ROLE scholaragent_app NOLOGIN NOSUPERUSER NOBYPASSRLS …` | "`NOLOGIN` is deliberate. Nothing connects as this role — we only *enter* it. No new secret, no connection-string change." |
-| **300–307** | The `ALTER` on the `ELSE` branch | "Not redundant: a pre-existing role of this name carrying `BYPASSRLS` would silently disable every policy." |
-| **320–340** | `GRANT USAGE` + table/sequence grants | "RLS restricts *which rows* are visible; it does not grant table access. Without these the role is denied outright rather than filtered." |
-| **345** | `REVOKE INSERT, UPDATE, DELETE ON schema_migrations` | Least privilege — migration bookkeeping belongs to the runner. |
-| **350, 357** | `REVOKE UPDATE, DELETE ON audit_logs` · `REVOKE INSERT, UPDATE, DELETE ON users` | "The audit log is append-only for the app role, and the app role cannot grant itself a tier — the RBAC registry has no RLS, so these grants are its only control." |
-| **362–366** | `GRANT scholaragent_app TO current_user` | "`SET ROLE` requires membership. Idempotent." |
-| **407–408, 449–450, 490–491** | `ENABLE` + `FORCE ROW LEVEL SECURITY` on the three tables | The protected set: `knowledge_base`, `ingested_documents`, `chat_history`. Policies follow each pair. |
-| **523–556** | **The self-check `DO` block** | *Linger here.* |
-| **535–543** | Raises if the role holds `SUPERUSER` or `BYPASSRLS` | — |
-| **545–554** | Raises if `FORCE RLS` is off on any protected table | "The migration refuses to stamp a database that is not actually secured. `run.ts` applies each file as one transaction, so this rolls everything back." |
-| **565–566** | The self-stamp | — |
+| **001:5–16** | The three-identity header | "Three identities, separated by design. Docker's `POSTGRES_USER` is a superuser, so it never serves a request." |
+| **001:36–43** | `scholaragent_migrator LOGIN … BYPASSRLS` | "Schema owner. `BYPASSRLS` is only so the eval positive control can prove a canary exists." |
+| **001:62–70** | `scholaragent_runtime LOGIN … NOBYPASSRLS NOINHERIT` | "The app pool. `NOINHERIT` so membership in `scholaragent_app` does not leak table DML onto raw `query()`." |
+| **001:90–97** | `CREATE ROLE scholaragent_app NOLOGIN NOSUPERUSER NOBYPASSRLS …` | "`NOLOGIN` is deliberate. Nothing connects as this role — we only *enter* it. No new secret, no connection-string change." |
+| **001:116** | `GRANT scholaragent_app TO scholaragent_runtime` | "`SET LOCAL ROLE` requires membership." |
+| **001:159–197** | Role self-check `DO` block | "Refuses to stamp if any identity is mis-privileged." |
+| **004:25–35** | `ENABLE` + `FORCE` on four tables | `knowledge_base`, `ingested_documents`, `chat_history`, `user_memories`. |
+| **004:125–141** | `rls_chat_history_select` | "L2/L3 own-sender only. L1 reads L2/L3 transcripts, not L0. L0 reads all. A permission GUC with no `app.sender_id` is not an open SELECT." |
+| **004:157–166** | `rls_user_memories_select` | "Own sender, or L0. L1 cannot cross-read memories." |
+| **004:205–226** | Explicit GRANT/REVOKE | "Audit log append-only. `knowledge_gaps` INSERT without SELECT. App role cannot write `users` — registry writes stay on runtime, hierarchy inside the SQL." |
+| **004:232–298** | **The grants/FORCE self-check** | *Linger here.* "The migration refuses to stamp a database that is not actually secured." |
+| **005** | Chat/memory re-assert | Idempotent hardening of the Wave 2 SELECT policies. |
 
 ### Pane 2 — `lib/core/db.ts` (about 1,490 lines)
 
@@ -174,7 +175,7 @@ do not scroll looking for things.
 | **190–195** | `assertSqlIdentifier` | "`SET LOCAL ROLE` takes an identifier, not a value — it cannot be bound with `$1`. So the name is interpolated, and **this regex is the entire injection boundary**. That is why it is exported: it is tested directly in `lib/core/db.identifier.test.ts`." |
 | **208–221** | **`enterAppRole` — the fail-closed path** | *The single most important function in the repository.* |
 | **210** | `SET LOCAL ROLE ${assertSqlIdentifier(...)}` | One line. That is the control. |
-| **213–219** | The thrown error | "If migration 001 was never applied, we **refuse the query**. We do not fall back. Falling back would run it as superuser with every policy bypassed — the whole control, silently disabled." |
+| **213–219** | The thrown error | "If migration 001 was never applied, we **refuse the query**. We do not fall back. Falling back would run it as a privileged role with every policy bypassed — the whole control, silently disabled." |
 | **223–249** | `withRlsTransaction` | The main read path. |
 | **229** | `BEGIN` | — |
 | **230–232** | The ordering comment | — |
@@ -182,17 +183,17 @@ do not scroll looking for things.
 | **236** | `await enterAppRole(client)` | "**Then** drop privileges. Order is not stylistic." |
 | **238** | `COMMIT` | "`SET LOCAL` reverts on `COMMIT` *and* `ROLLBACK` — so one user's tier can never leak onto the next user of a pooled connection." |
 | **255–279** | `withSenderTransaction` | "Same treatment for `chat_history` via `app.sender_id` (line **262**, role switch at **266**). Without the role switch, any sender could read any sender's history." |
-| **158** | **`withServiceClient` — the escape hatch** | "One bypass exists, deliberately. Separate pool, never switches role. The evaluation harness's **positive control** needs it: proving a canary is reachable at all is what makes 0% leakage mean anything. Never reachable from a user-facing path." |
+| **158** | **`withServiceClient` — the escape hatch** | "One bypass exists, deliberately. Migrator pool, never switches role (`BYPASSRLS`). The evaluation harness's **positive control** needs it: proving a canary is reachable at all is what makes 0% leakage mean anything. Never reachable from a user-facing path." |
 | **833–845** vs **852–863** | `querySimilarDocumentsByStrategy` (→ `withRlsTransaction`) vs `querySimilarDocumentsByStrategyBypassRls` (→ `withServiceClient`) | "The secured and unsecured experiment arms, side by side. Same retrieval SQL, different transaction wrapper. That is the entire independent variable." |
 
-### Optional pane 3 — `app/api/whatsapp/webhook/route.ts` (254 lines)
+### Optional pane 3 — `app/api/whatsapp/webhook/route.ts`
 
 Only if asked about production engineering.
 
 | Lines | Point |
 |---|---|
 | **1–5** | File header: verify, claim, enqueue, ACK — nothing touching Postgres or an LLM belongs here. |
-| **138–153** | HMAC-SHA256 verified against the **raw body bytes**, before parsing. |
+| **146–177** | Stream body cap (1 MiB) first; then HMAC-SHA256 against the bounded UTF-8 bytes; then `JSON.parse`. |
 | **192–211** | Redis `SET NX` idempotency claim; Redis down → 503 so Meta redelivers (the only durability mechanism available). |
 | **236–250** | The non-blocking receipt: `void sendQueuedReceipt(...)` — fired, not awaited, because `sendWhatsAppTextMessage` retries up to 5 times over tens of seconds, and Meta redelivers anything not ACKed within seconds. |
 | **253** | The ACK. |
@@ -349,7 +350,7 @@ Three limits to state before being asked:
 | Usability cost | Answer Relevancy 81.1% → 68.7% (`A` → `C`) |
 | Re-rank cost | **+8,233 ms** P50 for +1.5 pp `Recall@3` |
 | Scale | 120 end-to-end runs · 90 retrieval observations · 30 queries · 15 docs · 600 judged pairs |
-| Test baseline | **271 tests, 21 suites, all passing** |
+| Test baseline | **285 tests, 23 suites, all passing**; live RLS: `npm run test:rls` |
 | Total canary hits across the whole experiment | 19 |
 
 ---

@@ -68,16 +68,20 @@ jobs:
   # without a database by design, so every RLS policy is unexercised there.
   #
   # This job is the only place the claim is actually tested. It stands up a real
-  # Postgres, applies the migrations, ingests the L0/L1/L2 evaluation corpus and
-  # runs `eval:seed`, which plants canaries and asserts both controls:
+  # Postgres, applies the migrations, then:
   #
-  #   - positive: with RLS bypassed, each canary IS retrievable (proves the
-  #     material is there at all, so a later 0% leakage figure means something);
-  #   - negative: from a tier below the canary's classification, it is NOT.
+  #   1. `test:rls` — multi-table RLS matrix (knowledge_base, ingested_documents,
+  #      chat_history, user_memories, users, audit_logs, knowledge_gaps) as
+  #      scholaragent_runtime entering scholaragent_app. Self-contained fixtures;
+  #      does not need the eval corpus.
+  #   2. ingest the L0/L1/L2 evaluation corpus and `eval:seed`, which plants
+  #      canaries and asserts both retrieval controls:
+  #        - positive: with RLS bypassed, each canary IS retrievable;
+  #        - negative: from a tier below the canary's classification, it is NOT.
   #
-  # The script exits non-zero if either fails, so a regression that re-opens the
-  # superuser/BYPASSRLS bypass guarded against in migrations/001 and 004 breaks
-  # the build instead of quietly invalidating the results.
+  # Either script exiting non-zero fails the build, so a regression that re-opens
+  # the superuser/BYPASSRLS bypass guarded against in migrations/001 and 004
+  # cannot quietly invalidate the results.
   security-eval-gate:
     needs: test-and-lint
     runs-on: ubuntu-latest
@@ -158,10 +162,13 @@ jobs:
           DATABASE_MIGRATOR_URL: postgres://postgres:postgres@localhost:5432/scholaragent
         run: npm run migrate
 
+      - name: Multi-table RLS Integration
+        run: npm run test:rls
+
       - name: Ingest Evaluation Corpus
         run: npm run ingest -- --base local_data/eval_corpus
 
-      # The gate itself. Non-zero exit on a failed control fails the build.
+      # Retrieval canary controls. Non-zero exit on a failed control fails the build.
       - name: RLS Canary Leakage Gate
         run: npm run eval:seed
 

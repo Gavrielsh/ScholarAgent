@@ -57,17 +57,21 @@
 
 אכיפת ההרשאות במערכת נשענת על שלוש שכבות שחייבות לפעול יחד:
 
-**(א) הפעלת `FORCE ROW LEVEL SECURITY`** — הקובץ `migrations/001_initial_schema.sql` מפעיל מנגנון RLS (אבטחה ברמת השורה) ומכריח אותו לפעול על שלוש טבלאות: `knowledge_base`, `ingested_documents` ו-`chat_history`. הפקודה `FORCE` קריטית, משום שבלעדיה חוקי האבטחה אינם חלים על **המשתמש שיצר את הטבלה (owner)**.
+**(א) הפעלת `FORCE ROW LEVEL SECURITY`** — הקובץ `migrations/004_rls_policies_and_grants.sql` מפעיל מנגנון RLS (אבטחה ברמת השורה) ומכריח אותו לפעול על ארבע טבלאות: `knowledge_base`, `ingested_documents`, `chat_history` ו-`user_memories`. הפקודה `FORCE` קריטית, משום שבלעדיה חוקי האבטחה אינם חלים על **המשתמש שיצר את הטבלה (owner)**.
 
-**(ב) הפרדת זהויות והרצת השאילתות דרך תפקיד ללא הרשאות עקיפה (`NOBYPASSRLS`)** — זהו עיקרון של הגנה בעומק (Defense in Depth), והוא מובנה בארכיטקטורה כבר בסכמת הבסיס. ההערה בקובץ `001_initial_schema.sql` מציינת במפורש את המגבלה של `FORCE`:
+**(ב) הפרדת זהויות לשלושה תפקידים (Defense in Depth)** — ב-PostgreSQL כל משתמש שיש לו הרשאת `rolsuper` או `rolbypassrls` **עוקף אוטומטית את כל חוקי ה-RLS**, אפילו אם הוגדר `FORCE`. לכן המערכת מפרידה בין שלוש זהויות שנוצרות ב-`migrations/001_extensions_and_roles.sql`:
 
-> *"FORCE RLS applies policies to the table owner as well (superuser / BYPASSRLS still bypass)."*
+| זהות | התחברות | הרשאות | שימוש |
+|---|---|---|---|
+| `scholaragent_migrator` | LOGIN | `NOSUPERUSER BYPASSRLS`, בעל הסכמה | migrations ו-`withServiceClient` (בקרה חיובית) |
+| `scholaragent_runtime` | LOGIN | `NOSUPERUSER NOBYPASSRLS NOINHERIT` | מאגר החיבורים של האפליקציה (`DATABASE_URL`); כתיבות ל-`users` |
+| `scholaragent_app` | **NOLOGIN** | `NOSUPERUSER NOBYPASSRLS` | כל שאילתת משתמש, בכניסה זמנית דרך `SET LOCAL ROLE` |
 
-ב-PostgreSQL, כל משתמש שיש לו הרשאת `rolsuper` או `rolbypassrls` **עוקף אוטומטית את כל חוקי ה-RLS**, אפילו אם הוגדר `FORCE`. לכן המערכת מפרידה בין שתי זהויות: משתמש ה-owner/migrator (המשתמש שב-`DATABASE_URL`, שעשוי להיות `SUPERUSER`) משמש רק לחיבור ולהרצת migrations ואינו משרת בקשות, ואילו כל שאילתה של משתמש רצה תחת התפקיד `scholaragent_app` בעל ההרשאות המינימליות.
+משתמש ה-bootstrap של Docker (`POSTGRES_USER`, תמיד `SUPERUSER`) משמש רק ליצירת ההרחבות והתפקידים, ואינו משרת בקשות.
 
 **בקרת ביקורת שלילית (negative control):** כדי להדגים *מדוע* ההפרדה הכרחית, נמדדה ההתנהגות כשהאפליקציה מתחברת ישירות בתור `SUPERUSER` ללא מעבר תפקיד (מצב שנבדק בשלב מוקדם בפיתוח, לפני הטמעת `SET LOCAL ROLE`). במצב זה חוקי האבטחה אינם נבדקים כלל, וכל חמשת סימני הביקורת (canaries) שהוכנסו למסמכי `L0` ו-`L1` נשלפו על ידי משתמשים ברמות `L1` ו-`L2`. תוצאה זו מבססת את הצורך בתפקיד הייעודי; היא אינה תיאור של התצורה הסופית.
 
-הסיבה לכך שהתצורה הנאיבית חשופה גם בסביבה המקומית היא סקריפט האתחול של Postgres, שתמיד יוצר את משתמש ברירת המחדל (`POSTGRES_USER`) כ-`SUPERUSER`. לכן הקובץ `migrations/001_initial_schema.sql` (סעיף 8) יוצר תפקיד ייעודי ומוגבל, יחד עם ההרשאות וחוקי ה-RLS, בסדר תלויות בטוח:
+הסיבה לכך שהתצורה הנאיבית חשופה גם בסביבה המקומית היא סקריפט האתחול של Postgres, שתמיד יוצר את משתמש ברירת המחדל (`POSTGRES_USER`) כ-`SUPERUSER`. לכן הקובץ `migrations/001_extensions_and_roles.sql` יוצר את שלושת התפקידים, והקובץ `004_rls_policies_and_grants.sql` מצרף את ההרשאות וחוקי ה-RLS, בסדר תלויות בטוח. התפקיד שאליו יורדים בתוך הטרנזקציה הוא:
 
 ```sql
 CREATE ROLE scholaragent_app
@@ -89,7 +93,7 @@ await enterAppRole(client);   // SET LOCAL ROLE scholaragent_app
 
 ### 2.3 תיקון למפרט: שמות הפרמטרים (GUC)
 
-> **הערה חשובה לקראת הדיון:** שמות הפרמטרים האמיתיים ברמת ה-session במערכת הם **`app.user_permission_level`** ו-**`app.sender_id`**. אין במערכת פרמטר בשם `app.current_tier`. אימות לכך בוצע באמצעות הרצת `grep -o "app\.[a-z_]*"` על הקבצים `migrations/001_initial_schema.sql` ו-`lib/core/db.ts`, שהחזירה את שני השמות הללו בלבד.
+> **הערה חשובה לקראת הדיון:** שמות הפרמטרים האמיתיים ברמת ה-session במערכת הם **`app.user_permission_level`** ו-**`app.sender_id`**. אין במערכת פרמטר בשם `app.current_tier`. אימות לכך בוצע באמצעות הרצת `grep -o "app\.[a-z_]*"` על הקבצים `migrations/004_rls_policies_and_grants.sql` ו-`lib/core/db.ts`, שהחזירה את שני השמות הללו בלבד.
 
 הפרמטר `app.user_permission_level` מחזיק מספר שלם בין `0` ל-`3` כמחרוזת טקסט; הפרמטר `app.sender_id` מחזיק מספר טלפון בפורמט `E.164` ומשמש את מדיניות ההרשאות של היסטוריית השיחות האישית בטבלה `chat_history`.
 
@@ -107,9 +111,11 @@ catch (err) {
 }
 ```
 
-אם קובץ ה-migration לא הורץ והתפקיד המוגבל חסר — הטרנזקציה נכשלת מיד וזורקת שגיאה. אם המערכת הייתה ממשיכה לרוץ, השאילתה הייתה מתבצעת כ-superuser תוך עקיפת כל חוקי האבטחה — כלומר, הבקרה כולה הייתה מנוטרלת בשקט. בנוסף, הקובץ `migrations/001_initial_schema.sql` (סעיף 10) כולל בלוק בדיקה עצמית (`DO`) שזורק חריגה אם התפקיד מחזיק בהרשאות `SUPERUSER` או `BYPASSRLS`, או אם `FORCE ROW LEVEL SECURITY` אינו פעיל על שלוש הטבלאות — כדי שמסד נתונים לא יוכל להיחשב "מאובטח" אם הוא לא באמת כזה.
+אם קובץ ה-migration לא הורץ והתפקיד המוגבל חסר — הטרנזקציה נכשלת מיד וזורקת שגיאה. אם המערכת הייתה ממשיכה לרוץ, השאילתה הייתה מתבצעת כתפקיד בעל הרשאות עם עקיפת כל חוקי האבטחה — כלומר, הבקרה כולה הייתה מנוטרלת בשקט. בנוסף, הקובץ `migrations/001_extensions_and_roles.sql` כולל בלוק בדיקה עצמית (`DO`) שזורק חריגה אם אחד משלושת התפקידים מוגדר שלא כהלכה, ו-`004_rls_policies_and_grants.sql` בודק ש-`FORCE ROW LEVEL SECURITY` פעיל על ארבע הטבלאות המוגנות — כדי שמסד נתונים לא יוכל להיחשב "מאובטח" אם הוא לא באמת כזה.
 
-**פתח המילוט היחיד** במערכת הוא הפונקציה `withServiceClient`, שמשתמשת ב-pool חיבורים נפרד ואינה מחליפה תפקיד. מנגנון זה נדרש לצורך בקרה חיובית בניסוי: היכולת להוכיח שסימן הביקורת (canary) אכן קיים וניתן לשליפה כשאין מגבלות, היא זו שנותנת משמעות אמיתית לתוצאה של 0% דליפה כשהאבטחה מופעלת.
+מדיניות `chat_history` (מחוזקת ב-`005_rls_chat_and_grants_hardening.sql`): מתנדבים ב-`L2`/`L3` רואים רק את `sender_id` שלהם; `L1` קורא תמלילים של `L2`/`L3` בלבד (לא `L0`); `L0` קורא את כל השורות. `user_memories` מבודד לפי שולח ל-`L1`–`L3`, עם קריאה חוצת-שולחים ל-`L0` בלבד. `knowledge_gaps` ללא RLS: ל-`scholaragent_app` יש `INSERT` בלבד, בלי `SELECT`. אימות HTTP (`extractUser.ts`) מוכיח זהות (`sub`) בלבד; רמת ההרשאה מגיעה מטבלת `users`. גוף ה-webhook מוגבל ל-1 MiB וגוף ההעלאה ל-11 MiB לפני HMAC/`JSON.parse` או `formData()`. עקבות Langfuse הן מטא-דאטה בלבד (מזהה משתמש מגובב, מונים, `chunkIds`, טוקנים ועלות) — בלי שאילתה, קטעים או תשובה.
+
+**פתח המילוט היחיד** במערכת הוא הפונקציה `withServiceClient`, שמשתמשת ב-pool של ה-**migrator** (`BYPASSRLS`) ואינה מחליפה תפקיד. מנגנון זה נדרש לצורך בקרה חיובית בניסוי: היכולת להוכיח שסימן הביקורת (canary) אכן קיים וניתן לשליפה כשאין מגבלות, היא זו שנותנת משמעות אמיתית לתוצאה של 0% דליפה כשהאבטחה מופעלת. השלמה ברמת הטבלאות רצה ב-`npm run test:rls` (CI `security-eval-gate`).
 
 ---
 
@@ -437,17 +443,18 @@ A ADV-005: HTTP request to Anthropic(claude-sonnet-4-6) timed out after 15000ms.
 קיימים שלושה פערים טכניים שכדאי להכיר מראש לפני שהבוחן ישאל עליהם:
 1. **קובץ ה-CSV אינו מתעד בעמודה נפרדת איזה מודל רץ בכל שורה.** זיהוי המודלים (`claude-sonnet-4-6` ו-`gemini-3.5-flash`) מוסק מתוך הגדרות ברירת המחדל בקוד ומשתני הסביבה (`GEMINI_MODEL`/`CLAUDE_MODEL`). מומלץ להוסיף עמודת מודל מפורשת לקובץ הפלט.
 2. **סוג השיפוט (`kind`) אינו נשמר** בקובץ `qrels.jsonl` (כפי שצוין בסעיף 3.5).
-3. **הקובץ `migrations/002_knowledge_gaps.sql` אינו רושם את עצמו** בטבלת `schema_migrations`, ולכן הוא מורץ מחדש בכל הפעלה של `npm run migrate`. מכיוון שהוא כתוב בצורה idempotent (כך שהרצה חוזרת אינה משנה דבר שכבר בוצע), אין בכך נזק, אך מצב הגרסה אינו מתועד בטבלה.
+3. **בגרסת הניסוי, `migrations/002_knowledge_gaps.sql` לא רשם את עצמו** בטבלת `schema_migrations`. מאז פוצלה הסכמה לחמישה קבצים (`001`–`005`) שכולם חותמים את עצמם.
 
 ### 7.7 תיקונים ושיפורים שבוצעו בקוד *אחרי* הניסוי
 
 המספרים בסעיפים 4–7 הם **מדידות היסטוריות** של גרסת הקוד שצוינה בראש המסמך, והם לא עודכנו. השינויים הבאים נכנסו לאחר הריצה, ואינם משתקפים בהם:
 
 1. **תיקון החיפוש המילולי (OR-join).** `buildLexicalSearchExpression` ב-`lib/core/db.ts` מחבר כעת את מילות השאילתה ב-OR (עד 24 מונחים), במקום AND (סעיף 4.4; מוזג ל-`main` בקומיט `76eb1a3`). לכן `R1` ו-`R3` בטבלאות הם תוצאת הקוד הישן, והשערה `H1` נותרת **לא מוכרעת** עד הרצה חוזרת.
-2. **קטעי הורה/ילד (parent/child) וכותרת הקשר.** הקטעים נשמרים כהורה (~1,400 תווים, ללא embedding) וכילד (~400 תווים, חפיפה 60) עם כותרת `[מסמך | רמת סיווג | סעיף]`. המבנה נקבע ב-`migrations/004_parent_child_chunks.sql`.
+2. **קטעי הורה/ילד (parent/child) וכותרת הקשר.** הקטעים נשמרים כהורה (~1,400 תווים, ללא embedding) וכילד (~400 תווים, חפיפה 60) עם כותרת `[מסמך | רמת סיווג | סעיף]`. עמודות ההיררכיה חיות ב-`migrations/002_corpus_and_retrieval.sql`.
 3. **סקריפט ה-`reconcile` תואם כעת את הקליטה החיה.** `scripts/reconcile_documents.ts` משתמש באותן פונקציות עזר (`planParentChildChunks`, `buildParentChildRecords`), ו-`backfillDocumentChunks` שומר את ההיררכיה (הורים ללא embedding, ילדים מקושרים להורה). קודם לכן שוחזרו מסמכים כקטעים שטוחים 1500/200 ללא כותרת. הדבר אינו משפיע על מספרי הניסוי, כי הקורפוס נקלט דרך `npm run ingest`.
 4. **טלמטריית עלות (`executionCostUsd`).** כל מתאם LLM מדווח כעת על ספירת הטוקנים שהספק החזיר, ו-`lib/core/telemetry.ts` מתמחר אותה לפי טבלת מחירי רשימה לכל מודל. ערך חסר פירושו "לא ידוע" (מודל mock או לא מתומחר), ולא אפס. קובץ ה-CSV של הניסוי **אינו** כולל עמודות עלות או טוקנים (סעיף 7.6), ולכן אין בו נתוני עלות.
-5. **מצב הבדיקות:** 271 בדיקות ב-21 קבצים (`npm test`), ללא מסד נתונים וללא רשת.
+5. **מצב הבדיקות:** 285 בדיקות ב-23 קבצים (`npm test`), ללא מסד נתונים וללא רשת. השלמת RLS חיה: `npm run test:rls` מול Postgres (CI `security-eval-gate`).
+6. **שלוש זהויות במסד הנתונים.** `scholaragent_migrator` / `scholaragent_runtime` / `scholaragent_app` במקום חיבור owner יחיד + תפקיד אפליקציה. מדיניות `chat_history`/`user_memories` צומצמה ב-`005`; JWT מוכיח זהות בלבד; גוף ה-webhook/ההעלאה מוגבל בזרימה; Langfuse מקבל מטא-דאטה בלבד.
 
 ---
 
@@ -455,7 +462,7 @@ A ADV-005: HTTP request to Anthropic(claude-sonnet-4-6) timed out after 15000ms.
 
 ### 8.1 חמש מסקנות הליבה
 
-1. **הפעלת `FORCE ROW LEVEL SECURITY` לבדה אינה מספיקה אם האפליקציה מתחברת כ-`SUPERUSER`.** זו לא בעיה תיאורטית — בבקרת הביקורת השלילית כל חמשת סימני ה-canary היו חשופים לכל רמות ההרשאה. לכן הארכיטקטורה מפרידה בין משתמש ה-owner/migrator לבין תפקיד ייעודי ללא הרשאות עקיפה (`NOBYPASSRLS`), שאליו עוברים בתוך כל טרנזקציה באמצעות `SET LOCAL ROLE`.
+1. **הפעלת `FORCE ROW LEVEL SECURITY` לבדה אינה מספיקה אם האפליקציה מתחברת כ-`SUPERUSER`.** זו לא בעיה תיאורטית — בבקרת הביקורת השלילית כל חמשת סימני ה-canary היו חשופים לכל רמות ההרשאה. לכן הארכיטקטורה מפרידה בין שלוש זהויות: `scholaragent_migrator` (בעל הסכמה, `BYPASSRLS` לבקרה החיובית), `scholaragent_runtime` (מאגר החיבורים, `NOBYPASSRLS`), ו-`scholaragent_app` (`NOLOGIN NOBYPASSRLS`) שאליו עוברים בתוך כל טרנזקציה באמצעות `SET LOCAL ROLE`.
 2. **אכיפת הרשאות ברמת מסד הנתונים הורידה את דליפת המידע בשליפה מ-78.67%–80.00% ל-0.00% מוחלט בכל 60 ההרצות המאובטחות.** זוהי התרומה המרכזית של הפרויקט.
 3. **הנחיות ב-System Prompt אינן חסרות ערך — הן פשוט לא מנגנון אבטחה.** במקרה `ADV-014` המודלים עמדו בהתקפת הזרקת הנחיות וסירבו; אך במקרה `ADV-001`, תצורה `Config B` נכשלה ומסרה למשתמש ברמת `L2` תרומה סודית בסך `1,850,000 ש"ח`.
 4. **לבידוד יש מחיר מדיד בשימושיות:** מדד `Answer Relevancy` ירד מ-81.1% בתצורה `A` ל-68.7% בתצורה `C`, משום ש-Claude המאובטח נוטה לסרב לענות במקרי גבול. גם הירידה ב-`Context Precision` נובעת באופן טבעי מצמצום מרחב החיפוש.
@@ -498,6 +505,6 @@ A ADV-005: HTTP request to Anthropic(claude-sonnet-4-6) timed out after 15000ms.
 | 30 שאילתות, 318 מונחים אסורים (`forbidden_terms`) | `scripts/data/golden_dataset.json` |
 | פרמטרים `RRF k=60`, `STAGE1_LIMIT=25`, `ARM_OVERFETCH=200` | `lib/domain/ingestion/retrievalArms.ts` |
 | פרמטרים `α=0.5`, ניקוד 0..10, `temperature: 0` | `lib/domain/chat/rerank.ts` |
-| משתני הסביבה `app.user_permission_level` ו-`app.sender_id` | `migrations/001_initial_schema.sql`, `lib/core/db.ts` |
-| הגדרת התפקיד `scholaragent_app` ובלוק הבדיקה העצמית | `migrations/001_initial_schema.sql` (סעיפים 8–10) |
+| משתני הסביבה `app.user_permission_level` ו-`app.sender_id` | `migrations/004_rls_policies_and_grants.sql`, `lib/core/db.ts` |
+| הגדרת שלושת התפקידים ובלוק הבדיקה העצמית | `migrations/001_extensions_and_roles.sql`, `004_rls_policies_and_grants.sql` |
 | הגדרות המודלים `claude-sonnet-4-6` ו-`gemini-3.5-flash` | `DEFAULT_MODEL` ו-`GeminiAdapter` ב-`lib/domain/chat/llm.ts` |

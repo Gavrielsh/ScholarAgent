@@ -127,7 +127,7 @@ flowchart TB
     subgraph DB["PostgreSQL 16 + pgvector — the security boundary"]
         direction TB
         TX["BEGIN<br/>set_config('app.user_permission_level', tier, true)<br/><b>SET LOCAL ROLE scholaragent_app</b><br/><i>NOLOGIN · NOSUPERUSER · NOBYPASSRLS</i>"]
-        RLS["FORCE ROW LEVEL SECURITY<br/>knowledge_base · ingested_documents · chat_history"]
+        RLS["FORCE ROW LEVEL SECURITY<br/>knowledge_base · ingested_documents · chat_history · user_memories"]
         HYB["Hybrid retrieval<br/>dense HNSW cosine + sparse ts_rank_cd<br/>fused by RRF (k=60)"]
         TX --> RLS --> HYB
     end
@@ -161,16 +161,17 @@ The design is therefore **defense in depth through identity separation**:
 
 | Identity | Privileges | Used for |
 |---|---|---|
-| Owner / migrator (the `DATABASE_URL` role) | Owns the schema; may be a superuser | Applying migrations and opening connections. **Never evaluated against RLS and never serves a request.** |
+| `scholaragent_migrator` | `LOGIN NOSUPERUSER BYPASSRLS`, owns the schema | Migrations and `withServiceClient` (eval positive control). Never serves a user request. |
+| `scholaragent_runtime` | `LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT` | App/worker pool (`DATABASE_URL`). Raw `query()` (users registry) stays here. |
 | `scholaragent_app` | `NOLOGIN NOSUPERUSER NOBYPASSRLS`, table-level DML only | Every user-facing query, entered with `SET LOCAL ROLE` inside the transaction. |
 
-The owner connection only *carries* the session; policies are always evaluated
-against `scholaragent_app`. The role, its grants, `ENABLE`/`FORCE ROW LEVEL
-SECURITY` and all policies are created together, in dependency order, in the
-baseline migration:
+The Docker bootstrap superuser exists only to create extensions and these roles.
+Policies are always evaluated against `scholaragent_app`. Roles are created in
+`migrations/001_extensions_and_roles.sql`; `ENABLE`/`FORCE`, policies and grants
+in `004_rls_policies_and_grants.sql` (chat/memory SELECT tightened in `005`):
 
 ```sql
--- migrations/001_initial_schema.sql  (§8)
+-- migrations/001_extensions_and_roles.sql
 CREATE ROLE scholaragent_app
   NOLOGIN NOSUPERUSER NOBYPASSRLS
   NOCREATEDB NOCREATEROLE NOREPLICATION;
@@ -193,14 +194,25 @@ Four properties make this a control rather than a convention:
 3. **Fail-closed.** If the role is missing, `enterAppRole` throws and the query
    is refused — rather than running as superuser with every policy bypassed,
    which is the vulnerability itself, arriving silently.
-4. **Self-verifying.** Migration 001 raises if the role ever holds `SUPERUSER`
-   or `BYPASSRLS`, or if `FORCE ROW LEVEL SECURITY` is off on any protected
-   table. A database cannot be stamped "secured" while it is not.
+4. **Self-verifying.** Migration 001 raises if any of the three roles is
+   mis-privileged. 004 raises if `FORCE ROW LEVEL SECURITY` is off on a
+   protected table, or if `scholaragent_app` can write `users` / `SELECT`
+   `knowledge_gaps`. A database cannot be stamped "secured" while it is not.
 
-One escape hatch exists and is deliberate: `withServiceClient` uses a separate
-pool and never switches role. The evaluation harness's **positive control**
-depends on it — proving a canary is retrievable at all is what makes a later 0%
-leakage result mean anything. It is never reachable from a user-facing path.
+`chat_history` and `user_memories` are sender-scoped: L2/L3 see only their own
+`sender_id`; L1 may read L2/L3 transcripts (not L0); L0 reads both tables.
+HTTP JWTs prove identity (`sub`) only — authorization is loaded from `users`.
+Inbound bodies are capped on the stream (WhatsApp webhook 1 MiB, upload envelope
+11 MiB) before HMAC/`JSON.parse` or `formData()`. Langfuse traces are
+metadata-only (hashed `userId`, counts, `chunkIds`, tokens, cost — never query
+text, chunks, or answers).
+
+One escape hatch exists and is deliberate: `withServiceClient` uses the
+**migrator** pool and never switches role (`BYPASSRLS`). The evaluation
+harness's **positive control** depends on it — proving a canary is retrievable
+at all is what makes a later 0% leakage result mean anything. It is never
+reachable from a user-facing path. `npm run test:rls` is the table-level
+complement, run by CI `security-eval-gate` against live Postgres.
 
 ### Retrieval
 
@@ -232,10 +244,11 @@ from a freshly ingested one.
 **Per-query cost.** Each provider adapter reports the token usage the API
 returned; `lib/core/telemetry.ts` prices it from a per-model table
 (`claude-sonnet-4-6`, `claude-haiku-4-5`, `gemini-3.5-flash`, `gpt-4o-mini`) and
-records `executionCostUsd` on the Langfuse trace, in the
-`baseline_rag.llm_cost` log line and on `RagasScores`. These are list-price
-*estimates*; mock and unknown models report no cost (never `0`). The recorded
-experiment predates this, so it carries no cost figures.
+records `executionCostUsd` on the Langfuse trace (metadata-only: hashed user
+id, counts, chunk ids, tokens, cost — never the query, retrieved text, or
+answer), in the `baseline_rag.llm_cost` log line and on `RagasScores`. These
+are list-price *estimates*; mock and unknown models report no cost (never `0`).
+The recorded experiment predates this, so it carries no cost figures.
 
 All four benchmark arms run through the same `executeRetrieval`, over the same
 corpus, with the same overfetch and the same RLS mechanism, differing only by
@@ -385,8 +398,8 @@ docker compose up -d                  # postgres + redis
 docker compose --profile full up -d   # …plus containerized app + worker
 ```
 
-**3 — Migrate.** This is the step that creates `scholaragent_app` and makes RLS
-real. Its self-check fails the migration if enforcement would not hold.
+**3 — Migrate.** This is the step that creates the three identities and makes
+RLS real. Its self-check fails the migration if enforcement would not hold.
 
 ```sh
 npm run migrate
@@ -395,7 +408,8 @@ npm run migrate
 **4 — Verify.** No database, Redis or network needed:
 
 ```sh
-npm test            # 271 tests, 21 suites
+npm test            # 285 tests, 23 suites (no database)
+npm run test:rls    # live Postgres multi-table RLS matrix
 npx tsc --noEmit
 npm run lint
 ```
@@ -411,6 +425,7 @@ npm run worker:whatsapp   # in a second terminal
 ### Reproducing the thesis results
 
 ```sh
+npm run test:rls                                  # multi-table RLS matrix (needs migrated Postgres)
 npm run ingest -- --base local_data/eval_corpus   # 15-document L0/L1/L2 corpus
 npm run eval:seed                                 # plant canaries; exits non-zero if controls fail
 npm run benchmark                                 # Experiment 1 → scripts/output/benchmark_summary.md

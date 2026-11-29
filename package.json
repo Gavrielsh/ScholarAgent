@@ -16,6 +16,7 @@
     "qrels:pool": "node --env-file-if-exists=.env.local --import tsx scripts/build_qrels_pool.ts",
     "grade:qrels": "node --env-file-if-exists=.env.local --import tsx scripts/grade_qrels.ts",
     "eval:seed": "node --env-file-if-exists=.env.local --import tsx scripts/seed_eval_canaries.ts",
+    "test:rls": "node --env-file-if-exists=.env.local --import tsx scripts/rls_integration.ts",
     "ingest": "node --env-file-if-exists=.env.local --import tsx scripts/ingest_directory.ts",
     "reconcile": "node --env-file-if-exists=.env.local --import tsx scripts/reconcile_documents.ts"
   },

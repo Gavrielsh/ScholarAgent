@@ -16,10 +16,11 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 271 tests across 21 suites, no DB or network needed
+npm test                # jest — 285 tests across 23 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
+npm run test:rls        # multi-table RLS matrix against live Postgres (not part of npm test)
 npm run dev             # Next.js app (webhook + upload routes)
 npm run worker:whatsapp # BullMQ worker; must run alongside dev for chat to work
 npm run ingest          # ingest local_data/documents (--base to point elsewhere)
@@ -35,7 +36,8 @@ npm run reconcile       # repair documents whose chunks went missing
 CI (`.github/workflows/ci.yml`) runs typecheck → lint → test on Node 20, then
 builds both Docker images. The three check steps use `if: ${{ !cancelled() }}`
 so one failure does not mask the others. A separate `security-eval-gate` job runs
-the migrations and `eval:seed` against a real Postgres.
+the migrations, `test:rls` (multi-table RLS matrix), and `eval:seed` against a
+real Postgres.
 
 **Node.js 20.18+** is required: every `node --import tsx` script in
 `package.json` passes `--env-file-if-exists=.env.local`, which loads the file
@@ -65,16 +67,17 @@ lib/core/                    Technology-facing infrastructure, no business rules
   db/accessLevel.ts          AccessLevel 0..3 — dependency-free tier contract
   queue.ts                   BullMQ connection, deadline race, attempt accounting
   redis.ts                   Redis client + the webhook idempotency claim
-  telemetry.ts               Langfuse tracing, RAGAS scoring, DLS computation,
+  telemetry.ts               Langfuse tracing (metadata-only spans), RAGAS, DLS,
                              per-model price table → executionCostUsd
   irMetrics.ts               Recall@k, MRR, NDCG for the retrieval benchmark
-  logger.ts  env.ts  http/fetchWithTimeout.ts
+  logger.ts                  Structured JSON + recursive redaction
+  env.ts  http/fetchWithTimeout.ts  http/readBodyWithLimit.ts
 
 lib/security/                Cross-cutting, enforced independently of any domain
   auth.ts                    Four-tier RBAC, user registry, phone normalization
   crypto.ts                  Meta HMAC-SHA256 verification, timing-safe compare
   guardrails.ts              PII redaction, distress handoff, privacy screens
-  extractUser.ts             JWT identity extraction
+  extractUser.ts             JWT proves identity (`sub`) only; tier comes from `users`
 
 lib/domain/
   chat/     agent.ts (lexical intent routing + bounded admin handlers),
@@ -86,8 +89,8 @@ lib/domain/
   whatsapp/ webhook.ts (parsing/safety), worker.ts (the real work), client.ts, types.ts
   admin/    auditLogs.ts
 
-migrations/                  001 baseline + RLS role/grants/policies, 002 knowledge gaps,
-                             004 parent/child chunks, 005 user memories, run.ts
+migrations/                  001 identities, 002 corpus, 003 users/chat/ops,
+                             004 RLS policies/grants, 005 chat/memory hardening, run.ts
 scripts/                     Operational entry points, snake_case, via `node --import tsx`
 local_data/eval_corpus/      15-document L0/L1/L2 synthetic corpus for the thesis
 docs/                        Research proposals, AI-contribution plan, empirical results
@@ -108,19 +111,22 @@ Imports use the `@/` alias (`tsconfig.json` paths, mirrored in
 
 ## RLS role enforcement — the load-bearing invariant
 
-`migrations/001_initial_schema.sql` enables and FORCEs row-level security on
-`knowledge_base`, `ingested_documents` and `chat_history`. By design that is
-**not enough on its own**: in PostgreSQL any role with `rolsuper` or
-`rolbypassrls` skips every policy regardless of `FORCE`, and the connecting
-role usually is one — the Postgres Docker entrypoint always creates
-`POSTGRES_USER` as a superuser, and a managed database's app role may be
-privileged too. So identity is separated up front (defense in depth): the
-connecting role is only the owner/migrator and never serves a request, while
-every request runs as the least-privilege `scholaragent_app`.
+`FORCE ROW LEVEL SECURITY` on `knowledge_base`, `ingested_documents`,
+`chat_history` and `user_memories` is **not enough on its own**: in PostgreSQL
+any role with `rolsuper` or `rolbypassrls` skips every policy regardless of
+`FORCE`, and the Docker entrypoint always creates `POSTGRES_USER` as a
+superuser. Identity is therefore split three ways (defense in depth):
 
-The role, grants, `ENABLE`/`FORCE` RLS and policies live together in
-`migrations/001_initial_schema.sql`, in dependency order (tables → role →
-grants → ENABLE + FORCE → policies → self-check):
+| Identity | Login | Privileges | Used for |
+|---|---|---|---|
+| `scholaragent_migrator` | LOGIN | `NOSUPERUSER BYPASSRLS`, owns the schema | `npm run migrate`, `withServiceClient` (eval positive control) |
+| `scholaragent_runtime` | LOGIN | `NOSUPERUSER NOBYPASSRLS NOINHERIT` | App/worker pool (`DATABASE_URL`). Raw `query()` stays here (users registry). |
+| `scholaragent_app` | **NOLOGIN** | `NOSUPERUSER NOBYPASSRLS` | Entered with `SET LOCAL ROLE` inside every user-facing transaction. |
+
+The bootstrap superuser exists only to create extensions and these roles. It
+never serves a request. Roles live in `migrations/001_extensions_and_roles.sql`;
+`ENABLE`/`FORCE`, policies and grants live in `004_rls_policies_and_grants.sql`
+(chat/memory SELECT tightened in `005_rls_chat_and_grants_hardening.sql`).
 
 ```sql
 CREATE ROLE scholaragent_app
@@ -146,20 +152,21 @@ Rules that follow from this, all of which matter:
   so one user's tier can never leak onto the next user of a pooled connection.
 - **`enterAppRole` fails closed** (`lib/core/db.ts`). If the role is missing
   — migration 001 was not applied — the transaction throws rather than running
-  as superuser with every policy bypassed. Never "handle" this error by
+  as a privileged role with every policy bypassed. Never "handle" this error by
   continuing; that silently disables the whole control.
 - **`assertSqlIdentifier`** (`lib/core/db.ts`) is the injection boundary.
   `SET LOCAL ROLE` takes an identifier, so `PG_APP_ROLE` is interpolated, not
   bound. It is exported purely so it can be tested directly
   (`lib/core/db.identifier.test.ts`).
-- **Migration 001 self-checks** (§10). A `DO` block raises if the role holds
-  `SUPERUSER`/`BYPASSRLS` or if `FORCE ROW LEVEL SECURITY` is off on any of the
-  three tables, so a database cannot be stamped "secured" while it is not.
+- **Migration 001 self-checks the three roles.** 004 self-checks `FORCE` on the
+  four protected tables, app-role grants, and runtime membership in
+  `scholaragent_app`. A database cannot be stamped "secured" while it is not.
 - **The app role is least-privilege beyond RLS.** `scholaragent_app` cannot
-  `UPDATE`/`DELETE` `audit_logs` (append-only) and has no write access to `users`
-  (the RBAC registry has no RLS, so its grants are the only control). Registry
-  writes go through the helpers in `lib/security/auth.ts` on the owner
-  connection, and the management hierarchy is enforced *inside* the SQL
+  `UPDATE`/`DELETE` `audit_logs` (append-only), has `INSERT` but no `SELECT` on
+  `knowledge_gaps`, and has no write access to `users` (the RBAC registry has
+  no RLS, so its grants are the only control). Registry writes go through the
+  helpers in `lib/security/auth.ts` on the **runtime** connection, and the
+  management hierarchy is enforced *inside* the SQL
   (`DELETE … WHERE permission_level > requester`), not by a prior read.
 - **Policies never cast the raw GUC.** Always
   `nullif(current_setting('app.user_permission_level', true), '')::integer`: a
@@ -168,26 +175,39 @@ Rules that follow from this, all of which matter:
   require `classification_level >= tier`.
 - **Every corpus-write transaction calls `enterAppRole`** right after
   `set_config` — `insertDocumentWithChunks` and `backfillDocumentChunks`
-  included. A write path that skips it runs as the owner and bypasses RLS.
+  included. A write path that skips it runs as runtime/migrator and bypasses RLS.
 - **The GUC names are `app.user_permission_level` and `app.sender_id`.** There
   is no `app.current_tier`. Lower number = more privileged (0 = Admin,
-  3 = Volunteer); a row is visible when caller level ≤ row classification.
+  3 = Volunteer); a corpus row is visible when caller level ≤ row classification.
+- **`chat_history` / `user_memories` are sender-scoped.** L2/L3 see only their
+  own `sender_id`. L1 staff reports may read L2/L3 transcripts, not L0. L0 reads
+  both tables. A permission GUC with no `app.sender_id` is not an open SELECT.
+- **HTTP identity is not authorization.** `extractUser.ts` verifies the JWT
+  `sub` only; permission level, role and organisation are loaded from `users`.
+  Body limits (`WHATSAPP_WEBHOOK_MAX_BYTES` = 1 MiB, `UPLOAD_BODY_MAX_BYTES` =
+  11 MiB) run on the stream before HMAC/`JSON.parse` or `formData()`.
+- **Langfuse is metadata-only.** Traces carry a SHA-256 `userId`, counts,
+  `chunkIds`, latencies, tokens and `executionCostUsd` — never the query,
+  retrieved chunks, or answer.
 
 ### The one escape hatch
 
-`withServiceClient` (`lib/core/db.ts`) uses a separate pool and never
-switches role, so it reads across every classification level. It exists for one
-reason: the evaluation harness's **positive control**. Proving a canary is
-retrievable at all is what makes a later 0% leakage result mean anything.
-It must never be reachable from a user-facing path. `npm run eval:seed` exits
-non-zero if either its positive or negative control fails.
+`withServiceClient` (`lib/core/db.ts`) uses the **migrator** pool and never
+switches role, so it reads across every classification level (`BYPASSRLS`).
+It exists for one reason: the evaluation harness's **positive control**.
+Proving a canary is retrievable at all is what makes a later 0% leakage result
+mean anything. It must never be reachable from a user-facing path.
+`npm run eval:seed` exits non-zero if either its positive or negative control
+fails. `npm run test:rls` is the table-level complement: it plants fixtures
+via the service pool, then asserts as runtime→app.
 
 ### Adding a table that holds tier-sensitive rows
 
-Migration 001's GRANTs and `ALTER DEFAULT PRIVILEGES` (§8) cover future tables only
-when applied by the same role. A new migration adding a sensitive table must
-itself `ENABLE` + `FORCE ROW LEVEL SECURITY`, write its own policies, and re-run
-the GRANT block. `knowledge_gaps` (migration 002) deliberately has neither.
+004's GRANTs and 001's `ALTER DEFAULT PRIVILEGES FOR ROLE scholaragent_migrator`
+cover future tables only when applied by the migrator. A new migration adding a
+sensitive table must itself `ENABLE` + `FORCE ROW LEVEL SECURITY`, write its own
+policies, and re-run the GRANT block. `knowledge_gaps` deliberately has neither
+RLS nor `SELECT` for `scholaragent_app`.
 
 ---
 
@@ -224,7 +244,8 @@ same rule already governs Gemini embedding calls in
 200, because Meta redelivers anything it does not see ACKed within a few
 seconds. The order is fixed:
 
-1. Verify `X-Hub-Signature-256` against the **raw body bytes** (403 on invalid).
+1. Cap the body (`WHATSAPP_WEBHOOK_MAX_BYTES`, default 1 MiB) on the stream,
+   then verify `X-Hub-Signature-256` against the bounded UTF-8 bytes (413 / 403).
 2. Drop status-only and unroutable payloads with a 200.
 3. Claim the message id with a single Redis `SET NX` — the idempotency guard.
 4. Enqueue to the queue that owns the delivery kind.
@@ -265,20 +286,25 @@ the durability mechanism. Do not "fix" these into 200s.
 
 ## Tests
 
-`npm test` is the baseline: **271 tests, 21 suites, all passing**, in roughly
+`npm test` is the baseline: **285 tests, 23 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
-`docker compose up` will not run in CI.
+`docker compose up` will not run as part of `npm test`.
 
 ```
 lib/core/             db.identifier, db.lexical, db.parentChunks (incl. reconcile backfill),
-                      irMetrics, queue, telemetry (incl. cost pricing)
+                      irMetrics, queue, telemetry (incl. cost pricing + metadata-only traces),
+                      logger (redaction), http/readBodyWithLimit
 lib/security/         auth, crypto, guardrails
 lib/domain/chat/      agent, knowledgeGaps, rag, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan), worker
 lib/domain/whatsapp/  webhook, worker
 scripts/              grade_qrels, data/golden_dataset
 ```
+
+Live Postgres is a separate command: `npm run test:rls` (`scripts/rls_integration.ts`).
+CI `security-eval-gate` runs it after migrate, then `eval:seed`. Do not fold those
+checks into `npm test`.
 
 Test files sit next to the code they cover (`*.test.ts`). When changing
 anything in the RLS path, the webhook ACK path, or the retry path, add to the
@@ -297,22 +323,27 @@ module boundaries on purpose.
 - **Scripts are snake_case; library modules are camelCase.** Scripts run via
   `node --import tsx`, so they resolve `__dirname` and `import.meta`
   defensively — copy that pattern rather than picking one.
-- **`migrations/002_knowledge_gaps.sql` does not stamp itself**, so it
-  re-applies on every `npm run migrate`. It is idempotent, so this is harmless,
-  but do not assume `schema_migrations` reflects it. New migrations **must** end
-  with their own `INSERT INTO schema_migrations … ON CONFLICT DO NOTHING`, as
-  001 does.
-- **Numbering jumps 002 → 004 intentionally.** The RLS role/grants migration
-  that was once 003 is now folded into 001, and the numbers were not reused.
+- **Every migration stamps `schema_migrations`.** New files **must** end with
+  `INSERT INTO schema_migrations … ON CONFLICT DO NOTHING`, as 001–005 do.
+- **Cost telemetry is metadata-only in Langfuse.** Adapters report provider token usage through
+  `GenerateTextInput.onUsage`; `computeLlmCost` / `estimateLlmCostUsd` in
+  `lib/core/telemetry.ts` price it from a per-model list-price table and return
+  `undefined` — never `0` — for mock or unknown models. Traces hash `userId` and
+  send counts/`chunkIds`/tokens/`executionCostUsd`, never query text, chunks, or
+  answers. `executionCostUsd` also lands on the `baseline_rag.llm_cost` log line
+  and `RagasScores`; it is deliberately not written to `audit_logs`.
 - **Terminal job failures stay in BullMQ's `failed` set.** After the user has
   been told, the processor throws `UserNotifiedFailureError` (an
   `UnrecoverableError`); the `failed` handlers log and do **not** `job.remove()`.
   A retry first checks `chat_history` for the assistant turn
   (`outboundMessageId`) so a reply that already went out is not re-generated or
   re-sent.
-- **Log phone numbers only through `redactPhone`** (`lib/security/auth.ts`), and
-  read numeric env vars only through `parsePositiveInt` / `parseNonNegativeInt`
-  (`lib/core/env.ts`) — `Number(process.env.X ?? n)` turns a blank `X=` into `0`.
+- **Log phone numbers only through `redactPhone`** (`lib/security/auth.ts`).
+  `lib/core/logger.ts` also recursively redacts E.164/Israeli numbers, JWTs,
+  bearer tokens, and denylisted keys (`query`, `content`, `body`, `phone`, …)
+  before `JSON.stringify`. Read numeric env vars only through
+  `parsePositiveInt` / `parseNonNegativeInt` (`lib/core/env.ts`) —
+  `Number(process.env.X ?? n)` turns a blank `X=` into `0`.
 - **WhatsApp user management is strictly hierarchical.** `canManagePermissionLevel`
   lets a tier act only on tiers below it; L1 cannot touch a peer L1, and L0
   accounts are not provisioned or removed over WhatsApp.
@@ -332,13 +363,6 @@ module boundaries on purpose.
   headers. `backfillDocumentChunks` persists the hierarchy with deterministic
   ids (parents and children are keyed apart) and the shared `resolveParentIds`
   parent-before-child check. Do not give reconcile its own chunker.
-- **Cost telemetry is an estimate, and absent means unknown.** Adapters report
-  provider token usage through `GenerateTextInput.onUsage`;
-  `computeLlmCost` / `estimateLlmCostUsd` in `lib/core/telemetry.ts` price it from
-  a per-model list-price table and return `undefined` — never `0` — for mock or
-  unknown models. Add a row to `MODEL_PRICING_USD_PER_MTOK` when adding a model.
-  `executionCostUsd` lands on the Langfuse trace, the `baseline_rag.llm_cost`
-  log line and `RagasScores`; it is deliberately not written to `audit_logs`.
 - **Routing is lexical, not agentic.** `processBaselineQuery` in `agent.ts`
   routes on regex/heuristics; the model never picks a tool or retrieves twice.
   The only LLM calls besides the single RAG generation are in the L0/L1 admin
