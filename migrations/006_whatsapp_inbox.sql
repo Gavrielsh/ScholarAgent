@@ -267,22 +267,29 @@ CREATE TRIGGER whatsapp_inbox_flood
 -- Recovery and retention. SECURITY DEFINER, EXECUTE for runtime only.
 -- =============================================================================
 
-CREATE OR REPLACE FUNCTION reclaim_stale_inbox()
-RETURNS TABLE (message_id text, sender_id text, kind text)
+-- Return type changed to add dead_promoted. CREATE OR REPLACE cannot do that.
+DROP FUNCTION IF EXISTS reclaim_stale_inbox();
+CREATE FUNCTION reclaim_stale_inbox()
+RETURNS TABLE (message_id text, sender_id text, kind text, dead_promoted integer)
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
 #variable_conflict use_column
+DECLARE
+  promoted integer := 0;
 BEGIN
   -- Stuck rows die before a stale lease is retried, so a 24h-old processing
-  -- row is not returned to the sweeper as work.
+  -- row is not returned to the sweeper as work. dead_promoted is the count of
+  -- that update, repeated on every returned row, so the caller can log it
+  -- even when the only change was a promotion and there is no work left.
   UPDATE whatsapp_inbox
      SET status = 'dead',
          last_error = 'stuck_timeout',
          claimed_at = NULL
    WHERE status IN ('received', 'processing')
      AND created_at < now() - interval '24 hours';
+  GET DIAGNOSTICS promoted = ROW_COUNT;
 
   -- Stale processing goes back to received. Received rows older than 10s are
   -- returned as well, unchanged, so a crash after the insert and before
@@ -298,13 +305,20 @@ BEGIN
              ELSE interval '120 seconds'
            END
     RETURNING message_id, sender_id, kind
+  ),
+  work AS (
+    SELECT reset.message_id, reset.sender_id, reset.kind FROM reset
+    UNION
+    SELECT whatsapp_inbox.message_id, whatsapp_inbox.sender_id, whatsapp_inbox.kind
+      FROM whatsapp_inbox
+     WHERE status = 'received'
+       AND created_at < now() - interval '10 seconds'
   )
-  SELECT reset.message_id, reset.sender_id, reset.kind FROM reset
-  UNION
-  SELECT whatsapp_inbox.message_id, whatsapp_inbox.sender_id, whatsapp_inbox.kind
-    FROM whatsapp_inbox
-   WHERE status = 'received'
-     AND created_at < now() - interval '10 seconds';
+  SELECT work.message_id, work.sender_id, work.kind, promoted FROM work
+  UNION ALL
+  SELECT NULL::text, NULL::text, NULL::text, promoted
+   WHERE promoted > 0
+     AND NOT EXISTS (SELECT 1 FROM work);
 END;
 $$;
 

@@ -922,13 +922,15 @@ async function whatsappInbox(): Promise<void> {
   );
 
   await check("reclaim promotes a 24h-old row to dead and scrubs it", async () => {
-    const result = await query<{ message_id: string }>(
-      `SELECT message_id FROM reclaim_stale_inbox()`
+    const result = await query<{ message_id: string | null; dead_promoted: number }>(
+      `SELECT message_id, dead_promoted FROM reclaim_stale_inbox()`
     );
     assert(
       !result.rows.some((row) => row.message_id === ids.ancient),
       "ancient row was returned as retryable work"
     );
+    const promoted = result.rows.reduce((max, row) => Math.max(max, Number(row.dead_promoted) || 0), 0);
+    assert(promoted >= 1, `dead_promoted was ${promoted}`);
     const row = await inboxRow(ids.ancient);
     assert(row?.status === "dead", `status is ${row?.status}`);
     assert(row?.last_error === "stuck_timeout", `last_error is ${row?.last_error}`);

@@ -7,6 +7,7 @@
 // functions executed as scholaragent_runtime — the app role cannot call them.
 
 import { query, withSenderTransaction } from "@/lib/core/db";
+import { logWarn } from "@/lib/core/logger";
 import { TerminalNotifyError, UserNotifiedFailureError } from "@/lib/core/queue";
 import { truncateInboundMessage } from "@/lib/domain/chat/session/context";
 import type {
@@ -248,15 +249,47 @@ export async function releaseInboxLease(messageId: string): Promise<boolean> {
   return result.rows[0]?.release_inbox_lease === true;
 }
 
-export async function reclaimStaleInbox(): Promise<InboxJobRef[]> {
-  const result = await query<{ message_id: string; sender_id: string; kind: InboxKind }>(
-    `SELECT message_id, sender_id, kind FROM reclaim_stale_inbox()`
+export interface InboxReclaimRow {
+  message_id: string | null;
+  sender_id: string | null;
+  kind: string | null;
+  dead_promoted: number | string | null;
+}
+
+/** Work rows for the sweeper, plus how many rows this pass marked dead. */
+export function readReclaimResult(rows: readonly InboxReclaimRow[]): {
+  jobs: InboxJobRef[];
+  deadPromoted: number;
+} {
+  let deadPromoted = 0;
+  const jobs: InboxJobRef[] = [];
+  for (const row of rows) {
+    const promoted = Number(row.dead_promoted ?? 0);
+    if (Number.isFinite(promoted) && promoted > deadPromoted) deadPromoted = promoted;
+    if (row.message_id && (row.kind === "chat" || row.kind === "document") && row.sender_id) {
+      jobs.push({ messageId: row.message_id, senderId: row.sender_id, kind: row.kind });
+    }
+  }
+  return { jobs, deadPromoted };
+}
+
+/** Interim signal until an outbox can tell the sender. No phone number and no message text. */
+export function logInboxRowsPromotedDead(count: number): void {
+  if (count <= 0) return;
+  logWarn(
+    "inbox_rows_promoted_dead",
+    "Inbox rows older than 24 hours were marked dead.",
+    { count }
   );
-  return result.rows.map((row) => ({
-    messageId: row.message_id,
-    senderId: row.sender_id,
-    kind: row.kind,
-  }));
+}
+
+export async function reclaimStaleInbox(): Promise<InboxJobRef[]> {
+  const result = await query<InboxReclaimRow>(
+    `SELECT message_id, sender_id, kind, dead_promoted FROM reclaim_stale_inbox()`
+  );
+  const { jobs, deadPromoted } = readReclaimResult(result.rows);
+  logInboxRowsPromotedDead(deadPromoted);
+  return jobs;
 }
 
 /**

@@ -1,8 +1,10 @@
 import {
   chatInboxPayload,
   documentInboxPayload,
+  logInboxRowsPromotedDead,
   noteGlobalInboxFlood,
   noteRegisteredFloodAck,
+  readReclaimResult,
   resetGlobalInboxFloodLogForTests,
   resetRegisteredFloodAckForTests,
 } from "@/lib/domain/whatsapp/inbox";
@@ -36,6 +38,32 @@ describe("noteRegisteredFloodAck", () => {
     expect(noteRegisteredFloodAck("+15550000001", windowMs, windowMs)).toBe(false);
     expect(noteRegisteredFloodAck("+15550000002", 2_000, windowMs)).toBe(true);
     expect(noteRegisteredFloodAck("+15550000001", 1_000 + windowMs, windowMs)).toBe(true);
+  });
+});
+
+describe("inbox rows promoted to dead", () => {
+  it("reads the promotion count even when no work row remains", () => {
+    const parsed = readReclaimResult([
+      { message_id: null, sender_id: null, kind: null, dead_promoted: 2 },
+    ]);
+    expect(parsed.deadPromoted).toBe(2);
+    expect(parsed.jobs).toEqual([]);
+  });
+
+  it("logs the count and nothing that could be a phone number or message text", () => {
+    const lines: string[] = [];
+    const spy = jest.spyOn(console, "warn").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    logInboxRowsPromotedDead(0);
+    logInboxRowsPromotedDead(2);
+    spy.mockRestore();
+    expect(lines).toHaveLength(1);
+    const payload = JSON.parse(lines[0] ?? "{}") as { event?: string; meta?: { count?: number } };
+    expect(payload.event).toBe("inbox_rows_promoted_dead");
+    expect(payload.meta?.count).toBe(2);
+    expect(lines[0]).not.toMatch(/\+?\d{8,}/);
+    expect(lines[0]).not.toMatch(/messageBody|sender_id|phone/i);
   });
 });
 
