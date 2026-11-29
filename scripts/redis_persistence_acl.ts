@@ -144,6 +144,14 @@ function assert(cond: unknown, message: string): asserts cond {
   if (!cond) throw new Error(message);
 }
 
+function configPair(result: unknown, name: string): string {
+  assert(
+    Array.isArray(result) && result.length >= 2 && typeof result[1] === "string",
+    `${name} CONFIG GET returned ${String(result)}`
+  );
+  return result[1];
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -362,9 +370,15 @@ async function main(): Promise<void> {
       const appendonly = await admin.config("GET", "appendonly");
       const appendfsync = await admin.config("GET", "appendfsync");
       const policy = await admin.config("GET", "maxmemory-policy");
-      assert(appendonly[1] === "yes", `appendonly=${appendonly[1]}`);
-      assert(appendfsync[1] === "everysec", `appendfsync=${appendfsync[1]}`);
-      assert(policy[1] === "noeviction", `maxmemory-policy=${policy[1]}`);
+      assert(configPair(appendonly, "appendonly") === "yes", `appendonly=${String(appendonly)}`);
+      assert(
+        configPair(appendfsync, "appendfsync") === "everysec",
+        `appendfsync=${String(appendfsync)}`
+      );
+      assert(
+        configPair(policy, "maxmemory-policy") === "noeviction",
+        `maxmemory-policy=${String(policy)}`
+      );
     });
 
     await check("ACL command lists match the entrypoint snapshot", async () => {
