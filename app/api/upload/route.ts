@@ -2,7 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { parsePositiveInt } from "@/lib/core/env";
 import { isAbortError } from "@/lib/core/http/fetchWithTimeout";
-import { logError } from "@/lib/core/logger";
+import {
+  isPayloadTooLargeError,
+  readRequestBodyWithLimit,
+  requestFromLimitedBody,
+} from "@/lib/core/http/readBodyWithLimit";
+import { logError, logWarn } from "@/lib/core/logger";
 import { assertMinimumLevel, canClassifyAtLevel, type PermissionLevel } from "@/lib/security/auth";
 import { extractUserContext, UnauthenticatedError } from "@/lib/security/extractUser";
 import {
@@ -14,6 +19,11 @@ import {
 
 // Per-upload size ceiling, 10 MB unless UPLOAD_MAX_BYTES says otherwise.
 const MAX_FILE_BYTES = parsePositiveInt(process.env.UPLOAD_MAX_BYTES, 10 * 1024 * 1024);
+// Multipart envelope (file + fields + boundary) sits a little above the file cap.
+const MAX_BODY_BYTES = parsePositiveInt(
+  process.env.UPLOAD_BODY_MAX_BYTES,
+  11 * 1024 * 1024
+);
 
 const ALLOWED_MIME_TYPES = new Set<string>([
   "text/plain",
@@ -55,10 +65,26 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     return jsonError(403, "רק צוות מטה ומנהלות הכשרה רשאים להעלות מסמכים.");
   }
 
-  // ── 2. Parse multipart form ──────────────────────────────────────────────
+  // ── 2. Bound the body, then parse multipart form ─────────────────────────
+  // Auth runs first so an anonymous flood is 401 rather than 413. The stream
+  // counter then caps memory before formData() materialises the file.
+  let rawBytes: Uint8Array;
+  try {
+    rawBytes = await readRequestBodyWithLimit(request, MAX_BODY_BYTES);
+  } catch (err) {
+    if (isPayloadTooLargeError(err)) {
+      logWarn("upload_body_too_large", "Upload request exceeded body limit.", {
+        maxBytes: err.maxBytes,
+        userId: user.userId,
+      });
+      return jsonError(413, "גוף הבקשה חורג מהמגבלה המותרת.");
+    }
+    throw err;
+  }
+
   let form: FormData;
   try {
-    form = await request.formData();
+    form = await requestFromLimitedBody(request, rawBytes).formData();
   } catch {
     return jsonError(400, "גוף הבקשה אינו בפורמט multipart/form-data תקין.");
   }

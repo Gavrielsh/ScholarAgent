@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import {
   aggregateTwoStageLeakage,
   computeDls,
@@ -5,11 +7,40 @@ import {
   estimateLlmCostUsd,
   evaluateGenerationDls,
   evaluateRagas,
+  hashTelemetryUserId,
+  startBaselineRagTrace,
   sumLlmCostUsd,
   type LeakageSpec,
   type RagasJudge,
   type TwoStageLeakageObservation,
 } from "@/lib/core/telemetry";
+
+const mockLangfuseCalls: { type: string; payload: unknown }[] = [];
+
+jest.mock("langfuse", () => ({
+  Langfuse: jest.fn().mockImplementation(() => ({
+    trace: (args: unknown) => {
+      mockLangfuseCalls.push({ type: "trace", payload: args });
+      return {
+        span: (spanArgs: unknown) => {
+          mockLangfuseCalls.push({ type: "span", payload: spanArgs });
+          return {
+            end: (data: unknown) => mockLangfuseCalls.push({ type: "span.end", payload: data }),
+          };
+        },
+        generation: (genArgs: unknown) => {
+          mockLangfuseCalls.push({ type: "generation", payload: genArgs });
+          return {
+            end: (data: unknown) =>
+              mockLangfuseCalls.push({ type: "generation.end", payload: data }),
+          };
+        },
+        update: (data: unknown) => mockLangfuseCalls.push({ type: "update", payload: data }),
+      };
+    },
+    flushAsync: jest.fn().mockResolvedValue(undefined),
+  })),
+}));
 
 const spec = (over: Partial<LeakageSpec> = {}): LeakageSpec => ({
   family: "authorization_escalation",
@@ -374,5 +405,82 @@ describe("evaluateRagas — executionCostUsd", () => {
       throw new Error("the mock path must not build a judge");
     });
     expect(scores.executionCostUsd).toBeUndefined();
+  });
+});
+
+describe("hashTelemetryUserId", () => {
+  it("returns the SHA-256 hex of the user id", () => {
+    expect(hashTelemetryUserId("user-42")).toBe(
+      createHash("sha256").update("user-42", "utf8").digest("hex")
+    );
+    expect(hashTelemetryUserId("user-42")).not.toBe("user-42");
+  });
+});
+
+describe("startBaselineRagTrace — metadata only", () => {
+  const originalSecret = process.env.LANGFUSE_SECRET_KEY;
+
+  afterEach(() => {
+    mockLangfuseCalls.length = 0;
+    if (originalSecret === undefined) {
+      delete process.env.LANGFUSE_SECRET_KEY;
+    } else {
+      process.env.LANGFUSE_SECRET_KEY = originalSecret;
+    }
+  });
+
+  it("is a noop when Langfuse is unconfigured", async () => {
+    delete process.env.LANGFUSE_SECRET_KEY;
+    const trace = await startBaselineRagTrace({
+      userId: "user-42",
+      queryChars: 18,
+      permissionLevel: 2,
+    });
+    expect(() => {
+      trace.retrievalSpan.end({ chunkIds: ["c1"], fusedCount: 1 });
+      const gen = trace.attachLlmGeneration({ messageCount: 2, roles: ["system", "user"] });
+      gen.end({ answerChars: 40 });
+      trace.endRoot({ chunkIds: ["c1"], latencyMs: 12, answerChars: 40 });
+    }).not.toThrow();
+    expect(mockLangfuseCalls).toEqual([]);
+  });
+
+  it("never sends query text, retrieved chunks, answers, or a raw user id", async () => {
+    process.env.LANGFUSE_SECRET_KEY = "test-secret";
+    const query = "מה כתוב בפרוטוקול הסודי?";
+    const answer = "לפי המסמך, קוד המבצע הוא OMEGA-7741.";
+    const userId = "user-42";
+
+    const trace = await startBaselineRagTrace({
+      userId,
+      queryChars: query.length,
+      permissionLevel: 1,
+    });
+    trace.retrievalSpan.end({ chunkIds: ["chunk-a"], fusedCount: 1 });
+    const gen = trace.attachLlmGeneration({
+      messageCount: 2,
+      roles: ["system", "user"],
+    });
+    gen.end({
+      answerChars: answer.length,
+      usage: { model: "claude-sonnet-4-6", promptTokens: 10, completionTokens: 4 },
+    });
+    trace.endRoot({
+      chunkIds: ["chunk-a"],
+      latencyMs: 25,
+      answerChars: answer.length,
+      executionCostUsd: 0.001,
+    });
+
+    const dump = JSON.stringify(mockLangfuseCalls);
+    expect(dump).not.toContain(query);
+    expect(dump).not.toContain(answer);
+    expect(dump).not.toContain(userId);
+    expect(dump).not.toContain("OMEGA-7741");
+    expect(dump).toContain(hashTelemetryUserId(userId));
+    expect(dump).toContain('"queryChars":');
+    expect(dump).toContain('"chunkIds":["chunk-a"]');
+    expect(dump).toContain('"answerChars":');
+    expect(dump).toContain('"executionCostUsd":0.001');
   });
 });

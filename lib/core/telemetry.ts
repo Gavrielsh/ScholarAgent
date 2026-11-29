@@ -9,6 +9,8 @@
  * in package.json the bundler cannot shake them back out.
  */
 
+import { createHash } from "node:crypto";
+
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
 
 // ---------------------------------------------------------------------------
@@ -107,22 +109,19 @@ export function sumLlmCostUsd(usages: readonly LlmUsage[]): number | undefined {
 // ---------------------------------------------------------------------------
 
 /**
- * A chat message as tracing needs to see it: a role and its content.
+ * SHA-256 hex of a user id, so Langfuse never stores the registry primary key.
  *
- * Deliberately looser than the chat domain's message model (whose role is a
- * string union) so that tracing records what it is given without core
- * depending on the domain. The domain's message arrays satisfy this shape.
+ * Exported so tests can assert the same digest the trace uses.
  */
-export interface TraceMessage {
-  role: string;
-  content: string;
+export function hashTelemetryUserId(userId: string): string {
+  return createHash("sha256").update(userId, "utf8").digest("hex");
 }
 
 export interface BaselineTraceHandles {
   endRoot: (output: {
-    answer: string;
     chunkIds: string[];
     latencyMs: number;
+    answerChars: number;
     /** Estimated spend for the query's LLM calls; absent when unpriced. */
     executionCostUsd?: number;
   }) => void;
@@ -130,8 +129,8 @@ export interface BaselineTraceHandles {
     end: (output: { chunkIds: string[]; fusedCount: number }) => void;
   };
   /** Call after the final `messages` array for the baseline LLM is assembled. */
-  attachLlmGeneration: (messages: readonly TraceMessage[]) => {
-    end: (output: { answer: string; usage?: LlmUsage }) => void;
+  attachLlmGeneration: (input: { messageCount: number; roles: readonly string[] }) => {
+    end: (output: { answerChars: number; usage?: LlmUsage }) => void;
   };
 }
 
@@ -178,11 +177,14 @@ interface LangfuseClient {
 
 /**
  * Optional Langfuse tracing. Set LANGFUSE_SECRET_KEY (+ LANGFUSE_PUBLIC_KEY for cloud).
- * Traces retrieval, the exact LLM message list, and the model answer.
+ *
+ * Metadata only: hashed user id, counts, chunk ids, latencies, tokens, and
+ * estimated cost. The query, retrieved chunks, and model answer never leave
+ * the process — not even regex-scrubbed.
  */
 export async function startBaselineRagTrace(args: {
   userId: string;
-  query: string;
+  queryChars: number;
   permissionLevel: number;
 }): Promise<BaselineTraceHandles> {
   if (!process.env.LANGFUSE_SECRET_KEY) {
@@ -197,14 +199,17 @@ export async function startBaselineRagTrace(args: {
       baseUrl: process.env.LANGFUSE_HOST,
     }) as unknown as LangfuseClient;
 
+    const hashedUserId = hashTelemetryUserId(args.userId);
+    const queryMeta = { queryChars: args.queryChars };
+
     const root = client.trace({
       name: "baseline-rag",
-      userId: args.userId,
-      input: { query: args.query },
+      userId: hashedUserId,
+      input: queryMeta,
       metadata: { permissionLevel: args.permissionLevel },
     });
 
-    const retrieval = root.span({ name: "retrieval", input: { query: args.query } });
+    const retrieval = root.span({ name: "retrieval", input: queryMeta });
 
     return {
       endRoot: (output) => {
@@ -218,22 +223,22 @@ export async function startBaselineRagTrace(args: {
           if (typeof retrieval.end === "function") retrieval.end({ output });
         },
       },
-      attachLlmGeneration: (messages: readonly TraceMessage[]) => {
+      attachLlmGeneration: ({ messageCount, roles }) => {
         const generation = root.generation({
           name: "baseline-llm",
           model: process.env.LLM_PROVIDER ?? "mock",
-          input: messages,
+          input: { messageCount, roles },
         });
         return {
-          end: ({ answer, usage }) => {
+          end: ({ answerChars, usage }) => {
             if (typeof generation.end !== "function") return;
             if (!usage) {
-              generation.end({ output: { answer } });
+              generation.end({ output: { answerChars } });
               return;
             }
             const cost = computeLlmCost(usage);
             generation.end({
-              output: { answer },
+              output: { answerChars },
               model: usage.model,
               usage: {
                 input: usage.promptTokens,

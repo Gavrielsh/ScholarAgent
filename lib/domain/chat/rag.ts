@@ -242,7 +242,7 @@ export async function runBaselineRagCore(input: BaselineRagInput): Promise<Basel
 
   const trace = await startBaselineRagTrace({
     userId: userContext.userId,
-    query,
+    queryChars: query.length,
     permissionLevel: userContext.permissionLevel,
   });
 
@@ -343,7 +343,10 @@ export async function runBaselineRagCore(input: BaselineRagInput): Promise<Basel
     },
   ];
 
-  const genTrace = trace.attachLlmGeneration(llmMessages);
+  const genTrace = trace.attachLlmGeneration({
+    messageCount: llmMessages.length,
+    roles: llmMessages.map((message) => message.role),
+  });
   let usage: LlmUsage | undefined;
   const generated = await adapter.generateText({
     messages: llmMessages,
@@ -356,14 +359,14 @@ export async function runBaselineRagCore(input: BaselineRagInput): Promise<Basel
     },
   });
   const answer = formatWhatsAppMarkdown(generated);
-  genTrace.end({ answer, usage });
+  genTrace.end({ answerChars: answer.length, usage });
 
   const executionCostUsd = usage ? sumLlmCostUsd([usage]) : undefined;
   const latencyMs = Date.now() - startMs;
   trace.endRoot({
-    answer,
     chunkIds: retrievedChunks.map((c) => c.id),
     latencyMs,
+    answerChars: answer.length,
     executionCostUsd,
   });
 

@@ -8,6 +8,10 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { parsePositiveInt } from "@/lib/core/env";
+import {
+  isPayloadTooLargeError,
+  readRequestBodyWithLimit,
+} from "@/lib/core/http/readBodyWithLimit";
 import { enqueueDocumentIngestion } from "@/lib/domain/ingestion/worker";
 import { enqueueWhatsAppIncomingMessage } from "@/lib/domain/whatsapp/worker";
 import {
@@ -45,6 +49,12 @@ const DOCUMENT_RECEIPT_MESSAGE = "המסמך התקבל ונכנס לתור עי
 const RECEIPT_TIMEOUT_MS = parsePositiveInt(
   process.env.WHATSAPP_WEBHOOK_RECEIPT_TIMEOUT_MS,
   2_500
+);
+
+/** Inbound webhook envelope cap. Meta's chat payloads are kilobytes, not megabytes. */
+const WEBHOOK_MAX_BYTES = parsePositiveInt(
+  process.env.WHATSAPP_WEBHOOK_MAX_BYTES,
+  1024 * 1024
 );
 
 /** The only success response Meta needs. Kept byte-small and allocation-cheap. */
@@ -134,8 +144,22 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 }
 
 export async function POST(request: NextRequest): Promise<Response> {
-  // 1 — Authenticate the payload against the raw body bytes.
-  const rawBody = await request.text();
+  // 1 — Bound the body, then authenticate against the raw UTF-8 bytes.
+  // Content-Length is a fast reject; the stream counter is the real cap.
+  // HMAC and JSON.parse both run only after the body is known to fit.
+  let rawBytes: Uint8Array;
+  try {
+    rawBytes = await readRequestBodyWithLimit(request, WEBHOOK_MAX_BYTES);
+  } catch (err) {
+    if (isPayloadTooLargeError(err)) {
+      logWarn("whatsapp_webhook_payload_too_large", "Inbound webhook exceeded body limit.", {
+        maxBytes: err.maxBytes,
+      });
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    throw err;
+  }
+  const rawBody = new TextDecoder("utf-8").decode(rawBytes);
 
   const signatureVerdict = verifyMetaSignature(
     rawBody,
@@ -146,7 +170,7 @@ export async function POST(request: NextRequest): Promise<Response> {
     (signatureVerdict === "unconfigured" && isWebhookSignatureRequired())
   ) {
     logError("whatsapp_webhook_signature_rejected", new Error("Invalid X-Hub-Signature-256"), {
-      bodyBytes: rawBody.length,
+      bodyBytes: rawBytes.byteLength,
       verdict: signatureVerdict,
     });
     return new Response("Forbidden", { status: 403 });
