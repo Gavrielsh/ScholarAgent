@@ -85,6 +85,8 @@ function resolveReportLevels(requesterPermissionLevel: PermissionLevel): Permiss
  * `WHERE u.permission_level = ANY($1)` clause is an app-level guarantee on top of
  * the `rls_chat_history_select` RLS policy (set via withRlsTransaction below), so
  * unauthorized rows are excluded even if one of the two layers is misconfigured.
+ * That policy allows L0 every row, L1 only L2/L3 senders, and L2/L3 only their
+ * own `sender_id`.
  */
 async function fetchTodayStaffChatHistories(
   requesterPermissionLevel: PermissionLevel

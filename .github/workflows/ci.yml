@@ -146,7 +146,7 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
-      # Applies 001 → 004 as the bootstrap superuser so CREATE EXTENSION and
+      # Applies 001 → 005 as the bootstrap superuser so CREATE EXTENSION and
       # CREATE ROLE succeed, then ALTER ROLE sets the runtime/migrator passwords
       # used by ingest and eval:seed below.
       - name: Apply Migrations

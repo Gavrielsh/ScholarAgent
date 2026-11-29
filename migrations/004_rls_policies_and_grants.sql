@@ -114,8 +114,11 @@ CREATE POLICY rls_ingested_documents_delete ON ingested_documents
 -- =============================================================================
 -- 4. Policies — chat_history
 -- =============================================================================
--- SELECT: own rows when app.sender_id is set; full bypass for L0; L2/L3
--- sender scope for any other session that set app.user_permission_level.
+-- SELECT:
+--   * own rows when app.sender_id is set (volunteer path);
+--   * L0 reads every row (staff reports / history Q&A);
+--   * L0/L1 may read rows whose sender is L2 or L3 (adminHistory.ts).
+-- L2/L3 with only a permission GUC cannot read a peer's transcript.
 -- INSERT: only the sender identified by app.sender_id.
 
 DROP POLICY IF EXISTS rls_chat_history_select ON chat_history;
@@ -128,8 +131,7 @@ CREATE POLICY rls_chat_history_select ON chat_history
     )
     OR current_setting('app.user_permission_level', true) = '0'
     OR (
-      current_setting('app.user_permission_level', true) IS NOT NULL
-      AND current_setting('app.user_permission_level', true) <> ''
+      current_setting('app.user_permission_level', true) IN ('0', '1')
       AND EXISTS (
         SELECT 1 FROM users u
          WHERE u.phone_number = chat_history.sender_id
@@ -149,6 +151,8 @@ CREATE POLICY rls_chat_history_insert ON chat_history
 -- =============================================================================
 -- 5. Policies — user_memories
 -- =============================================================================
+-- SELECT: own row, or L0 (admin reports). L1/L2/L3 cannot read another sender.
+-- INSERT/UPDATE: strictly the owning sender.
 
 DROP POLICY IF EXISTS rls_user_memories_select ON user_memories;
 CREATE POLICY rls_user_memories_select ON user_memories

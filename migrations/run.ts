@@ -6,6 +6,7 @@
 //   002_corpus_and_retrieval   knowledge_base, ingested_documents, cascade
 //   003_users_chat_and_ops     users, chat_history, user_memories, audit_logs, knowledge_gaps
 //   004_rls_policies_and_grants ENABLE/FORCE RLS, policies, explicit GRANT/REVOKE
+//   005_rls_chat_and_grants_hardening L0/L1 staff-report scope; L2/L3 own-sender only
 //
 // First boot connects as the Docker bootstrap superuser (DATABASE_URL).
 // Subsequent DDL can use DATABASE_MIGRATOR_URL once the migrator role exists.

@@ -7,14 +7,19 @@
  * workers and Jest, which cannot transform ESM inside node_modules and failed
  * to load four suites outright. Only the upload route authenticates a request,
  * so only the upload route pays for the JWT machinery.
+ *
+ * The JWT proves identity (`sub`) only. Authorization (permission level, role,
+ * organization) comes exclusively from the PostgreSQL `users` table. Claims in
+ * `user_metadata` / `app_metadata` are never trusted: `user_metadata` is
+ * end-user writable in Supabase, and a deleted registry row must deny access
+ * immediately rather than fall back to a still-valid token.
  */
 
 import type { NextRequest } from "next/server";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
-import { lookupUserById, type PermissionLevel, type UserContext } from "@/lib/security/auth";
+import { lookupUserById, type UserContext } from "@/lib/security/auth";
 
-const VALID_LEVELS: ReadonlySet<number> = new Set([0, 1, 2, 3]);
 let cachedJwks: ReturnType<typeof createRemoteJWKSet> | null = null;
 let cachedJwksUrl: string | null = null;
 
@@ -27,16 +32,6 @@ export class UnauthenticatedError extends Error {
 
 type SupabaseJwtPayload = {
   sub?: string;
-  role?: string;
-  permission_level?: number | string;
-  role_name?: string;
-  app_metadata?: {
-    permission_level?: number | string;
-    role_name?: string;
-  };
-  user_metadata?: {
-    organization_id?: string;
-  };
 };
 
 function getBearerToken(request: NextRequest): string {
@@ -50,25 +45,6 @@ function getBearerToken(request: NextRequest): string {
     throw new UnauthenticatedError("פורמט Authorization אינו תקין.");
   }
   return token;
-}
-
-/**
- * Authorization claims come from service-role-writable `app_metadata` (or a
- * top-level custom claim). `user_metadata` is end-user writable in Supabase and
- * must never grant privilege.
- */
-function parsePermissionLevel(payload: SupabaseJwtPayload): PermissionLevel {
-  const raw = payload.permission_level ?? payload.app_metadata?.permission_level;
-  const parsed = Number.parseInt(String(raw), 10);
-  if (!Number.isInteger(parsed) || !VALID_LEVELS.has(parsed)) {
-    throw new UnauthenticatedError("permission_level לא נמצא או אינו תקין באסימון.");
-  }
-  return parsed as PermissionLevel;
-}
-
-function parseRoleName(payload: SupabaseJwtPayload, permissionLevel: PermissionLevel): string {
-  const roleFromClaims = payload.role_name ?? payload.app_metadata?.role_name;
-  return roleFromClaims?.trim() || payload.role || `L${permissionLevel}`;
 }
 
 function supabaseIssuerUrl(): string {
@@ -111,17 +87,8 @@ export async function extractUserContext(request: NextRequest): Promise<UserCont
   }
 
   const fromDb = await lookupUserById(userId);
-  if (fromDb) {
-    return fromDb;
+  if (!fromDb) {
+    throw new UnauthenticatedError("המשתמש אינו רשום במערכת.");
   }
-
-  const permissionLevel = parsePermissionLevel(payload);
-  const roleName = parseRoleName(payload, permissionLevel);
-  const organizationId = payload.user_metadata?.organization_id;
-  return {
-    userId,
-    permissionLevel,
-    roleName,
-    organizationId,
-  };
+  return fromDb;
 }
