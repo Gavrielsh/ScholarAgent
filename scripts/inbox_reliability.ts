@@ -146,11 +146,12 @@ async function registeredCapAck(): Promise<void> {
   console.log(chalk.bold("\n  Registered sender over the high cap\n"));
   const sender = `+1555120${RUN}`;
   const originalFetch = globalThis.fetch;
-  const graph = { calls: 0 };
+  const graph = { calls: 0, bodies: [] as string[] };
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = graphUrl(input);
     if (url.includes("graph.facebook.com") || url.includes("/messages")) {
       graph.calls += 1;
+      graph.bodies.push(typeof init?.body === "string" ? init.body : "");
       return new Response(JSON.stringify({ messages: [{ id: "wamid.OUT" }] }), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -183,6 +184,14 @@ async function registeredCapAck(): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 50));
       assert(first === 200 && second === 200, `statuses ${first} ${second}`);
       assert(graph.calls === 1, `Graph calls: ${graph.calls}`);
+      const sent = graph.bodies.join("\n");
+      assert(sent.includes("יש עומס כבד כרגע"), "ack did not mention the heavy load");
+      assert(sent.includes("נסו שוב בקרוב"), "ack did not ask for a short retry");
+      assert(
+        sent.includes("אם ההודעה דחופה נסו שוב בעוד כמה דקות"),
+        "ack did not tell an urgent sender to try again in a few minutes"
+      );
+      assert(!sent.includes("התקבלה"), "ack claimed the message was received");
       const extra = await withServiceClient(async (client) => {
         const result = await client.query<{ count: string }>(
           `SELECT count(*)::text AS count

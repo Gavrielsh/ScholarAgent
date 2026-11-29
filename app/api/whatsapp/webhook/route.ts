@@ -44,8 +44,8 @@ export const runtime = "nodejs";
 
 const DOCUMENT_RECEIPT_MESSAGE = "המסמך התקבל ונכנס לתור עיבוד.";
 
-/** One short notice when a registered sender is over the high inbox cap. Not a claim that the extra messages were stored. */
-const REGISTERED_FLOOD_ACK = "ההודעה התקבלה, נטפל בה בהקדם";
+/** Over-cap notice. The body was not stored, so this must not say the message was received. */
+const REGISTERED_FLOOD_ACK = "יש עומס כבד כרגע. נסו שוב בקרוב, ואם ההודעה דחופה נסו שוב בעוד כמה דקות.";
 
 /**
  * Budget for the receipt send, well inside Meta's webhook patience.
