@@ -150,15 +150,15 @@ jobs:
 
       # Same image, redis.conf, entrypoint and ACL as local compose. The
       # vanilla `services.redis` ping-without-auth container cannot exercise
-      # this; test:redis also docker-kills the container and runs
-      # `compose down` / `up`, which would fight a GHA service container.
+      # this; test:redis also docker-kills that container and recreates it
+      # with `compose rm -sf redis` / `up -d redis`, which would fight a GHA service container.
       - name: Start Redis (compose ACL + AOF)
         run: docker compose up -d redis
 
       - name: Redis Persistence and ACL
         run: npm run test:redis
 
-      # Applies 001 → 005 as the bootstrap superuser so CREATE EXTENSION and
+      # Applies 001 → 006 as the bootstrap superuser so CREATE EXTENSION and
       # CREATE ROLE succeed, then ALTER ROLE sets the runtime/migrator passwords
       # used by ingest and eval:seed below.
       - name: Apply Migrations
@@ -172,6 +172,9 @@ jobs:
 
       - name: Multi-table RLS Integration
         run: npm run test:rls
+
+      - name: Inbox reliability
+        run: npm run test:inbox
 
       - name: Ingest Evaluation Corpus
         run: npm run ingest -- --base local_data/eval_corpus

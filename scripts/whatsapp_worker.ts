@@ -21,10 +21,13 @@ import { closeRedisClient } from "@/lib/core/redis";
 import {
   closeDocumentIngestionQueue,
   createDocumentIngestionWorker,
+  enqueueDocumentInboxJob,
 } from "@/lib/domain/ingestion/worker";
+import { purgeWhatsAppInbox, reclaimStaleInbox } from "@/lib/domain/whatsapp/inbox";
 import {
   closeWhatsAppIncomingQueue,
   createWhatsAppIncomingWorker,
+  enqueueWhatsAppInboxJob,
   getWhatsAppIncomingQueue,
 } from "@/lib/domain/whatsapp/worker";
 import {
@@ -60,6 +63,8 @@ if (!process.env.WHATSAPP_ACCESS_TOKEN?.trim() || !process.env.WHATSAPP_PHONE_NU
  * Postgres teardown that follows.
  */
 const SHUTDOWN_TIMEOUT_MS = parsePositiveInt(process.env.WORKER_SHUTDOWN_TIMEOUT_MS, 25_000);
+const INBOX_SWEEP_INTERVAL_MS = parsePositiveInt(process.env.INBOX_SWEEP_INTERVAL_MS, 5_000);
+const INBOX_PURGE_INTERVAL_MS = parsePositiveInt(process.env.INBOX_PURGE_INTERVAL_MS, 60 * 60 * 1000);
 
 /** Absolute ceiling. If the graceful path itself wedges, exit anyway. */
 const FORCE_EXIT_TIMEOUT_MS = SHUTDOWN_TIMEOUT_MS + 5_000;
@@ -70,10 +75,71 @@ const documentWorker: Worker = createDocumentIngestionWorker();
 // per job, with nobody waiting on the result.
 const memoryWorker: Worker = createMemorySummarizationWorker();
 
+let sweepInFlight = false;
+let purgeInFlight = false;
+
+/** Re-enqueues inbox rows the webhook accepted but no live worker is finishing. */
+async function sweepInbox(): Promise<void> {
+  if (sweepInFlight) return;
+  sweepInFlight = true;
+  try {
+    const rows = await reclaimStaleInbox();
+    let enqueued = 0;
+    for (const row of rows) {
+      try {
+        if (row.kind === "document") await enqueueDocumentInboxJob(row);
+        else await enqueueWhatsAppInboxJob(row);
+        enqueued += 1;
+      } catch (err) {
+        logError("inbox_sweep_enqueue_failed", err, { messageId: row.messageId, kind: row.kind });
+      }
+    }
+    if (enqueued > 0) {
+      logInfo("inbox_sweep_reenqueued", "Re-enqueued inbox rows that were not on a live worker.", {
+        count: enqueued,
+      });
+    }
+  } catch (err) {
+    logError("inbox_sweep_failed", err);
+  } finally {
+    sweepInFlight = false;
+  }
+}
+
+/** Idempotent. A second run in the same hour deletes nothing new. */
+async function purgeInbox(): Promise<void> {
+  if (purgeInFlight) return;
+  purgeInFlight = true;
+  try {
+    const removed = await purgeWhatsAppInbox();
+    if (removed > 0) {
+      logInfo("inbox_purge_completed", "Purged expired inbox metadata.", { removed });
+    }
+  } catch (err) {
+    logError("inbox_purge_failed", err);
+  } finally {
+    purgeInFlight = false;
+  }
+}
+
+const inboxSweepTimer = setInterval(() => {
+  void sweepInbox();
+}, INBOX_SWEEP_INTERVAL_MS);
+inboxSweepTimer.unref?.();
+
+const inboxPurgeTimer = setInterval(() => {
+  void purgeInbox();
+}, INBOX_PURGE_INTERVAL_MS);
+inboxPurgeTimer.unref?.();
+
+void sweepInbox();
+
 logInfo("whatsapp_worker_started", "WhatsApp queue consumers are running.", {
   queues: [chatWorker.name, documentWorker.name, memoryWorker.name],
   pid: process.pid,
   shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS,
+  inboxSweepIntervalMs: INBOX_SWEEP_INTERVAL_MS,
+  inboxPurgeIntervalMs: INBOX_PURGE_INTERVAL_MS,
 });
 
 void (async () => {
@@ -144,6 +210,8 @@ async function shutdown(signal: string): Promise<void> {
     return;
   }
   shuttingDown = true;
+  clearInterval(inboxSweepTimer);
+  clearInterval(inboxPurgeTimer);
 
   logInfo("whatsapp_worker_shutdown", `Received ${signal}, draining.`, {
     timeoutMs: SHUTDOWN_TIMEOUT_MS,
@@ -164,9 +232,9 @@ async function shutdown(signal: string): Promise<void> {
   // `worker.close()` (force = false) stops the fetch loop immediately and then
   // waits for handlers already running. Anything still in flight when the
   // timeout fires stays in the queue with an expired lock and is retried by
-  // another instance — safe, because both pipelines are idempotent on the Meta
-  // message id (migration 001, for chat and documents alike) and the
-  // Redis claim survives.
+  // another instance. The inbox row stays until the sweeper reclaims a stale
+  // lease, and the BullMQ job id stays the same, so the retry does not create
+  // a second job.
   //
   // Drained in parallel: run sequentially, a long ingestion job could consume
   // the entire grace period and leave the chat worker to be SIGKILLed mid-turn.

@@ -62,7 +62,7 @@ imports from `domain` is a review-blocking defect.
 
 ```
 app/api/                     Next.js App Router endpoints
-  whatsapp/webhook/route.ts  Verify → claim → enqueue → ACK. Nothing else.
+  whatsapp/webhook/route.ts  Verify → one inbox INSERT → enqueue → ACK. No LLM.
   upload/route.ts            Authenticated document upload
   webhooks/document-deleted/ Drive deletion fan-in
 
@@ -70,7 +70,7 @@ lib/core/                    Technology-facing infrastructure, no business rules
   db.ts                      Pools, RLS transactions, hybrid retrieval, RRF
   db/accessLevel.ts          AccessLevel 0..3 — dependency-free tier contract
   queue.ts                   BullMQ connection, deadline race, attempt accounting
-  redis.ts                   Redis client + the webhook idempotency claim
+  redis.ts                   Redis client. Webhook idempotency is whatsapp_inbox; the old SET NX helpers remain unused by the route.
   telemetry.ts               Langfuse tracing (metadata-only spans), RAGAS, DLS,
                              per-model price table → executionCostUsd
   irMetrics.ts               Recall@k, MRR, NDCG for the retrieval benchmark
@@ -90,11 +90,12 @@ lib/domain/
             knowledgeGaps.ts, state.ts (ChatMessage leaf), session/
   ingestion/pipeline.ts (chunking, extraction, ingest), embeddings.ts,
             retrieval.ts, retrievalArms.ts, worker.ts
-  whatsapp/ webhook.ts (parsing/safety), worker.ts (the real work), client.ts, types.ts
+  whatsapp/ webhook.ts (parsing/safety), worker.ts (the real work), inbox.ts, client.ts, types.ts
   admin/    auditLogs.ts
 
 migrations/                  001 identities, 002 corpus, 003 users/chat/ops,
-                             004 RLS policies/grants, 005 chat/memory hardening, run.ts
+                             004 RLS policies/grants, 005 chat/memory hardening,
+                             006 whatsapp_inbox, run.ts
 scripts/                     Operational entry points, snake_case, via `node --import tsx`
 local_data/eval_corpus/      15-document L0/L1/L2 synthetic corpus for the thesis
 docs/                        Research proposals, AI-contribution plan, empirical results
@@ -251,9 +252,21 @@ seconds. The order is fixed:
 1. Cap the body (`WHATSAPP_WEBHOOK_MAX_BYTES`, default 1 MiB) on the stream,
    then verify `X-Hub-Signature-256` against the bounded UTF-8 bytes (413 / 403).
 2. Drop status-only and unroutable payloads with a 200.
-3. Claim the message id with a single Redis `SET NX` — the idempotency guard.
-4. Enqueue to the queue that owns the delivery kind.
-5. For documents only, **fire-and-forget** the "received, queued" receipt.
+3. Insert one `whatsapp_inbox` row (`received`). That unique `message_id` is the
+   accept record. Postgres down → 503. A duplicate or a flood cap → 200.
+   The BullMQ job carries `{ messageId, senderId, kind }` only.
+   Unknown senders are capped at 20 rows / 10 minutes (`SAF01`, silent 200).
+   Registered senders (a row in `users`) are capped at 120 / 10 minutes
+   (`whatsapp_inbox_limits`, migrator-owned). Past that cap the insert is
+   rejected (`SAF04`) and the route sends one Hebrew acknowledgment per
+   sender per 10 minutes, fired and not awaited, aborted at
+   `WHATSAPP_WEBHOOK_RECEIPT_TIMEOUT_MS`. The global 300 / minute cap still
+   applies only to senders absent from `users`.
+4. Enqueue. Failure or a 2s timeout still ACKs: the row stays `received` and the
+   sweeper in `scripts/whatsapp_worker.ts` re-enqueues it. Redis down is no
+   longer a 503.
+5. For documents only, **fire-and-forget** the "received, queued" receipt when
+   enqueue succeeded.
 6. ACK.
 
 Step 5 is the non-blocking part and the reason it is safe:
@@ -276,15 +289,19 @@ container per compose service), not on a runtime that freezes after `return`.
 Chat messages intentionally skip the receipt: the worker's read receipt and
 typing indicator already cover it.
 
-**Nothing that touches Postgres or an LLM belongs in this file.** The RBAC gate
-is a database round trip, so it lives in the ingestion worker (`authorizeSender`
-in `lib/domain/ingestion/pipeline.ts`). A consequence worth knowing: an
-unauthorized sender receives the queued-receipt first and the permission error
-second.
+**The only Postgres call in this file is that one inbox insert.** No LLM call
+belongs here. The RBAC gate is a further database round trip, so it lives in
+the ingestion worker (`authorizeSender` in `lib/domain/ingestion/pipeline.ts`).
+A consequence worth knowing: an unauthorized sender receives the queued-receipt
+first and the permission error second. The worker's inbox lease, not a Redis
+`SET NX`, is what a retried job claims. Terminal inbox rows scrub the payload.
+`reclaim_stale_inbox` and `purge_whatsapp_inbox` are migrator-owned definer
+functions; `scholaragent_app` cannot execute them.
 
-Two deliberate non-200s: Redis unavailable at claim time, and enqueue failure
-(which also releases the claim). Both return 503 so Meta's redelivery acts as
-the durability mechanism. Do not "fix" these into 200s.
+Postgres down on the inbox insert is the 503. Enqueue failure or a flood cap
+ACKs 200: the row is either durable for the sweeper, or the insert was
+rejected on purpose and a redelivery would not help. Do not turn those into
+503s.
 
 ---
 
@@ -329,6 +346,7 @@ module boundaries on purpose.
   defensively — copy that pattern rather than picking one.
 - **Every migration stamps `schema_migrations`.** New files **must** end with
   `INSERT INTO schema_migrations … ON CONFLICT DO NOTHING`, as 001–005 do.
+- Migration 006 is frozen once merged; any later change goes into 007 or later, because there are no checksums yet.
 - **Cost telemetry is metadata-only in Langfuse.** Adapters report provider token usage through
   `GenerateTextInput.onUsage`; `computeLlmCost` / `estimateLlmCostUsd` in
   `lib/core/telemetry.ts` price it from a per-model list-price table and return

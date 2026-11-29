@@ -15,6 +15,7 @@ Companion documents:
 ```sh
 docker compose up -d                              # postgres + redis (needs REDIS_*_PASSWORD in .env)
 npm run migrate                                   # creates the three identities; self-check must pass
+# Applying 006 on a database that already has 001–005: docs/applying_006.md
 npm test                                          # expect: 285 passed, 23 suites
 npm run test:rls                                  # multi-table RLS matrix against live Postgres
 npm run test:redis                                # AOF restart survival + Redis ACL
@@ -193,11 +194,12 @@ Only if asked about production engineering.
 
 | Lines | Point |
 |---|---|
-| **1–5** | File header: verify, claim, enqueue, ACK — nothing touching Postgres or an LLM belongs here. |
-| **146–177** | Stream body cap (1 MiB) first; then HMAC-SHA256 against the bounded UTF-8 bytes; then `JSON.parse`. |
-| **192–211** | Redis `SET NX` idempotency claim; Redis down → 503 so Meta redelivers (the only durability mechanism available). |
-| **236–250** | The non-blocking receipt: `void sendQueuedReceipt(...)` — fired, not awaited, because `sendWhatsAppTextMessage` retries up to 5 times over tens of seconds, and Meta redelivers anything not ACKed within seconds. |
-| **253** | The ACK. |
+| **1–6** | File header: verify, one inbox insert, enqueue, ACK. No LLM call belongs here. |
+| **175–206** | Stream body cap (1 MiB) first; then HMAC-SHA256 against the bounded UTF-8 bytes; then `JSON.parse`. |
+| **245–289** | One `whatsapp_inbox` insert. Postgres down → 503. Duplicate or flood → 200. Redis is not the accept record. |
+| **139–158, 291–309** | Enqueue is best-effort and bounded by a 2s timeout. Failure still ACKs; the worker sweeper re-enqueues a stale `received` row. |
+| **311–325** | The non-blocking receipt, only after a successful enqueue: `void sendQueuedReceipt(...)`. |
+| **327–328** | The ACK. |
 
 ---
 

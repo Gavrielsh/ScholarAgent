@@ -21,6 +21,7 @@ import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { redactPhone } from "@/lib/security/auth";
 import { isAbortError } from "@/lib/core/http/fetchWithTimeout";
 import { markMessageReadAndTyping, startTypingKeepAlive } from "@/lib/domain/whatsapp/client";
+import { chatEventFromInbox, runInboxJob, type InboxJobRef } from "@/lib/domain/whatsapp/inbox";
 import { processIncomingMessage } from "@/lib/domain/whatsapp/webhook";
 
 // -------------------------------------------------------------------------
@@ -30,20 +31,20 @@ import { processIncomingMessage } from "@/lib/domain/whatsapp/webhook";
 const DEFAULT_JOB_ATTEMPTS = 5;
 const DEFAULT_BACKOFF_MS = 2_000;
 
-let incomingQueue: Queue<ParsedInboundEvent> | null = null;
+let incomingQueue: Queue<InboxJobRef> | null = null;
 
 /**
  * BullMQ rejects custom job ids containing a colon. Mirror the document queue
- * sanitiser so a late Meta redelivery cannot create a second chat job after
- * the Redis claim TTL expires.
+ * sanitiser so a late Meta redelivery cannot create a second chat job while
+ * the first job id is still retained.
  */
 export function whatsappIncomingJobId(messageId: string): string {
   return `wa_${messageId.replace(/:/g, "_")}`;
 }
 
-export function getWhatsAppIncomingQueue(): Queue<ParsedInboundEvent> {
+export function getWhatsAppIncomingQueue(): Queue<InboxJobRef> {
   if (!incomingQueue) {
-    incomingQueue = new Queue<ParsedInboundEvent>(WHATSAPP_INCOMING_QUEUE_NAME, {
+    incomingQueue = new Queue<InboxJobRef>(WHATSAPP_INCOMING_QUEUE_NAME, {
       connection: getQueueConnection(),
       defaultJobOptions: {
         attempts: parsePositiveInt(
@@ -59,13 +60,27 @@ export function getWhatsAppIncomingQueue(): Queue<ParsedInboundEvent> {
   return incomingQueue;
 }
 
+export async function enqueueWhatsAppInboxJob(ref: InboxJobRef): Promise<string> {
+  if (ref.kind !== "chat") {
+    throw new Error("WhatsApp incoming queue only accepts chat inbox jobs.");
+  }
+  const job = await getWhatsAppIncomingQueue().add("process-incoming", ref, {
+    jobId: whatsappIncomingJobId(ref.messageId),
+  });
+  return job.id ?? String(job.name);
+}
+
 export async function enqueueWhatsAppIncomingMessage(
   event: ParsedInboundEvent
 ): Promise<string> {
-  const job = await getWhatsAppIncomingQueue().add("process-incoming", event, {
-    jobId: event.messageId ? whatsappIncomingJobId(event.messageId) : undefined,
+  if (!event.messageId) {
+    throw new Error("WhatsApp incoming job requires a message id.");
+  }
+  return enqueueWhatsAppInboxJob({
+    messageId: event.messageId,
+    senderId: event.senderId,
+    kind: "chat",
   });
-  return job.id ?? String(job.name);
 }
 
 export async function closeWhatsAppIncomingQueue(): Promise<void> {
@@ -94,7 +109,7 @@ const DEFAULT_RATE_LIMIT_DURATION_MS = 1_000;
  */
 const DEFAULT_JOB_TIMEOUT_MS = 90_000;
 
-export function createWhatsAppIncomingWorker(): Worker<ParsedInboundEvent> {
+export function createWhatsAppIncomingWorker(): Worker<InboxJobRef> {
   const concurrency = parsePositiveInt(process.env.WHATSAPP_QUEUE_CONCURRENCY, DEFAULT_CONCURRENCY);
   const rateLimitMax = parsePositiveInt(
     process.env.WHATSAPP_QUEUE_RATE_LIMIT_MAX,
@@ -109,31 +124,32 @@ export function createWhatsAppIncomingWorker(): Worker<ParsedInboundEvent> {
     DEFAULT_JOB_TIMEOUT_MS
   );
 
-  const worker = new Worker<ParsedInboundEvent>(
+  const worker = new Worker<InboxJobRef>(
     WHATSAPP_INCOMING_QUEUE_NAME,
     async (job) => {
-      const { messageId, senderId } = job.data;
+      const ref = job.data;
+      const attempt = currentAttempt(job);
+      const attempts = maxAttempts(job);
 
       await runWithDeadline(job.id ?? "<unknown>", jobTimeoutMs, async (signal) => {
-        // UX first: the RAG + LLM pipeline takes 1–3s, so acknowledge the message
-        // and show "typing…" before any of that work starts. markMessageReadAndTyping
-        // never throws, so a Graph API failure cannot fail or retry the job.
-        if (messageId) {
-          await markMessageReadAndTyping(messageId, signal);
-        }
+        await runInboxJob(ref, attempt, attempts, async (claim) => {
+          const event = chatEventFromInbox(ref, claim.payload);
+          // UX first: the RAG + LLM pipeline takes 1–3s, so acknowledge the message
+          // and show "typing…" before any of that work starts. markMessageReadAndTyping
+          // never throws, so a Graph API failure cannot fail or retry the job.
+          if (event.messageId) {
+            await markMessageReadAndTyping(event.messageId, signal);
+          }
 
-        const typing = startTypingKeepAlive(senderId, messageId, signal);
-        try {
-          await processIncomingMessage(job.data, {
-            attempt: currentAttempt(job),
-            maxAttempts: maxAttempts(job),
-            signal,
-          });
-        } finally {
-          // Must run even on timeout, or the 20s keep-alive interval outlives
-          // the job and keeps poking the Graph API for a conversation that ended.
-          typing.stop();
-        }
+          const typing = startTypingKeepAlive(ref.senderId, event.messageId, signal);
+          try {
+            await processIncomingMessage(event, { attempt, maxAttempts: attempts, signal });
+          } finally {
+            // Must run even on timeout, or the 20s keep-alive interval outlives
+            // the job and keeps poking the Graph API for a conversation that ended.
+            typing.stop();
+          }
+        });
       });
     },
     {

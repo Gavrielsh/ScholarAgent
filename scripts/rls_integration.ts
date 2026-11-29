@@ -80,6 +80,16 @@ async function expectDenied(fn: () => Promise<unknown>): Promise<void> {
   throw new Error("expected permission/RLS denial, but the statement succeeded");
 }
 
+async function expectSqlState(state: string, fn: () => Promise<unknown>): Promise<void> {
+  try {
+    await fn();
+  } catch (err) {
+    if (pgCode(err) === state) return;
+    throw new Error(`expected SQLSTATE ${state}, got ${pgCode(err) ?? String(err)}`);
+  }
+  throw new Error(`expected SQLSTATE ${state}, but the statement succeeded`);
+}
+
 function sameSet(got: readonly string[], expected: readonly string[]): void {
   const a = [...got].sort().join(",");
   const b = [...expected].sort().join(",");
@@ -176,6 +186,19 @@ async function cleanup(): Promise<void> {
     await client.query(`DELETE FROM audit_logs WHERE user_id = $1`, [MARKER]);
     await client.query(`DELETE FROM knowledge_gaps WHERE asker_id = $1`, [MARKER]);
     await client.query(`DELETE FROM users WHERE phone_number = ANY($1::text[])`, [allPhones]);
+    await client.query(
+      `DELETE FROM whatsapp_inbox
+        WHERE message_id LIKE $1
+           OR sender_id = ANY($2::text[])
+           OR sender_id LIKE $3`,
+      [`rlsit${RUN}%`, allPhones, `+1998${RUN}%`]
+    );
+    await client.query(
+      `DELETE FROM whatsapp_inbox
+        WHERE sender_id = $1 OR sender_id = $2 OR message_id LIKE $3`,
+      [`155${RUN}9`, `+1997${RUN}01`, `rlsit${RUN}-reg-%`]
+    );
+    await client.query(`DELETE FROM users WHERE phone_number = $1`, [`155${RUN}9`]);
   });
 }
 
@@ -591,6 +614,572 @@ async function auditAndGaps(): Promise<void> {
   });
 }
 
+async function inboxRow(
+  messageId: string
+): Promise<{ status: string; payload: { stub?: boolean; messageBody?: string }; last_error: string | null } | null> {
+  return withServiceClient(async (client) => {
+    const result = await client.query<{
+      status: string;
+      payload: { stub?: boolean; messageBody?: string };
+      last_error: string | null;
+    }>(
+      `SELECT status, payload, last_error FROM whatsapp_inbox WHERE message_id = $1`,
+      [messageId]
+    );
+    return result.rows[0] ?? null;
+  });
+}
+
+async function insertInbox(senderId: string, messageId: string, kind: "chat" | "document" = "chat"): Promise<void> {
+  await withSenderTransaction(senderId, (client) =>
+    client.query(
+      `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+       VALUES ($1, $2, $3, $4::jsonb)`,
+      [messageId, senderId, kind, JSON.stringify({ messageBody: "fixture text", caption: "fixture" })]
+    )
+  );
+}
+
+async function whatsappInbox(): Promise<void> {
+  console.log(chalk.bold("\n  whatsapp_inbox\n"));
+
+  const ids = {
+    l0: `rlsit${RUN}-l0`,
+    l1: `rlsit${RUN}-l1`,
+    l2: `rlsit${RUN}-l2`,
+    l3: `rlsit${RUN}-l3`,
+    machine: `rlsit${RUN}-machine`,
+    fresh: `rlsit${RUN}-fresh`,
+    document: `rlsit${RUN}-document`,
+    ancient: `rlsit${RUN}-ancient`,
+    scrub: `rlsit${RUN}-scrub`,
+    purgeKeep: `rlsit${RUN}-purge-keep`,
+    purgeDone: `rlsit${RUN}-purge-done`,
+    purgeUnknown: `rlsit${RUN}-purge-unknown`,
+    purgeFailed: `rlsit${RUN}-purge-failed`,
+    purgeDead: `rlsit${RUN}-purge-dead`,
+  };
+  const unknownSender = `+1998${RUN}0000`;
+
+  // Drop leftovers from a run that died inside the same flood window. These
+  // prefixes are fixture-only; Meta message ids are not shaped like this.
+  await withServiceClient((client) =>
+    client.query(
+      `DELETE FROM whatsapp_inbox
+        WHERE message_id LIKE 'rlsit%'
+           OR message_id LIKE 'flood%'
+           OR sender_id LIKE '+1998%'`
+    )
+  );
+
+  await insertInbox(phones.l0, ids.l0);
+  await insertInbox(phones.l1, ids.l1);
+  await insertInbox(phones.l2, ids.l2);
+  await insertInbox(phones.l3, ids.l3);
+
+  await check("L3 sees only their inbox row", async () => {
+    const rows = await withSenderTransaction(phones.l3, (client) =>
+      client.query<{ message_id: string }>(
+        `SELECT message_id FROM whatsapp_inbox WHERE message_id LIKE $1`,
+        [`rlsit${RUN}-l%`]
+      )
+    );
+    sameSet(
+      rows.rows.map((row) => row.message_id),
+      [ids.l3]
+    );
+  });
+
+  await check("L1 with their own sender_id does not see another sender", async () => {
+    const rows = await withSenderTransaction(phones.l1, (client) =>
+      client.query<{ message_id: string }>(
+        `SELECT message_id FROM whatsapp_inbox WHERE message_id = ANY($1::text[])`,
+        [[ids.l0, ids.l1, ids.l2, ids.l3]]
+      )
+    );
+    sameSet(
+      rows.rows.map((row) => row.message_id),
+      [ids.l1]
+    );
+  });
+
+  await check("L1 permission alone sees no inbox rows", async () => {
+    const rows = await withRlsTransaction(1, (client) =>
+      client.query<{ message_id: string }>(
+        `SELECT message_id FROM whatsapp_inbox WHERE message_id = ANY($1::text[])`,
+        [[ids.l0, ids.l1, ids.l2, ids.l3]]
+      )
+    );
+    assert(rows.rowCount === 0, `L1 saw ${rows.rowCount} inbox rows`);
+  });
+
+  await check("L0 reads every fixture inbox row", async () => {
+    const rows = await withRlsTransaction(0, (client) =>
+      client.query<{ message_id: string }>(
+        `SELECT message_id FROM whatsapp_inbox WHERE message_id = ANY($1::text[])`,
+        [[ids.l0, ids.l1, ids.l2, ids.l3]]
+      )
+    );
+    sameSet(
+      rows.rows.map((row) => row.message_id),
+      [ids.l0, ids.l1, ids.l2, ids.l3]
+    );
+  });
+
+  await check("empty GUC selects no inbox rows", async () => {
+    const rows = await withAppRoleTransaction((client) =>
+      client.query(`SELECT 1 FROM whatsapp_inbox WHERE message_id = $1`, [ids.l3])
+    );
+    assert(rows.rowCount === 0, "empty GUC returned an inbox row");
+  });
+
+  await check("L0 cannot update another sender's inbox row", async () => {
+    const updated = await withRlsTransaction(0, (client) =>
+      client.query(`UPDATE whatsapp_inbox SET attempts = 9 WHERE message_id = $1`, [ids.l3])
+    );
+    assert(updated.rowCount === 0, `L0 updated ${updated.rowCount} foreign inbox rows`);
+    const row = await inboxRow(ids.l3);
+    assert(row?.status === "received", `status became ${row?.status}`);
+  });
+
+  await check("app cannot insert a terminal inbox status", async () => {
+    await expectSqlState("SAF03", () =>
+      withSenderTransaction(phones.l3, (client) =>
+        client.query(
+          `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, status, payload)
+           VALUES ($1, $2, 'chat', 'done', '{"stub":true}'::jsonb)`,
+          [`rlsit${RUN}-insert-done`, phones.l3]
+        )
+      )
+    );
+  });
+
+  await insertInbox(phones.l3, ids.machine);
+  await withSenderTransaction(phones.l3, (client) =>
+    client.query(
+      `UPDATE whatsapp_inbox
+          SET status = 'processing',
+              claimed_at = now() - interval '3 minutes',
+              attempts = 1
+        WHERE message_id = $1`,
+      [ids.machine]
+    )
+  );
+
+  await check("GUCs cannot reset processing to received", async () => {
+    await expectSqlState("SAF03", () =>
+      withSenderTransaction(phones.l3, async (client) => {
+        await client.query(`SELECT set_config('app.user_permission_level', '0', true)`);
+        await client.query(`SELECT set_config('app.sender_id', $1, true)`, [phones.l3]);
+        await client.query(`SELECT set_config('app.inbox_reclaim', 'on', true)`);
+        await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
+        await client.query(
+          `UPDATE whatsapp_inbox SET status = 'received', claimed_at = NULL WHERE message_id = $1`,
+          [ids.machine]
+        );
+      })
+    );
+    const row = await inboxRow(ids.machine);
+    assert(row?.status === "processing", `status became ${row?.status}`);
+  });
+
+  await check("SET ROLE scholaragent_app cannot reset processing to received", async () => {
+    await expectSqlState("SAF03", () =>
+      withSenderTransaction(phones.l3, async (client) => {
+        await client.query(`SET LOCAL ROLE scholaragent_app`);
+        await client.query(
+          `UPDATE whatsapp_inbox SET status = 'received' WHERE message_id = $1`,
+          [ids.machine]
+        );
+      })
+    );
+  });
+
+  await check("app cannot SET ROLE scholaragent_migrator", async () => {
+    await expectDenied(() =>
+      withSenderTransaction(phones.l3, (client) => client.query(`SET LOCAL ROLE scholaragent_migrator`))
+    );
+  });
+
+  await check("app cannot disable the status trigger", async () => {
+    await expectDenied(() =>
+      withSenderTransaction(phones.l3, (client) =>
+        client.query(`ALTER TABLE whatsapp_inbox DISABLE TRIGGER whatsapp_inbox_guard`)
+      )
+    );
+    const row = await inboxRow(ids.machine);
+    assert(row?.status === "processing", `status became ${row?.status}`);
+  });
+
+  await check("row_security = off does not reset processing to received", async () => {
+    // A non-bypass role may set this GUC. Postgres then errors (42501) when a
+    // policy would have applied, instead of skipping the policy. Either that
+    // or the status trigger (SAF03) is a refusal; the row must stay put.
+    let code: string | undefined;
+    try {
+      await withSenderTransaction(phones.l3, async (client) => {
+        await client.query(`SET LOCAL row_security = off`);
+        await client.query(
+          `UPDATE whatsapp_inbox SET status = 'received' WHERE message_id = $1`,
+          [ids.machine]
+        );
+      });
+    } catch (err) {
+      code = pgCode(err);
+    }
+    assert(code === "42501" || code === "SAF03", `expected 42501 or SAF03, got ${code ?? "success"}`);
+    const row = await inboxRow(ids.machine);
+    assert(row?.status === "processing", `status became ${row?.status}`);
+  });
+
+  await check("runtime cannot UPDATE whatsapp_inbox directly", async () => {
+    await expectDenied(() =>
+      query(`UPDATE whatsapp_inbox SET status = 'received' WHERE message_id = $1`, [ids.machine])
+    );
+    const row = await inboxRow(ids.machine);
+    assert(row?.status === "processing", `status became ${row?.status}`);
+  });
+
+  await check("reclaim_stale_inbox resets a stale chat lease with no GUC", async () => {
+    const result = await query<{ message_id: string }>(
+      `SELECT message_id FROM reclaim_stale_inbox()`
+    );
+    assert(
+      result.rows.some((row) => row.message_id === ids.machine),
+      "stale chat row was not reclaimed"
+    );
+    const row = await inboxRow(ids.machine);
+    assert(row?.status === "received", `status is ${row?.status}`);
+  });
+
+  await insertInbox(phones.l2, ids.fresh);
+  await withSenderTransaction(phones.l2, (client) =>
+    client.query(
+      `UPDATE whatsapp_inbox
+          SET status = 'processing', claimed_at = now(), attempts = 1
+        WHERE message_id = $1`,
+      [ids.fresh]
+    )
+  );
+  await insertInbox(phones.l2, ids.document, "document");
+  await withSenderTransaction(phones.l2, (client) =>
+    client.query(
+      `UPDATE whatsapp_inbox
+          SET status = 'processing',
+              claimed_at = now() - interval '3 minutes',
+              attempts = 1
+        WHERE message_id = $1`,
+      [ids.document]
+    )
+  );
+
+  await check("reclaim leaves a fresh lease and a document inside 330s", async () => {
+    const result = await query<{ message_id: string }>(
+      `SELECT message_id FROM reclaim_stale_inbox()`
+    );
+    const idsReturned = result.rows.map((row) => row.message_id);
+    assert(!idsReturned.includes(ids.fresh), "fresh lease was reset");
+    assert(!idsReturned.includes(ids.document), "document lease inside 330s was reset");
+    assert((await inboxRow(ids.fresh))?.status === "processing", "fresh row left processing");
+    assert((await inboxRow(ids.document))?.status === "processing", "document row left processing");
+  });
+
+  await check("only release_inbox_lease resets a fresh processing row", async () => {
+    await expectDenied(() =>
+      withSenderTransaction(phones.l2, (client) =>
+        client.query(`SELECT release_inbox_lease($1)`, [ids.fresh])
+      )
+    );
+    const released = await query<{ release_inbox_lease: boolean }>(
+      `SELECT release_inbox_lease($1)`,
+      [ids.fresh]
+    );
+    assert(released.rows[0]?.release_inbox_lease === true, "release did not reset the row");
+    assert((await inboxRow(ids.fresh))?.status === "received", "fresh row was not received");
+    assert((await inboxRow(ids.document))?.status === "processing", "release touched another row");
+  });
+
+  await check("app cannot EXECUTE reclaim, release, or purge", async () => {
+    await expectDenied(() =>
+      withAppRoleTransaction((client) => client.query(`SELECT * FROM reclaim_stale_inbox()`))
+    );
+    await expectDenied(() =>
+      withSenderTransaction(phones.l0, (client) =>
+        client.query(`SELECT release_inbox_lease($1)`, [ids.l0])
+      )
+    );
+    await expectDenied(() =>
+      withAppRoleTransaction((client) => client.query(`SELECT purge_whatsapp_inbox()`))
+    );
+  });
+
+  await insertInbox(phones.l3, ids.ancient);
+  await withServiceClient((client) =>
+    client.query(
+      `UPDATE whatsapp_inbox SET created_at = now() - interval '25 hours' WHERE message_id = $1`,
+      [ids.ancient]
+    )
+  );
+
+  await check("reclaim promotes a 24h-old row to dead and scrubs it", async () => {
+    const result = await query<{ message_id: string | null; dead_promoted: number }>(
+      `SELECT message_id, dead_promoted FROM reclaim_stale_inbox()`
+    );
+    assert(
+      !result.rows.some((row) => row.message_id === ids.ancient),
+      "ancient row was returned as retryable work"
+    );
+    const promoted = result.rows.reduce((max, row) => Math.max(max, Number(row.dead_promoted) || 0), 0);
+    assert(promoted >= 1, `dead_promoted was ${promoted}`);
+    const row = await inboxRow(ids.ancient);
+    assert(row?.status === "dead", `status is ${row?.status}`);
+    assert(row?.last_error === "stuck_timeout", `last_error is ${row?.last_error}`);
+    assert(row?.payload?.stub === true, `payload is ${JSON.stringify(row?.payload)}`);
+    assert(row?.payload?.messageBody === undefined, "message text survived stuck_timeout");
+  });
+
+  await insertInbox(phones.l3, ids.scrub);
+  await withSenderTransaction(phones.l3, (client) =>
+    client.query(
+      `UPDATE whatsapp_inbox
+          SET status = 'processing', claimed_at = now(), attempts = 1
+        WHERE message_id = $1`,
+      [ids.scrub]
+    )
+  );
+
+  await check("last_error rejects anything outside ^[a-z0-9_]{1,64}$", async () => {
+    await expectSqlState("23514", () =>
+      withSenderTransaction(phones.l3, (client) =>
+        client.query(
+          `UPDATE whatsapp_inbox
+              SET status = 'failed', last_error = $2
+            WHERE message_id = $1`,
+          [ids.scrub, "user said hello"]
+        )
+      )
+    );
+    const row = await inboxRow(ids.scrub);
+    assert(row?.status === "processing", `rejected last_error still changed status to ${row?.status}`);
+    assert(row?.payload?.messageBody === "fixture text", "payload changed on a rejected write");
+  });
+
+  await check("scrub runs when app code leaves the message body in place", async () => {
+    await withSenderTransaction(phones.l3, (client) =>
+      client.query(
+        `UPDATE whatsapp_inbox
+            SET status = 'done',
+                payload = '{"messageBody":"secret student text","caption":"names.pdf"}'::jsonb,
+                last_error = 'job_ok'
+          WHERE message_id = $1`,
+        [ids.scrub]
+      )
+    );
+    const row = await inboxRow(ids.scrub);
+    assert(row?.status === "done", `status is ${row?.status}`);
+    assert(row?.payload?.stub === true, `payload is ${JSON.stringify(row?.payload)}`);
+    assert(row?.payload?.messageBody === undefined, "message text survived done");
+    assert(row?.last_error === "job_ok", `last_error is ${row?.last_error}`);
+  });
+
+  await check("app cannot move a done row backwards", async () => {
+    await expectSqlState("SAF03", () =>
+      withSenderTransaction(phones.l3, (client) =>
+        client.query(`UPDATE whatsapp_inbox SET status = 'received' WHERE message_id = $1`, [
+          ids.scrub,
+        ])
+      )
+    );
+  });
+
+  await check("scholaragent_app cannot DELETE whatsapp_inbox", async () => {
+    await expectDenied(() =>
+      withSenderTransaction(phones.l3, (client) =>
+        client.query(`DELETE FROM whatsapp_inbox WHERE message_id = $1`, [ids.l3])
+      )
+    );
+  });
+
+  await insertInbox(phones.l0, ids.purgeKeep);
+  await withSenderTransaction(phones.l0, (client) =>
+    client.query(`UPDATE whatsapp_inbox SET status = 'processing' WHERE message_id = $1`, [ids.purgeKeep])
+  );
+  await withSenderTransaction(phones.l0, (client) =>
+    client.query(
+      `UPDATE whatsapp_inbox SET status = 'done', last_error = 'job_ok' WHERE message_id = $1`,
+      [ids.purgeKeep]
+    )
+  );
+  await insertInbox(phones.l0, ids.purgeDone);
+  await withSenderTransaction(phones.l0, async (client) => {
+    await client.query(`UPDATE whatsapp_inbox SET status = 'processing' WHERE message_id = $1`, [
+      ids.purgeDone,
+    ]);
+    await client.query(
+      `UPDATE whatsapp_inbox SET status = 'done', last_error = 'job_ok' WHERE message_id = $1`,
+      [ids.purgeDone]
+    );
+  });
+  await withSenderTransaction(unknownSender, async (client) => {
+    await client.query(
+      `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+       VALUES ($1, $2, 'chat', '{"messageBody":"unknown"}'::jsonb)`,
+      [ids.purgeUnknown, unknownSender]
+    );
+    await client.query(`UPDATE whatsapp_inbox SET status = 'processing' WHERE message_id = $1`, [
+      ids.purgeUnknown,
+    ]);
+    await client.query(`UPDATE whatsapp_inbox SET status = 'done' WHERE message_id = $1`, [
+      ids.purgeUnknown,
+    ]);
+  });
+  await insertInbox(phones.l2, ids.purgeFailed);
+  await withSenderTransaction(phones.l2, async (client) => {
+    await client.query(`UPDATE whatsapp_inbox SET status = 'processing' WHERE message_id = $1`, [
+      ids.purgeFailed,
+    ]);
+    await client.query(
+      `UPDATE whatsapp_inbox SET status = 'failed', last_error = 'job_exhausted' WHERE message_id = $1`,
+      [ids.purgeFailed]
+    );
+  });
+  await withServiceClient(async (client) => {
+    await client.query(
+      `UPDATE whatsapp_inbox SET updated_at = now() - interval '25 hours' WHERE message_id = $1`,
+      [ids.purgeKeep]
+    );
+    await client.query(
+      `UPDATE whatsapp_inbox SET updated_at = now() - interval '8 days' WHERE message_id = $1`,
+      [ids.purgeDone]
+    );
+    await client.query(
+      `UPDATE whatsapp_inbox SET updated_at = now() - interval '25 hours' WHERE message_id = $1`,
+      [ids.purgeUnknown]
+    );
+    await client.query(
+      `UPDATE whatsapp_inbox SET updated_at = now() - interval '31 days' WHERE message_id = $1`,
+      [ids.purgeFailed]
+    );
+    await client.query(
+      `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, status, payload, updated_at)
+       VALUES ($1, $2, 'chat', 'dead', '{"stub":true}'::jsonb, now() - interval '91 days')`,
+      [ids.purgeDead, phones.l0]
+    );
+  });
+
+  await check("purge removes expired metadata and keeps a recent registered done row", async () => {
+    const first = await query<{ purge_whatsapp_inbox: number }>(`SELECT purge_whatsapp_inbox()`);
+    assert((first.rows[0]?.purge_whatsapp_inbox ?? 0) >= 4, "purge did not remove the expired rows");
+    assert((await inboxRow(ids.purgeKeep))?.status === "done", "25h registered done row was purged");
+    assert((await inboxRow(ids.purgeDone)) === null, "8-day done row survived");
+    assert((await inboxRow(ids.purgeUnknown)) === null, "unknown sender done row survived 24h");
+    assert((await inboxRow(ids.purgeFailed)) === null, "31-day failed row survived");
+    assert((await inboxRow(ids.purgeDead)) === null, "91-day dead row survived");
+    const second = await query<{ purge_whatsapp_inbox: number }>(`SELECT purge_whatsapp_inbox()`);
+    const removedAgain = second.rows[0]?.purge_whatsapp_inbox ?? 0;
+    assert(removedAgain === 0, `second purge removed ${removedAgain} rows`);
+  });
+
+  const capPhone = `155${RUN}9`;
+  const unknownCapPhone = `+1997${RUN}01`;
+  await withServiceClient((client) =>
+    client.query(
+      `INSERT INTO users (phone_number, display_name, permission_level)
+       VALUES ($1, 'inbox cap', 3)
+       ON CONFLICT (phone_number) DO NOTHING`,
+      [capPhone]
+    )
+  );
+
+  await check("registered sender is accepted from 21 through 120", async () => {
+    await withServiceClient((client) =>
+      client.query(
+        `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+         SELECT 'rlsit${RUN}-reg-' || i, $1, 'chat', '{"messageBody":"cap"}'::jsonb
+           FROM generate_series(1, 20) AS i`,
+        [capPhone]
+      )
+    );
+    await insertInbox(capPhone, `rlsit${RUN}-reg-21`);
+    const at21 = await inboxRow(`rlsit${RUN}-reg-21`);
+    assert(at21?.status === "received", "registered sender was dropped at 21");
+    await withServiceClient((client) =>
+      client.query(
+        `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+         SELECT 'rlsit${RUN}-reg-b-' || i, $1, 'chat', '{"messageBody":"cap"}'::jsonb
+           FROM generate_series(1, 99) AS i`,
+        [capPhone]
+      )
+    );
+    const filled = await withServiceClient(async (client) => {
+      const result = await client.query<{ count: string }>(
+        `SELECT count(*)::text AS count
+           FROM whatsapp_inbox
+          WHERE sender_id = $1
+            AND created_at > now() - interval '10 minutes'`,
+        [capPhone]
+      );
+      return Number(result.rows[0]?.count ?? 0);
+    });
+    assert(filled === 120, `expected 120 rows before the high cap, have ${filled}`);
+  });
+
+  await check("registered sender above 120 is rejected", async () => {
+    await expectSqlState("SAF04", () => insertInbox(capPhone, `rlsit${RUN}-reg-over`));
+    assert((await inboxRow(`rlsit${RUN}-reg-over`)) === null, "row was stored past the high cap");
+  });
+
+  await check("unknown sender is capped at 20", async () => {
+    await withServiceClient((client) =>
+      client.query(
+        `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+         SELECT 'rlsit${RUN}-unk-' || i, $1, 'chat', '{"messageBody":"cap"}'::jsonb
+           FROM generate_series(1, 20) AS i`,
+        [unknownCapPhone]
+      )
+    );
+    await expectSqlState("SAF01", () => insertInbox(unknownCapPhone, `rlsit${RUN}-unk-over`));
+    assert((await inboxRow(`rlsit${RUN}-unk-over`)) === null, "unknown sender stored a 21st row");
+  });
+
+  await check("global flood cap does not block a sender who is already in users", async () => {
+    const existing = await withServiceClient(async (client) => {
+      const result = await client.query<{ count: string }>(
+        `SELECT count(*)::text AS count
+           FROM whatsapp_inbox
+          WHERE created_at > now() - interval '1 minute'`
+      );
+      return Number(result.rows[0]?.count ?? 0);
+    });
+    const need = Math.max(0, 300 - existing);
+    if (need > 0) {
+      await withServiceClient((client) =>
+        client.query(
+          `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+           SELECT 'flood${RUN}-' || i,
+                  '+1998${RUN}' || lpad(i::text, 4, '0'),
+                  'chat',
+                  '{"messageBody":"flood"}'::jsonb
+             FROM generate_series(1, $1::int) AS i`,
+          [need]
+        )
+      );
+    }
+    await expectSqlState("SAF02", () =>
+      withSenderTransaction(`+1998${RUN}9999`, (client) =>
+        client.query(
+          `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+           VALUES ($1, $2, 'chat', '{"messageBody":"blocked"}'::jsonb)`,
+          [`flood${RUN}-blocked`, `+1998${RUN}9999`]
+        )
+      )
+    );
+    await insertInbox(phones.l0, `rlsit${RUN}-registered-during-flood`);
+    const saved = await inboxRow(`rlsit${RUN}-registered-during-flood`);
+    assert(saved?.status === "received", "registered sender was rejected by the global cap");
+  });
+}
+
 async function main(): Promise<void> {
   console.log(chalk.bold("\n  ScholarAgent multi-table RLS integration\n"));
   console.log(chalk.dim(`  fixture marker ${MARKER}\n`));
@@ -603,6 +1192,7 @@ async function main(): Promise<void> {
     await userMemories();
     await usersRegistry();
     await auditAndGaps();
+    await whatsappInbox();
   } finally {
     try {
       await cleanup();
