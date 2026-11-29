@@ -7,6 +7,7 @@
 // functions executed as scholaragent_runtime — the app role cannot call them.
 
 import { query, withSenderTransaction } from "@/lib/core/db";
+import { TerminalNotifyError, UserNotifiedFailureError } from "@/lib/core/queue";
 import { truncateInboundMessage } from "@/lib/domain/chat/session/context";
 import type {
   ParsedInboundDocumentEvent,
@@ -32,6 +33,13 @@ export type InboxInsertResult = "inserted" | "duplicate";
 export interface InboxClaim {
   payload: unknown;
   attempts: number;
+}
+
+export class InboxPayloadError extends Error {
+  constructor() {
+    super("inbox_payload_unreadable");
+    this.name = "InboxPayloadError";
+  }
 }
 
 export class InboxFloodError extends Error {
@@ -221,6 +229,55 @@ export async function reclaimStaleInbox(): Promise<InboxJobRef[]> {
     senderId: row.sender_id,
     kind: row.kind,
   }));
+}
+
+/**
+ * Claims the inbox row, runs the handler, then marks done.
+ *
+ * A retryable failure releases the lease so the next BullMQ attempt can claim
+ * the same row. The final attempt, and a failure that already told the user,
+ * moves the row to failed (which scrubs the payload). A row that is already
+ * terminal is a no-op. A row still in processing belongs to a live attempt or
+ * a lease the sweeper has not expired yet — the caller must retry, not start
+ * a second handler.
+ */
+export async function runInboxJob(
+  ref: InboxJobRef,
+  attempt: number,
+  maxAttempts: number,
+  run: (claim: InboxClaim) => Promise<void>
+): Promise<void> {
+  const claim = await claimInboxMessage(ref);
+  if (!claim) {
+    const status = await readInboxStatus(ref);
+    if (status === "processing") {
+      throw new Error("inbox_lease_held");
+    }
+    return;
+  }
+
+  try {
+    await run(claim);
+  } catch (err) {
+    const notified = err instanceof UserNotifiedFailureError;
+    const noticeFailed = err instanceof TerminalNotifyError;
+    const unreadable = err instanceof InboxPayloadError;
+    if (unreadable || notified || noticeFailed || attempt >= maxAttempts) {
+      const token = unreadable
+        ? "payload_unreadable"
+        : notified
+          ? "user_notified"
+          : noticeFailed
+            ? "notify_failed"
+            : "job_exhausted";
+      await completeInboxMessage(ref, "failed", token);
+    } else {
+      await releaseInboxLease(ref.messageId);
+    }
+    throw err;
+  }
+
+  await completeInboxMessage(ref, "done", null);
 }
 
 export async function purgeWhatsAppInbox(): Promise<number> {

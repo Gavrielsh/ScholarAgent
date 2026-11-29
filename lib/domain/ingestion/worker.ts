@@ -31,6 +31,12 @@ import { isAbortError } from "@/lib/core/http/fetchWithTimeout";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { redactPhone } from "@/lib/security/auth";
 import { markMessageReadAndTyping } from "@/lib/domain/whatsapp/client";
+import {
+  documentEventFromInbox,
+  InboxPayloadError,
+  runInboxJob,
+  type InboxJobRef,
+} from "@/lib/domain/whatsapp/inbox";
 
 // -------------------------------------------------------------------------
 // Queue
@@ -45,11 +51,11 @@ const DEFAULT_JOB_ATTEMPTS = 3;
 /** Wider than the chat queue's 2s: the usual cause of a retry here is provider throttling. */
 const DEFAULT_BACKOFF_MS = 5_000;
 
-let ingestionQueue: Queue<ParsedInboundDocumentEvent> | null = null;
+let ingestionQueue: Queue<InboxJobRef> | null = null;
 
-function getDocumentIngestionQueue(): Queue<ParsedInboundDocumentEvent> {
+function getDocumentIngestionQueue(): Queue<InboxJobRef> {
   if (!ingestionQueue) {
-    ingestionQueue = new Queue<ParsedInboundDocumentEvent>(DOCUMENT_INGESTION_QUEUE_NAME, {
+    ingestionQueue = new Queue<InboxJobRef>(DOCUMENT_INGESTION_QUEUE_NAME, {
       connection: getQueueConnection(),
       defaultJobOptions: {
         attempts: parsePositiveInt(
@@ -80,16 +86,23 @@ export function documentIngestionJobId(messageId: string): string {
 }
 
 /**
- * A second line of defence behind the Redis idempotency claim in the webhook
- * route: while the completed job is still retained, BullMQ refuses a job with
- * the same id, so a Meta redelivery that slips past an expired claim cannot
- * re-ingest the same document.
+ * A second line of defence behind the inbox primary key: while the completed
+ * job is still retained, BullMQ refuses a job with the same id, so a Meta
+ * redelivery cannot start a second ingestion of the same document.
  */
 export async function enqueueDocumentIngestion(
   event: ParsedInboundDocumentEvent
 ): Promise<string> {
-  const job = await getDocumentIngestionQueue().add("ingest-document", event, {
-    jobId: event.messageId ? documentIngestionJobId(event.messageId) : undefined,
+  if (!event.messageId) {
+    throw new Error("Document ingestion job requires a message id.");
+  }
+  const data: InboxJobRef = {
+    messageId: event.messageId,
+    senderId: event.senderId,
+    kind: "document",
+  };
+  const job = await getDocumentIngestionQueue().add("ingest-document", data, {
+    jobId: documentIngestionJobId(event.messageId),
   });
   return job.id ?? String(job.name);
 }
@@ -127,7 +140,7 @@ const DEFAULT_RATE_LIMIT_DURATION_MS = 60_000;
  */
 const DEFAULT_JOB_TIMEOUT_MS = 300_000;
 
-export function createDocumentIngestionWorker(): Worker<ParsedInboundDocumentEvent> {
+export function createDocumentIngestionWorker(): Worker<InboxJobRef> {
   const concurrency = parsePositiveInt(
     process.env.DOCUMENT_QUEUE_CONCURRENCY,
     DEFAULT_CONCURRENCY
@@ -145,29 +158,34 @@ export function createDocumentIngestionWorker(): Worker<ParsedInboundDocumentEve
     DEFAULT_JOB_TIMEOUT_MS
   );
 
-  const worker = new Worker<ParsedInboundDocumentEvent>(
+  const worker = new Worker<InboxJobRef>(
     DOCUMENT_INGESTION_QUEUE_NAME,
     async (job) => {
-      const { messageId } = job.data;
+      const ref = job.data;
+      const attempt = currentAttempt(job);
+      const attempts = maxAttempts(job);
 
       await runWithDeadline(job.id ?? "<unknown>", jobTimeoutMs, async (signal) => {
-        // Ingestion can run for minutes with no visible feedback, so the read
-        // receipt is the admin's only immediate signal that the file arrived.
-        // markMessageReadAndTyping never throws — a Graph API blip cannot fail
-        // the job. No typing keep-alive: this is not a conversational turn.
-        if (messageId) {
-          await markMessageReadAndTyping(messageId, signal);
-        }
+        await runInboxJob(ref, attempt, attempts, async (claim) => {
+          const event = documentEventFromInbox(ref, claim.payload);
+          if (!event) {
+            throw new InboxPayloadError();
+          }
 
-        // Loaded here rather than at module scope: see the note at the top of
-        // this file. Node caches the module, so only the first job on this
-        // process pays for resolving it.
-        const { processDocumentIngestion } = await import("@/lib/domain/ingestion/pipeline");
+          // Ingestion can run for minutes with no visible feedback, so the read
+          // receipt is the admin's only immediate signal that the file arrived.
+          // markMessageReadAndTyping never throws — a Graph API blip cannot fail
+          // the job. No typing keep-alive: this is not a conversational turn.
+          if (event.messageId) {
+            await markMessageReadAndTyping(event.messageId, signal);
+          }
 
-        await processDocumentIngestion(job.data, {
-          attempt: currentAttempt(job),
-          maxAttempts: maxAttempts(job),
-          signal,
+          // Loaded here rather than at module scope: see the note at the top of
+          // this file. Node caches the module, so only the first job on this
+          // process pays for resolving it.
+          const { processDocumentIngestion } = await import("@/lib/domain/ingestion/pipeline");
+
+          await processDocumentIngestion(event, { attempt, maxAttempts: attempts, signal });
         });
       });
     },
@@ -185,7 +203,6 @@ export function createDocumentIngestionWorker(): Worker<ParsedInboundDocumentEve
       jobId: job.id,
       messageId: job.data.messageId,
       senderId: redactPhone(job.data.senderId),
-      filename: job.data.filename,
       attempt: currentAttempt(job),
     });
   });
@@ -202,7 +219,6 @@ export function createDocumentIngestionWorker(): Worker<ParsedInboundDocumentEve
       jobId: job?.id ?? null,
       messageId: job?.data.messageId ?? null,
       senderId: job ? redactPhone(job.data.senderId) : null,
-      filename: job?.data.filename ?? null,
       attemptsMade: job?.attemptsMade ?? null,
       // True when the admin already received the failure notice.
       userNotified: err instanceof UserNotifiedFailureError,
