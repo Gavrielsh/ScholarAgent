@@ -1,5 +1,7 @@
 # Applying migration 006, and the migrate password step
 
+Migration 006 is frozen once merged; any later change goes into 007 or later, because there are no checksums yet.
+
 006 adds `whatsapp_inbox` and `whatsapp_inbox_limits`. It does not change
 existing tables. Apply it as `scholaragent_migrator` (or as the bootstrap
 superuser, which the file then `SET ROLE`s to the migrator). Do not apply it

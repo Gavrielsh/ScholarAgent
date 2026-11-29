@@ -346,6 +346,7 @@ module boundaries on purpose.
   defensively — copy that pattern rather than picking one.
 - **Every migration stamps `schema_migrations`.** New files **must** end with
   `INSERT INTO schema_migrations … ON CONFLICT DO NOTHING`, as 001–005 do.
+- Migration 006 is frozen once merged; any later change goes into 007 or later, because there are no checksums yet.
 - **Cost telemetry is metadata-only in Langfuse.** Adapters report provider token usage through
   `GenerateTextInput.onUsage`; `computeLlmCost` / `estimateLlmCostUsd` in
   `lib/core/telemetry.ts` price it from a per-model list-price table and return
