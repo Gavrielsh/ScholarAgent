@@ -15,7 +15,13 @@ import dotenv from "dotenv";
 
 import { closePool, query, withSenderTransaction, withServiceClient } from "@/lib/core/db";
 import { WHATSAPP_TEXT_CHAR_LIMIT } from "@/lib/domain/whatsapp/client";
-import { claimStuckNotices, deliverOutbound, reclaimStaleOutbox } from "@/lib/domain/whatsapp/outbox";
+import {
+  STUCK_NOTICE_TEXT,
+  claimStuckNotices,
+  deliverOutbound,
+  reclaimStaleOutbox,
+  stageStuckNotice,
+} from "@/lib/domain/whatsapp/outbox";
 
 dotenv.config({ path: ".env.local" });
 
@@ -299,6 +305,55 @@ async function main(): Promise<void> {
       assert(
         !notices.some((notice) => notice.messageId === deadId),
         "outbox_dead was treated as a stuck notice"
+      );
+    });
+
+    await check("the stuck notice is staged as the sender and is not sent", async () => {
+      const stuckId = `${PREFIX}-stuck`;
+      await withSenderTransaction(SENDER, (client) =>
+        client.query(
+          `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+           VALUES ($1, $2, 'chat', '{"messageBody":"fixture"}'::jsonb)`,
+          [stuckId, SENDER]
+        )
+      );
+      await withServiceClient((client) =>
+        client.query(
+          `UPDATE whatsapp_inbox
+              SET status = 'dead', last_error = 'attempts_exhausted'
+            WHERE message_id = $1`,
+          [stuckId]
+        )
+      );
+      const before = await claimStuckNotices(100000);
+      assert(
+        before.some((notice) => notice.messageId === stuckId),
+        "attempts_exhausted row was not waiting for a notice"
+      );
+
+      await expectDenied(() =>
+        query(
+          `INSERT INTO whatsapp_outbox
+             (idempotency_key, base_key, sequence, sender_id, kind, body)
+           VALUES ($1, $2, 1, $3, 'stuck', 'runtime')`,
+          [`${stuckId}:stuck:1`, `${stuckId}:stuck`, SENDER]
+        )
+      );
+      await stageStuckNotice(stuckId, SENDER);
+
+      const stored = await withSenderTransaction(SENDER, async (client) => {
+        const result = await client.query<{ body: string | null; status: string }>(
+          `SELECT body, status FROM whatsapp_outbox WHERE idempotency_key = $1`,
+          [`${stuckId}:stuck:1`]
+        );
+        return result.rows[0];
+      });
+      assert(stored?.status === "pending", `stuck row status is ${stored?.status}`);
+      assert(stored?.body === STUCK_NOTICE_TEXT, "stuck notice body did not match");
+      const after = await claimStuckNotices(100000);
+      assert(
+        !after.some((notice) => notice.messageId === stuckId),
+        "staged stuck notice was listed again"
       );
     });
 
