@@ -419,9 +419,10 @@ already has 001–005, are written up in [`docs/applying_006.md`](docs/applying_
 **4 — Verify.** No database, Redis or network needed:
 
 ```sh
-npm test            # 291 tests, 24 suites (no database)
+npm test            # 298 tests, 25 suites (no database)
 npm run test:rls    # live Postgres multi-table RLS matrix, including whatsapp_inbox
 npm run test:inbox  # live inbox failure windows (needs Postgres and compose Redis)
+npm run test:outbox # live outbox chunk resume (needs migrated Postgres)
 npm run test:redis  # live Redis AOF + ACL (needs compose Redis)
 npx tsc --noEmit
 npm run lint

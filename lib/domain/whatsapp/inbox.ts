@@ -278,7 +278,7 @@ export function logInboxRowsPromotedDead(count: number): void {
   if (count <= 0) return;
   logWarn(
     "inbox_rows_promoted_dead",
-    "Inbox rows older than 24 hours were marked dead.",
+    "Inbox rows were marked dead because they were stuck for 24 hours or used their attempt budget.",
     { count }
   );
 }

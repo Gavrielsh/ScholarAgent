@@ -1,6 +1,6 @@
 # Applying migration 006, and the migrate password step
 
-Migration 006 is frozen once merged; any later change goes into 007 or later, because there are no checksums yet.
+Migration 006 is frozen once merged; any later change goes into 007 or later, because there are no checksums yet. 007 (the outbox) is applied by the same `npm run migrate` runner.
 
 006 adds `whatsapp_inbox` and `whatsapp_inbox_limits`. It does not change
 existing tables. Apply it as `scholaragent_migrator` (or as the bootstrap

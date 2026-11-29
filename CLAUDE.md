@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 285 tests across 23 suites, no DB or network needed
+npm test                # jest — 298 tests across 25 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -90,12 +90,13 @@ lib/domain/
             knowledgeGaps.ts, state.ts (ChatMessage leaf), session/
   ingestion/pipeline.ts (chunking, extraction, ingest), embeddings.ts,
             retrieval.ts, retrievalArms.ts, worker.ts
-  whatsapp/ webhook.ts (parsing/safety), worker.ts (the real work), inbox.ts, client.ts, types.ts
+  whatsapp/ webhook.ts (parsing/safety), worker.ts (the real work), inbox.ts,
+            outbox.ts (chunk delivery; not on the live send path until PR 2b), client.ts, types.ts
   admin/    auditLogs.ts
 
 migrations/                  001 identities, 002 corpus, 003 users/chat/ops,
                              004 RLS policies/grants, 005 chat/memory hardening,
-                             006 whatsapp_inbox, run.ts
+                             006 whatsapp_inbox, 007 whatsapp_outbox, run.ts
 scripts/                     Operational entry points, snake_case, via `node --import tsx`
 local_data/eval_corpus/      15-document L0/L1/L2 synthetic corpus for the thesis
 docs/                        Research proposals, AI-contribution plan, empirical results
@@ -298,6 +299,13 @@ first and the permission error second. The worker's inbox lease, not a Redis
 `reclaim_stale_inbox` and `purge_whatsapp_inbox` are migrator-owned definer
 functions; `scholaragent_app` cannot execute them.
 
+Migration 007 adds `whatsapp_outbox` (one row per WhatsApp chunk) and teaches
+`reclaim_stale_inbox` to mark a row dead once it has used its attempt budget.
+The sweeper reads and writes outbox bodies only through `withSenderTransaction`
+(as `scholaragent_app`, under RLS). Runtime has no table DML, and the outbox
+definers do not return bodies. No production send path calls `deliverOutbound`
+yet; PR 2b is the switch. A stuck notice is listed, not sent.
+
 Postgres down on the inbox insert is the 503. Enqueue failure or a flood cap
 ACKs 200: the row is either durable for the sweeper, or the insert was
 rejected on purpose and a redelivery would not help. Do not turn those into
@@ -307,7 +315,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **285 tests, 23 suites, all passing**, in roughly
+`npm test` is the baseline: **298 tests, 25 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -319,12 +327,13 @@ lib/core/             db.identifier, db.lexical, db.parentChunks (incl. reconcil
 lib/security/         auth, crypto, guardrails
 lib/domain/chat/      agent, knowledgeGaps, rag, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan), worker
-lib/domain/whatsapp/  webhook, worker
+lib/domain/whatsapp/  webhook, worker, inbox, outbox
 scripts/              grade_qrels, data/golden_dataset
 ```
 
 Live Postgres is a separate command: `npm run test:rls` (`scripts/rls_integration.ts`).
-CI `security-eval-gate` runs it after migrate, then `eval:seed`. Do not fold those
+`npm run test:inbox` and `npm run test:outbox` are the same kind of check.
+CI `security-eval-gate` runs them after migrate, then `eval:seed`. Do not fold those
 checks into `npm test`.
 
 Test files sit next to the code they cover (`*.test.ts`). When changing

@@ -25,6 +25,12 @@ import {
 } from "@/lib/domain/ingestion/worker";
 import { purgeWhatsAppInbox, reclaimStaleInbox } from "@/lib/domain/whatsapp/inbox";
 import {
+  claimStuckNotices,
+  logStuckNoticesPending,
+  purgeWhatsAppOutbox,
+  reclaimStaleOutbox,
+} from "@/lib/domain/whatsapp/outbox";
+import {
   closeWhatsAppIncomingQueue,
   createWhatsAppIncomingWorker,
   enqueueWhatsAppInboxJob,
@@ -101,6 +107,23 @@ async function sweepInbox(): Promise<void> {
     }
   } catch (err) {
     logError("inbox_sweep_failed", err);
+  }
+
+  // Reclaim lists stale sending rows and old pending rows. It does not send.
+  // 2b resumes each group with deliverOutbound inside withSenderTransaction
+  // (scholaragent_app under RLS). stageStuckNotice is the same identity for
+  // the :stuck row. This process does not call either yet.
+  try {
+    const pending = await reclaimStaleOutbox();
+    if (pending.length > 0) {
+      logInfo("outbox_sweep_pending", "Outbound chunks are waiting for a resume.", {
+        count: pending.length,
+      });
+    }
+    const notices = await claimStuckNotices(50);
+    logStuckNoticesPending(notices.map((notice) => notice.messageId));
+  } catch (err) {
+    logError("outbox_sweep_failed", err);
   } finally {
     sweepInFlight = false;
   }
@@ -117,6 +140,15 @@ async function purgeInbox(): Promise<void> {
     }
   } catch (err) {
     logError("inbox_purge_failed", err);
+  }
+
+  try {
+    const removed = await purgeWhatsAppOutbox();
+    if (removed > 0) {
+      logInfo("outbox_purge_completed", "Purged expired outbox rows.", { removed });
+    }
+  } catch (err) {
+    logError("outbox_purge_failed", err);
   } finally {
     purgeInFlight = false;
   }
