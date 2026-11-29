@@ -16,7 +16,10 @@
 #   strings:    +get +set +del +expire +pexpire +pttl +exists +incr +type
 #   hash:       +hset +hget +hmget +hgetall +hincrby +hexists +hdel +hlen +hmset
 #   list:       +lpush +rpush +llen +lindex +lrange
-#   zset:       +zadd +zcard +zrange +zscore +zrem
+#   zset:       +zadd +zcard +zrange +zscore +zrem +zrevrangebyscore
+#               (+zrevrangebyscore: delayed Queue.add Lua; recorded NOPERM)
+#   set:        +smembers
+#               (+smembers: Queue.add/remove Lua; recorded NOPERM)
 #   stream:     +xadd +xtrim
 #   then:       -@dangerous +info
 #
@@ -32,6 +35,11 @@
 #
 # Denied for both app users (asserted by test:redis): KEYS, SCRIPT FLUSH,
 # CLIENT KILL, CONFIG, FLUSHALL, DEBUG.
+#
+# default is password-protected (same hash as sa_admin), not `off`. Redis
+# replays AOF as the default user; `default off` drops BullMQ MULTI/EXEC with
+# NOPERM during load (jobs vanish across restart). The app never authenticates
+# as default.
 
 set -eu
 
@@ -66,14 +74,14 @@ worker_hash=$(hash_pw "$REDIS_WORKER_PASSWORD")
 
 # Producer commands (Queue.add + SET NX/DEL). Consume-side list/zset/set
 # commands live only on sa_worker. Kept as one line so ACL LIST is reviewable.
-WEB_CMDS='+ping +echo +hello +select +quit +client|setname +client|setinfo +eval +evalsha +script|load +script|exists +get +set +del +expire +pexpire +pttl +exists +incr +type +hset +hget +hmget +hgetall +hincrby +hexists +hdel +hlen +hmset +lpush +rpush +llen +lindex +lrange +zadd +zcard +zrange +zscore +zrem +xadd +xtrim -@dangerous +info'
+WEB_CMDS='+ping +echo +hello +select +quit +client|setname +client|setinfo +eval +evalsha +script|load +script|exists +get +set +del +expire +pexpire +pttl +exists +incr +type +hset +hget +hmget +hgetall +hincrby +hexists +hdel +hlen +hmset +lpush +rpush +llen +lindex +lrange +smembers +zadd +zcard +zrange +zscore +zrem +zrevrangebyscore +xadd +xtrim -@dangerous +info'
 
 # Full Lua surface for a Worker (moveToActive / moveToFinished / stalled /
 # removeOnComplete) plus commands -@dangerous stripped.
 WORKER_CMDS='+ping +echo +hello +select +quit +client|setname +client|setinfo +eval +evalsha +script|load +script|exists +get +set +del +expire +pexpire +pttl +exists +incr +type +rename +hset +hget +hmget +hgetall +hincrby +hexists +hdel +hlen +hmset +lpush +rpush +lpop +rpop +llen +lindex +lrange +lrem +lset +ltrim +lpos +rpoplpush +sadd +srem +scard +sismember +smembers +zadd +zcard +zcount +zrange +zrangebyscore +zrem +zremrangebyrank +zremrangebyscore +zrevrange +zrevrangebyscore +zscore +zpopmin +xadd +xtrim -@dangerous +info +bzpopmin'
 
 {
-  printf '%s\n' 'user default off sanitize-payload'
+  printf '%s\n' "user default on #${admin_hash} ~* &* +@all"
   printf '%s\n' "user sa_admin on #${admin_hash} ~* &* +@all"
   printf '%s\n' "user sa_web on #${web_hash} sanitize-payload ~wa:idempotency:* ~bull:whatsapp-incoming:* ~bull:document-ingestion:* resetchannels -@all ${WEB_CMDS}"
   printf '%s\n' "user sa_worker on #${worker_hash} sanitize-payload ~bull:whatsapp-incoming:* ~bull:document-ingestion:* ~bull:memory-summarization:* ~admin:l0session:* ~admin:analytics:* resetchannels -@all ${WORKER_CMDS}"
