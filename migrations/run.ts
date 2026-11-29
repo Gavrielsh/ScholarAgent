@@ -9,9 +9,10 @@
 //   005_rls_chat_and_grants_hardening L0/L1 staff-report scope; L2/L3 own-sender only
 //   006_whatsapp_inbox         durable inbound accept-record, FORCE RLS, sweeper functions
 //
-// First boot connects as the Docker bootstrap superuser (DATABASE_URL).
-// Subsequent DDL can use DATABASE_MIGRATOR_URL once the migrator role exists.
-// PG_MIGRATOR_PASSWORD / PG_RUNTIME_PASSWORD are applied via ALTER ROLE when set.
+// First boot connects as the Docker bootstrap superuser (DATABASE_URL, with
+// DATABASE_MIGRATOR_URL unset or also the superuser). Later runs may use
+// DATABASE_MIGRATOR_URL. Password changes require a superuser: the migrator is
+// NOCREATEROLE and can change only its own password. See docs/applying_006.md.
 
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -94,8 +95,26 @@ async function main(): Promise<void> {
       console.log(`[done] ${file}`);
     }
 
-    await applyRolePassword(pool, "scholaragent_migrator", process.env.PG_MIGRATOR_PASSWORD);
-    await applyRolePassword(pool, "scholaragent_runtime", process.env.PG_RUNTIME_PASSWORD);
+    const actor = await pool.query<{ rolname: string; rolsuper: boolean }>(
+      `SELECT rolname, rolsuper FROM pg_roles WHERE rolname = current_user`
+    );
+    const roleName = actor.rows[0]?.rolname ?? "unknown";
+    const wantsPassword = Boolean(
+      process.env.PG_MIGRATOR_PASSWORD?.trim() || process.env.PG_RUNTIME_PASSWORD?.trim()
+    );
+    if (actor.rows[0]?.rolsuper !== true) {
+      if (wantsPassword) {
+        console.warn(
+          `[role] skipped password changes. Connected as ${roleName}, which is not a superuser. ` +
+            `scholaragent_migrator is NOCREATEROLE and cannot ALTER ROLE scholaragent_runtime ` +
+            `(SQLSTATE 42501). SQL migrations were applied. Rotate passwords as the bootstrap ` +
+            `superuser; see docs/applying_006.md.`
+        );
+      }
+    } else {
+      await applyRolePassword(pool, "scholaragent_migrator", process.env.PG_MIGRATOR_PASSWORD);
+      await applyRolePassword(pool, "scholaragent_runtime", process.env.PG_RUNTIME_PASSWORD);
+    }
 
     console.log("All migrations complete.");
   } finally {

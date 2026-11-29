@@ -412,6 +412,10 @@ RLS real. Its self-check fails the migration if enforcement would not hold.
 npm run migrate
 ```
 
+Later runs that connect as `scholaragent_migrator` apply the SQL and skip
+role-password changes. The first boot, and applying 006 to a database that
+already has 001–005, are written up in [`docs/applying_006.md`](docs/applying_006.md).
+
 **4 — Verify.** No database, Redis or network needed:
 
 ```sh
