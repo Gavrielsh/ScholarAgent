@@ -50,8 +50,15 @@ services:
     image: redis:7-alpine
     container_name: scholaragent-redis
     restart: unless-stopped
+    # Loopback only. `app` / `whatsapp-worker` use the compose DNS name
+    # redis:6379 and do not need a host port. 0.0.0.0:6379 would expose an
+    # unauthenticated Redis to the LAN; do not widen this bind.
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - scholaragent-redisdata:/data
+      - ./docker/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -136,3 +143,5 @@ volumes:
   # which is the volume already holding the database — so this adopts the
   # existing data instead of starting empty. Reset it after the 001–004 squash.
   scholaragent-pgdata:
+  # AOF + RDB for BullMQ. `docker compose down` without `-v` keeps queued jobs.
+  scholaragent-redisdata:
