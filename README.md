@@ -367,11 +367,18 @@ npm install
 
 **1 — Configure.** Copy `.env.example` to `.env.local`. The filename matters:
 the app and every script call `dotenv.config({ path: ".env.local" })`
-explicitly, so a plain `.env` is never read.
+explicitly. Compose interpolates **`.env`**, not `.env.local`: copy the three
+`REDIS_*_PASSWORD` lines into a gitignored `.env` as well (fail-closed, no
+defaults). Passwords inside `REDIS_URL` / `REDIS_WORKER_URL` must be
+URL-encoded (`encodeURIComponent`).
 
 ```env
 DATABASE_URL=postgresql://user:password@localhost:5432/scholaragent
-REDIS_URL=redis://127.0.0.1:6379
+REDIS_ADMIN_PASSWORD=
+REDIS_WEB_PASSWORD=
+REDIS_WORKER_PASSWORD=
+REDIS_URL=redis://sa_web:URL_ENCODED_WEB_PASSWORD@127.0.0.1:6379
+REDIS_WORKER_URL=redis://sa_worker:URL_ENCODED_WORKER_PASSWORD@127.0.0.1:6379
 PG_SSLMODE=disable
 
 LLM_PROVIDER=gemini          # gemini | claude | openai | mock
@@ -410,6 +417,7 @@ npm run migrate
 ```sh
 npm test            # 285 tests, 23 suites (no database)
 npm run test:rls    # live Postgres multi-table RLS matrix
+npm run test:redis  # live Redis AOF + ACL (needs compose Redis)
 npx tsc --noEmit
 npm run lint
 ```

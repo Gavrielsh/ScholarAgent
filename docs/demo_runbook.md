@@ -13,10 +13,11 @@ Companion documents:
 ## 0 · Pre-flight (run 15 minutes before, not during)
 
 ```sh
-docker compose up -d                              # postgres + redis
+docker compose up -d                              # postgres + redis (needs REDIS_*_PASSWORD in .env)
 npm run migrate                                   # creates the three identities; self-check must pass
 npm test                                          # expect: 285 passed, 23 suites
 npm run test:rls                                  # multi-table RLS matrix against live Postgres
+npm run test:redis                                # AOF restart survival + Redis ACL
 npm run ingest -- --base local_data/eval_corpus   # 15 docs across L0/L1/L2
 npm run eval:seed                                 # MUST exit 0 — see below
 ```

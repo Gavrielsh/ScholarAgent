@@ -21,6 +21,7 @@ npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
 npm run test:rls        # multi-table RLS matrix against live Postgres (not part of npm test)
+npm run test:redis      # AOF restart survival + ACL denial against compose Redis
 npm run dev             # Next.js app (webhook + upload routes)
 npm run worker:whatsapp # BullMQ worker; must run alongside dev for chat to work
 npm run ingest          # ingest local_data/documents (--base to point elsewhere)
@@ -36,8 +37,8 @@ npm run reconcile       # repair documents whose chunks went missing
 CI (`.github/workflows/ci.yml`) runs typecheck → lint → test on Node 20, then
 builds both Docker images. The three check steps use `if: ${{ !cancelled() }}`
 so one failure does not mask the others. A separate `security-eval-gate` job runs
-the migrations, `test:rls` (multi-table RLS matrix), and `eval:seed` against a
-real Postgres.
+the migrations, `test:rls` (multi-table RLS matrix), `test:redis` (compose Redis
+with AOF + ACL), and `eval:seed` against real Postgres and Redis.
 
 **Node.js 20.18+** is required: every `node --import tsx` script in
 `package.json` passes `--env-file-if-exists=.env.local`, which loads the file
@@ -45,7 +46,10 @@ real Postgres.
 module scope). Real environment variables still win over the file.
 
 `docker compose up -d` starts **only** Postgres (pgvector/pgvector:pg16) and
-Redis. The `app` and `whatsapp-worker` services sit behind the `full` profile.
+Redis. Redis requires `REDIS_ADMIN_PASSWORD`, `REDIS_WEB_PASSWORD` and
+`REDIS_WORKER_PASSWORD` in `.env` (fail-closed, no defaults; Compose does not
+read `.env.local`). The `app` and `whatsapp-worker` services sit behind the
+`full` profile.
 
 ---
 

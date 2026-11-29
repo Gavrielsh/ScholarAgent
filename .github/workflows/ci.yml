@@ -74,7 +74,9 @@ jobs:
   #      chat_history, user_memories, users, audit_logs, knowledge_gaps) as
   #      scholaragent_runtime entering scholaragent_app. Self-contained fixtures;
   #      does not need the eval corpus.
-  #   2. ingest the L0/L1/L2 evaluation corpus and `eval:seed`, which plants
+  #   2. compose Redis with the same conf/entrypoint/ACL as local, then
+  #      `test:redis` (AOF restart survival + ACL denial).
+  #   3. ingest the L0/L1/L2 evaluation corpus and `eval:seed`, which plants
   #      canaries and asserts both retrieval controls:
   #        - positive: with RLS bypassed, each canary IS retrievable;
   #        - negative: from a tier below the canary's classification, it is NOT.
@@ -105,16 +107,6 @@ jobs:
           --health-timeout 5s
           --health-retries 10
 
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 10
-
     env:
       # Ingest + eval negative control: unprivileged runtime. Migrate overrides
       # DATABASE_URL to the bootstrap superuser (see Apply Migrations).
@@ -126,7 +118,13 @@ jobs:
       # The service container terminates plain TCP. lib/core/db.ts otherwise
       # requests TLS with rejectUnauthorized, and every connection fails.
       PG_SSLMODE: disable
-      REDIS_URL: redis://localhost:6379
+      # Compose interpolates these into docker-compose.yml (fail-closed, no
+      # defaults). Alphanumeric so they need no URL-encoding in REDIS_URL.
+      REDIS_ADMIN_PASSWORD: ci-redis-admin
+      REDIS_WEB_PASSWORD: ci-redis-web
+      REDIS_WORKER_PASSWORD: ci-redis-worker
+      REDIS_URL: redis://sa_web:ci-redis-web@localhost:6379
+      REDIS_WORKER_URL: redis://sa_worker:ci-redis-worker@localhost:6379
       # Deterministic and offline. `mock` here swaps the chat adapter; the
       # embedding provider below is separate, because LLM_PROVIDER never
       # governed embeddings (see lib/domain/ingestion/embeddings.ts).
@@ -149,6 +147,16 @@ jobs:
 
       - name: Install Dependencies
         run: npm ci
+
+      # Same image, redis.conf, entrypoint and ACL as local compose. The
+      # vanilla `services.redis` ping-without-auth container cannot exercise
+      # this; test:redis also docker-kills the container and runs
+      # `compose down` / `up`, which would fight a GHA service container.
+      - name: Start Redis (compose ACL + AOF)
+        run: docker compose up -d redis
+
+      - name: Redis Persistence and ACL
+        run: npm run test:redis
 
       # Applies 001 → 005 as the bootstrap superuser so CREATE EXTENSION and
       # CREATE ROLE succeed, then ALTER ROLE sets the runtime/migrator passwords
