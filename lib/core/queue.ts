@@ -8,18 +8,19 @@
 import { UnrecoverableError, type ConnectionOptions } from "bullmq";
 
 import { logWarn } from "@/lib/core/logger";
+import { resolveRedisConnection } from "@/lib/core/redis";
 
 // ---------------------------------------------------------------------------
 // Connection
 // ---------------------------------------------------------------------------
 
-const DEFAULT_REDIS_URL = "redis://127.0.0.1:6379";
-
 /** BullMQ connection options (separate pool from the idempotency ioredis client). */
 export function getQueueConnection(): ConnectionOptions {
-  const url = process.env.REDIS_URL?.trim() || DEFAULT_REDIS_URL;
+  const { url, username, password } = resolveRedisConnection();
   return {
     url,
+    username,
+    password,
     maxRetriesPerRequest: null,
   };
 }

@@ -1,0 +1,2 @@
+# BusyBox sh rejects CRLF. Keep the Redis entrypoint LF on Windows checkouts.
+docker/redis-entrypoint.sh text eol=lf

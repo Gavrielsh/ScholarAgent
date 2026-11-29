@@ -1,6 +1,9 @@
 # Secrets — never commit
 .env.local
 .env*.local
+# Compose interpolates `.env` (not `.env.local`) for REDIS_*_PASSWORD.
+# Fail-closed: `docker compose up` refuses to start Redis if they are missing.
+.env
 google-credentials.json
 
 # Dependencies and build output
