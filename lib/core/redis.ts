@@ -135,6 +135,11 @@ function idempotencyKey(messageId: string): string {
 
 /**
  * Atomically claims a WhatsApp message id for processing (SET NX + TTL).
+ *
+ * The webhook no longer calls this. whatsapp_inbox.message_id is the accept
+ * record. The helpers stay because the Redis ACL still allows sa_web to write
+ * wa:idempotency:*, and removing that pattern is a separate change.
+ *
  * Returns true when this instance won the claim; false if already claimed or processed.
  */
 export async function tryClaimWhatsAppMessage(messageId: string): Promise<boolean> {

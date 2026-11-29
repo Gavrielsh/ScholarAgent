@@ -1,8 +1,9 @@
 // Meta retries any webhook it does not see ACKed within a few seconds, which
 // causes duplicate deliveries. This route therefore does the absolute minimum:
-// verify the signature, claim the message id, enqueue, ACK. All real work
+// verify the signature, insert one inbox row, enqueue, ACK. All real work
 // (user lookup, chat history, RAG, LLM, outbound send) happens in the BullMQ
-// worker — nothing that touches Postgres or an LLM belongs in this file.
+// worker. The single Postgres insert is the accept record; an LLM call still
+// does not belong in this file.
 
 import { NextRequest, NextResponse } from "next/server";
 
@@ -13,11 +14,15 @@ import {
   readRequestBodyWithLimit,
 } from "@/lib/core/http/readBodyWithLimit";
 import { enqueueDocumentIngestion } from "@/lib/domain/ingestion/worker";
-import { enqueueWhatsAppIncomingMessage } from "@/lib/domain/whatsapp/worker";
 import {
-  releaseWhatsAppMessageClaim,
-  tryClaimWhatsAppMessage,
-} from "@/lib/core/redis";
+  chatInboxPayload,
+  documentInboxPayload,
+  InboxFloodError,
+  INBOX_GLOBAL_FLOOD_WINDOW_MS,
+  insertInboxMessage,
+  noteGlobalInboxFlood,
+} from "@/lib/domain/whatsapp/inbox";
+import { enqueueWhatsAppIncomingMessage } from "@/lib/domain/whatsapp/worker";
 import {
   isStatusOnlyWebhook,
   parseInboundDelivery,
@@ -112,7 +117,8 @@ async function sendQueuedReceipt(to: string, messageId: string | null): Promise<
  * The sender's role is NOT checked in this file. A `users` lookup is a database
  * round trip and Meta redelivers anything not ACKed within a few seconds, so
  * the RBAC gate lives in the ingestion worker (`authorizeSender` in
- * lib/domain/ingestion/pipeline.ts). This route always ACKs 200.
+ * lib/domain/ingestion/pipeline.ts). Postgres being unreachable on the inbox
+ * insert is the one 503; everything else ACKs.
  */
 function enqueueDelivery(delivery: InboundDelivery): Promise<string> {
   switch (delivery.kind) {
@@ -201,7 +207,7 @@ export async function POST(request: NextRequest): Promise<Response> {
 
   const { senderId, messageId } = delivery.event;
 
-  // Deliveries without a Meta message id cannot be claimed or de-duplicated.
+  // Deliveries without a Meta message id cannot be stored or de-duplicated.
   // ACK without enqueue so Meta does not retry a payload we will never process
   // safely; an unidentified flood must not reach the worker.
   if (!messageId) {
@@ -213,28 +219,55 @@ export async function POST(request: NextRequest): Promise<Response> {
     return ack();
   }
 
-  // 2 — Idempotency: a single Redis SET NX, so Meta retries cannot double-process.
+  // 2 — One inbox insert. The unique message_id is the accept record. Postgres
+  // being down is a 503 so Meta redelivers; a duplicate or a flood is a 200
+  // because another attempt will not make the insert succeed.
+  const payload =
+    delivery.kind === "chat" ? chatInboxPayload(delivery.event) : documentInboxPayload(delivery.event);
   try {
-    const claimed = await tryClaimWhatsAppMessage(messageId);
-    if (!claimed) {
+    const inserted = await insertInboxMessage({
+      messageId,
+      senderId,
+      kind: delivery.kind,
+      payload,
+    });
+    if (inserted === "duplicate") {
       logInfo(
         "whatsapp_webhook_duplicate_ignored",
-        "Duplicate message skipped by idempotency guard.",
+        "Duplicate message skipped because the inbox row already exists.",
         { messageId, kind: delivery.kind }
       );
       return ack();
     }
   } catch (err) {
-    // Redis is down. Returning non-2xx makes Meta redeliver, which is the only
-    // durability mechanism available here — do not swallow this as a 200.
-    logError("whatsapp_idempotency_claim_failed", err, {
+    if (err instanceof InboxFloodError) {
+      if (err.scope === "global") {
+        if (noteGlobalInboxFlood(Date.now())) {
+          logWarn(
+            "inbox_global_flood",
+            "Global inbox cap exceeded. Unknown senders are dropped until the window passes. Registered senders are not subject to this cap.",
+            { windowMs: INBOX_GLOBAL_FLOOD_WINDOW_MS }
+          );
+        }
+      } else {
+        logWarn("inbox_sender_flood", "Sender exceeded the inbox rate cap.", {
+          senderId: redactPhone(senderId),
+          kind: delivery.kind,
+        });
+      }
+      return ack();
+    }
+    logError("whatsapp_inbox_insert_failed", err, {
       messageId,
       senderId: redactPhone(senderId),
+      kind: delivery.kind,
     });
     return new Response("Service Unavailable", { status: 503 });
   }
 
-  // 3 — Hand off to the worker that owns this kind of delivery.
+  // 3 — Hand off to the worker. A failed enqueue still ACKs: the inbox row is
+  // received, and the sweeper inside the worker process re-enqueues it. A 503
+  // here would make Meta redeliver a message we have already accepted.
   try {
     const jobId = await enqueueDelivery(delivery);
     logInfo("whatsapp_webhook_enqueued", "Inbound message queued for processing.", {
@@ -244,17 +277,12 @@ export async function POST(request: NextRequest): Promise<Response> {
       senderId: redactPhone(senderId),
     });
   } catch (err) {
-    try {
-      await releaseWhatsAppMessageClaim(messageId);
-    } catch (releaseErr) {
-      logError("whatsapp_idempotency_release_failed", releaseErr, { messageId });
-    }
     logError("whatsapp_webhook_enqueue_failed", err, {
       kind: delivery.kind,
       messageId,
       senderId: redactPhone(senderId),
     });
-    return new Response("Service Unavailable", { status: 503 });
+    return ack();
   }
 
   // 4 — Confirm receipt of a document. Fired, not awaited: the job is already
