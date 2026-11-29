@@ -187,7 +187,7 @@ export function meanStd(values: readonly number[]): MeanStd {
  * holds `1 − cosine` for rows that came from the dense leg and `ts_rank_cd` for
  * rows that came from the lexical leg; the two are not on a common scale, so a
  * single threshold over them means different things for different rows. The same
- * hazard is documented in migrations/002_knowledge_gaps.sql and in
+ * hazard is documented in migrations/003_users_chat_and_ops.sql and in
  * knowledgeGaps.maxSimilarity().
  *
  * Returns the threshold, or NaN for fewer than two scores (σ is undefined for

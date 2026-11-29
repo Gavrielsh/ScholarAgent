@@ -16,7 +16,7 @@
  * a single expert is ever contacted.
  */
 
-import { query } from "@/lib/core/db";
+import { withAppRoleTransaction } from "@/lib/core/db";
 import { logError, logInfo } from "@/lib/core/logger";
 import type { PermissionLevel } from "@/lib/security/auth";
 
@@ -96,7 +96,7 @@ export function detectKnowledgeGap(input: GapDetectionInput): KnowledgeGapSignal
  * for the lexical arm, and RRF leaves whichever the source arm produced. This
  * value is therefore one of two incomparable scales, recorded for later analysis
  * and NOT usable as a confidence threshold until the retrieval arm is recorded
- * alongside it. See migrations/002_knowledge_gaps.sql.
+ * alongside it. See migrations/003_users_chat_and_ops.sql.
  */
 export function maxSimilarity(
   retrievedChunks: readonly { similarity: number }[]
@@ -126,21 +126,23 @@ export interface RecordKnowledgeGapInput {
  */
 export async function recordKnowledgeGap(input: RecordKnowledgeGapInput): Promise<void> {
   try {
-    await query(
-      `INSERT INTO knowledge_gaps
-         (question, asker_id, asker_permission_level, signal,
-          max_similarity, retrieved_count, message_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       ON CONFLICT (message_id) WHERE message_id IS NOT NULL DO NOTHING`,
-      [
-        input.question,
-        input.askerId,
-        input.askerPermissionLevel,
-        input.signal,
-        maxSimilarity(input.retrievedChunks),
-        input.retrievedChunks.length,
-        input.messageId ?? null,
-      ]
+    await withAppRoleTransaction((client) =>
+      client.query(
+        `INSERT INTO knowledge_gaps
+           (question, asker_id, asker_permission_level, signal,
+            max_similarity, retrieved_count, message_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (message_id) WHERE message_id IS NOT NULL DO NOTHING`,
+        [
+          input.question,
+          input.askerId,
+          input.askerPermissionLevel,
+          input.signal,
+          maxSimilarity(input.retrievedChunks),
+          input.retrievedChunks.length,
+          input.messageId ?? null,
+        ]
+      )
     );
 
     logInfo("knowledge_gap_recorded", "Corpus could not answer this question.", {

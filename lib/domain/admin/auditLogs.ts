@@ -1,4 +1,4 @@
-import { query } from "@/lib/core/db";
+import { withAppRoleTransaction } from "@/lib/core/db";
 
 export async function insertRagAuditLog(row: {
   query: string;
@@ -6,9 +6,11 @@ export async function insertRagAuditLog(row: {
   retrievedChunkIds: string[];
   latencyMs: number;
 }): Promise<void> {
-  await query(
-    `INSERT INTO audit_logs (query, user_id, retrieved_chunk_ids, latency_ms)
-     VALUES ($1, $2, $3::uuid[], $4)`,
-    [row.query, row.userId, row.retrievedChunkIds, row.latencyMs]
+  await withAppRoleTransaction((client) =>
+    client.query(
+      `INSERT INTO audit_logs (query, user_id, retrieved_chunk_ids, latency_ms)
+       VALUES ($1, $2, $3::uuid[], $4)`,
+      [row.query, row.userId, row.retrievedChunkIds, row.latencyMs]
+    )
   );
 }

@@ -1,9 +1,12 @@
 -- =============================================================================
 -- ScholarAgent — Docker init pointer
 --
--- Canonical baseline schema lives in:
---   migrations/001_initial_schema.sql
+-- Canonical schema lives in migrations/, applied by `npm run migrate`:
+--   001_extensions_and_roles.sql
+--   002_corpus_and_retrieval.sql
+--   003_users_chat_and_ops.sql
+--   004_rls_policies_and_grants.sql
 --
--- docker-compose.yml mounts that file into docker-entrypoint-initdb.d.
+-- docker-compose.yml does not mount this file into docker-entrypoint-initdb.d.
 -- Do not duplicate DDL here — a second copy will drift from production.
 -- =============================================================================

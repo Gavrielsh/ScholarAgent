@@ -1,11 +1,15 @@
 // Apply pending SQL migrations in filename order.
 // Usage: npm run migrate
 //
-// 001_initial_schema.sql is the consolidated baseline: tables, the
-// least-privilege scholaragent_app role and its grants, and all RLS policies.
-// Later files (002, 004, 005, ...) are applied after it in filename order.
-// Databases that already ran the legacy incremental series (stamped
-// 009_rls_tighten) are recorded as 001_initial_schema without re-executing DDL.
+// Four domain-separated files:
+//   001_extensions_and_roles   extensions + scholaragent_{migrator,runtime,app}
+//   002_corpus_and_retrieval   knowledge_base, ingested_documents, cascade
+//   003_users_chat_and_ops     users, chat_history, user_memories, audit_logs, knowledge_gaps
+//   004_rls_policies_and_grants ENABLE/FORCE RLS, policies, explicit GRANT/REVOKE
+//
+// First boot connects as the Docker bootstrap superuser (DATABASE_URL).
+// Subsequent DDL can use DATABASE_MIGRATOR_URL once the migrator role exists.
+// PG_MIGRATOR_PASSWORD / PG_RUNTIME_PASSWORD are applied via ALTER ROLE when set.
 
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -14,26 +18,38 @@ import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import { Pool } from "pg";
 
-// Matches scripts/ingest_directory.ts, scripts/reconcile_documents.ts and
-// scripts/evaluate_runner.ts. Without this, DATABASE_URL had to be exported by
-// hand in the shell even though .env.local already defined it.
 dotenv.config({ path: ".env.local" });
 
-// package.json declares no "type", so Node parses this file as ESM — where
-// __dirname does not exist — while tsx compiles it to CommonJS, where
-// import.meta does not. Resolve under either rather than depending on which
-// loader happens to win. The CommonJS branch is tested first so the ESM branch
-// is never evaluated under a CJS transform that may stub import.meta.
 const SCRIPT_DIR =
   typeof __dirname === "string" ? __dirname : dirname(fileURLToPath(import.meta.url));
 
-const CANONICAL_VERSION = "001_initial_schema";
-const LEGACY_BASELINE_MARKER = "009_rls_tighten";
+function assertSqlIdentifier(name: string, source: string): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_$]*$/.test(name)) {
+    throw new Error(`${source} ${JSON.stringify(name)} is not a plain SQL identifier.`);
+  }
+  return name;
+}
+
+async function applyRolePassword(
+  pool: Pool,
+  role: string,
+  password: string | undefined
+): Promise<void> {
+  const trimmed = password?.trim();
+  if (!trimmed) return;
+  const ident = assertSqlIdentifier(role, "role");
+  const escapedPass = trimmed.replace(/'/g, "''");
+  await pool.query(
+    `DO $do$ BEGIN EXECUTE format('ALTER ROLE %I WITH PASSWORD %L', '${ident}', '${escapedPass}'); END $do$;`
+  );
+  console.log(`[role] password set for ${ident}`);
+}
 
 async function main(): Promise<void> {
-  const connectionString = process.env.DATABASE_URL;
+  const connectionString =
+    process.env.DATABASE_MIGRATOR_URL?.trim() || process.env.DATABASE_URL;
   if (!connectionString) {
-    throw new Error("DATABASE_URL is not set.");
+    throw new Error("DATABASE_MIGRATOR_URL or DATABASE_URL is not set.");
   }
 
   const pool = new Pool({ connectionString });
@@ -51,18 +67,6 @@ async function main(): Promise<void> {
     );
     const applied = new Set(rows.map((r) => r.version));
 
-    // Already at the post-009 production schema via the old incremental files.
-    if (!applied.has(CANONICAL_VERSION) && applied.has(LEGACY_BASELINE_MARKER)) {
-      await pool.query(
-        `INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING;`,
-        [CANONICAL_VERSION]
-      );
-      applied.add(CANONICAL_VERSION);
-      console.log(
-        `[stamp] ${CANONICAL_VERSION} — database already at consolidated baseline`
-      );
-    }
-
     const files = (await readdir(SCRIPT_DIR)).filter((f) => f.endsWith(".sql")).sort();
 
     for (const file of files) {
@@ -74,9 +78,22 @@ async function main(): Promise<void> {
 
       const sql = await readFile(join(SCRIPT_DIR, file), "utf-8");
       console.log(`[run]  ${file}`);
-      await pool.query(sql);
+      const client = await pool.connect();
+      try {
+        await client.query(sql);
+      } finally {
+        try {
+          await client.query("RESET ROLE");
+        } catch {
+          // Connection may already be aborted; release() still returns it.
+        }
+        client.release();
+      }
       console.log(`[done] ${file}`);
     }
+
+    await applyRolePassword(pool, "scholaragent_migrator", process.env.PG_MIGRATOR_PASSWORD);
+    await applyRolePassword(pool, "scholaragent_runtime", process.env.PG_RUNTIME_PASSWORD);
 
     console.log("All migrations complete.");
   } finally {

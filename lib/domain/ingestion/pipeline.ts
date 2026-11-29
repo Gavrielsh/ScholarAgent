@@ -76,7 +76,7 @@ const DEFAULT_OVERLAP = 200;
  * Children are embedded and searched: small enough that one embedding describes
  * one idea, which is what makes the dense leg precise. Parents are what the LLM
  * actually reads, so they carry enough surrounding text to be coherent. See
- * migrations/004_parent_child_chunks.sql.
+ * migrations/002_corpus_and_retrieval.sql.
  */
 const PARENT_CHUNK_SIZE = 1400;
 const PARENT_OVERLAP = 0;

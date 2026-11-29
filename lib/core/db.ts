@@ -16,6 +16,7 @@ import { parseNonNegativeInt, parsePositiveInt } from "@/lib/core/env";
 
 let pool: Pool | null = null;
 let servicePool: Pool | null = null;
+let runtimeRoleAsserted: Promise<void> | null = null;
 
 function resolveSsl(): false | { rejectUnauthorized: boolean } {
   if (process.env.PG_SSLMODE === "disable") return false;
@@ -32,9 +33,10 @@ function cleanConnectionString(url: string): string {
 }
 
 function createPool(): Pool {
-  const rawConnectionString = process.env.DATABASE_URL;
+  const rawConnectionString =
+    process.env.RUNTIME_DATABASE_URL?.trim() || process.env.DATABASE_URL;
   if (!rawConnectionString) {
-    throw new Error("Missing DATABASE_URL environment variable.");
+    throw new Error("Missing RUNTIME_DATABASE_URL or DATABASE_URL environment variable.");
   }
 
   // Clean the string before passing it to the Pool
@@ -61,9 +63,12 @@ function createPool(): Pool {
 }
 
 function createServicePool(): Pool {
-  const rawConnectionString = process.env.DATABASE_SERVICE_URL?.trim() || process.env.DATABASE_URL;
+  const rawConnectionString =
+    process.env.DATABASE_SERVICE_URL?.trim() || process.env.DATABASE_MIGRATOR_URL?.trim();
   if (!rawConnectionString) {
-    throw new Error("Missing DATABASE_SERVICE_URL or DATABASE_URL for service-role access.");
+    throw new Error(
+      "Missing DATABASE_SERVICE_URL or DATABASE_MIGRATOR_URL for service-role access."
+    );
   }
 
   // Clean the string before passing it to the Pool
@@ -98,14 +103,54 @@ function getPool(): Pool {
 }
 
 /**
- * Pool for DLS evaluation and other admin paths. Uses DATABASE_SERVICE_URL when set
- * (role should bypass RLS or own the table); otherwise falls back to DATABASE_URL.
+ * Pool for DLS evaluation and other admin paths.
+ * DATABASE_SERVICE_URL, else DATABASE_MIGRATOR_URL — never DATABASE_URL, so a
+ * runtime connection cannot silently become the positive-control bypass.
  */
 function getServicePool(): Pool {
   if (!servicePool) {
     servicePool = createServicePool();
   }
   return servicePool;
+}
+
+/**
+ * Fail closed if the runtime pool connected as a superuser or BYPASSRLS role.
+ * Cached per process; reset when the pool is closed.
+ */
+async function ensureRuntimeUnprivileged(): Promise<void> {
+  if (!runtimeRoleAsserted) {
+    const poolInstance = getPool();
+    runtimeRoleAsserted = (async () => {
+      const client = await poolInstance.connect();
+      try {
+        const { rows } = await client.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
+          `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`
+        );
+        const row = rows[0];
+        if (!row) {
+          throw new Error(
+            "Runtime pool connected as an unknown role; refusing to serve requests."
+          );
+        }
+        if (row.rolsuper || row.rolbypassrls) {
+          throw new Error(
+            `Runtime pool connected as a privileged role (superuser=${String(row.rolsuper)}, bypassrls=${String(row.rolbypassrls)}). ` +
+              "Set RUNTIME_DATABASE_URL or DATABASE_URL to scholaragent_runtime (LOGIN NOSUPERUSER NOBYPASSRLS)."
+          );
+        }
+      } finally {
+        client.release();
+      }
+    })();
+  }
+
+  try {
+    await runtimeRoleAsserted;
+  } catch (err) {
+    runtimeRoleAsserted = null;
+    throw err;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -143,6 +188,7 @@ async function withPoolClient<T>(
 }
 
 export async function withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  await ensureRuntimeUnprivileged();
   return withPoolClient(getPool(), "postgres_with_client_error", fn);
 }
 
@@ -162,12 +208,10 @@ export async function withServiceClient<T>(fn: (client: PoolClient) => Promise<T
 /**
  * The unprivileged role RLS policies are evaluated against.
  *
- * 001_initial_schema.sql FORCEs row-level security, but a superuser or a role
- * holding BYPASSRLS skips every policy regardless. The connecting (owner) role
- * is often exactly that — the Postgres Docker image always creates it as a
- * superuser — so the owner connection is kept out of the request path:
- * dropping to this NOBYPASSRLS role inside each transaction is what makes the
- * policies take effect (defense in depth).
+ * 004 FORCEs row-level security, but a superuser or a role holding BYPASSRLS
+ * skips every policy regardless. The runtime pool therefore connects as
+ * scholaragent_runtime (LOGIN NOSUPERUSER NOBYPASSRLS) and drops to this
+ * NOLOGIN NOBYPASSRLS role inside each transaction (defense in depth).
  *
  * Overridable because a managed database may already provide an equivalent
  * role under another name. Whatever it is, it must hold neither SUPERUSER nor
@@ -214,7 +258,7 @@ async function enterAppRole(client: PoolClient): Promise<void> {
       `Could not assume the RLS application role "${APP_ROLE}": ${detail}. ` +
         "Row-level security would not be enforced without it, so this query was " +
         "refused rather than run with policies bypassed. Apply " +
-        "migrations/001_initial_schema.sql (npm run migrate), or set PG_APP_ROLE " +
+        "migrations/001_extensions_and_roles.sql (npm run migrate), or set PG_APP_ROLE " +
         "to an existing NOBYPASSRLS role the connection is a member of."
     );
   }
@@ -278,11 +322,40 @@ export async function withSenderTransaction<T>(
   });
 }
 
+/**
+ * BEGIN → SET LOCAL ROLE scholaragent_app → fn → COMMIT.
+ *
+ * For operational writes (audit_logs, knowledge_gaps) that must run as the
+ * app role without a classification GUC. users registry reads/writes stay on
+ * query() as scholaragent_runtime.
+ */
+export async function withAppRoleTransaction<T>(
+  fn: (client: PoolClient) => Promise<T>
+): Promise<T> {
+  return withClient(async (client) => {
+    try {
+      await client.query("BEGIN");
+      await enterAppRole(client);
+      const result = await fn(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackErr) {
+        logError("postgres_app_role_rollback_error", rollbackErr);
+      }
+      throw err;
+    }
+  });
+}
+
 export async function query<T extends QueryResultRow = QueryResultRow>(
   text: string,
   params?: unknown[]
 ): Promise<QueryResult<T>> {
   try {
+    await ensureRuntimeUnprivileged();
     return await getPool().query<T>(text, params as never);
   } catch (err) {
     logError("postgres_query_error", err, { sqlPreview: text.slice(0, 120) });
@@ -349,6 +422,7 @@ export function isUniqueViolation(err: unknown): boolean {
 
 export async function closePool(): Promise<void> {
   const errors: unknown[] = [];
+  runtimeRoleAsserted = null;
 
   if (pool) {
     const instance = pool;

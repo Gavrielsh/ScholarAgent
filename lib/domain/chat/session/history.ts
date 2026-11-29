@@ -1,7 +1,7 @@
 /**
  * PostgreSQL-backed chat history (WhatsApp `sender_id` = E.164 phone number).
  *
- * DDL lives in `migrations/001_initial_schema.sql` (chat_history table,
+ * DDL lives in `migrations/003_users_chat_and_ops.sql` (chat_history table,
  * sender indexes, and the partial unique index on message_id).
  */
 

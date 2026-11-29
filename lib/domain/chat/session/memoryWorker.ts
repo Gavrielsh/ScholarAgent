@@ -24,7 +24,7 @@
  * `app.sender_id` and switches to `scholaragent_app`. `withServiceClient` is
  * NOT used and must never be: it would read and write memories across every
  * sender, and a summary is derived from private chat history. The policies in
- * migrations/005_user_memories.sql scope each row to its owning sender.
+ * migrations/004_rls_policies_and_grants.sql scope each row to its owning sender.
  *
  * Queue and handler live together in this module for the same reason
  * lib/domain/whatsapp/worker.ts owns both: they are domain concerns, and only

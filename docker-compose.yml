@@ -4,7 +4,7 @@ services:
   # test suite, the migration runner and scripts/evaluate_runner.ts need, with
   # no external network latency in the measurements.
   #
-  # The image must carry pgvector: 001_initial_schema.sql declares vector(768)
+  # The image must carry pgvector: 002_corpus_and_retrieval.sql declares vector(768)
   # columns and HNSW indexes with vector_cosine_ops. Override POSTGRES_IMAGE if
   # an existing data volume was initialised under a different major version —
   # Postgres refuses to start against a data directory from another major.
@@ -22,10 +22,10 @@ services:
       #
       # NOTE: the Postgres entrypoint always creates POSTGRES_USER as a
       # SUPERUSER, and a superuser bypasses every row-level security policy
-      # regardless of FORCE ROW LEVEL SECURITY. By design this role is only the
-      # owner/migrator: migrations/001_initial_schema.sql creates a NOBYPASSRLS
-      # role and withRlsTransaction drops into it with SET LOCAL ROLE before
-      # querying. Do not rely on this connection role being unprivileged.
+      # regardless of FORCE ROW LEVEL SECURITY. This role is bootstrap only:
+      # `npm run migrate` uses it to create scholaragent_migrator /
+      # scholaragent_runtime / scholaragent_app. App and worker DATABASE_URL
+      # must be scholaragent_runtime, not POSTGRES_USER.
       POSTGRES_USER: ${POSTGRES_USER:-user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
       POSTGRES_DB: ${POSTGRES_DB:-scholaragent}
@@ -35,10 +35,10 @@ services:
       # moved, and Postgres would not start.
       #
       # Deliberately no /docker-entrypoint-initdb.d mount. initdb would apply
-      # 001_initial_schema.sql without inserting the corresponding row into
-      # schema_migrations, so `npm run migrate` would then try to apply it a
-      # second time against a populated database. `npm run migrate` is the one
-      # path that both applies and stamps schema.
+      # SQL without inserting the corresponding rows into schema_migrations, so
+      # `npm run migrate` would then try to apply it a second time against a
+      # populated database. `npm run migrate` is the one path that both applies
+      # and stamps schema.
       - scholaragent-pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-user} -d ${POSTGRES_DB:-scholaragent}"]
@@ -72,10 +72,10 @@ services:
   # the shell or `.env`, not `.env.local`, so they resolve to "" and silently
   # overwrite the real value that env_file just loaded.
   #
-  # DATABASE_URL points at the `postgres` service by name — `localhost` in
-  # .env.local means the container itself in here. It follows the POSTGRES_*
-  # defaults above; export DATABASE_URL in the shell to point at a managed
-  # database instead (and set PG_SSLMODE=require for it).
+  # DATABASE_URL points at scholaragent_runtime on the `postgres` service —
+  # `localhost` in .env.local means the container itself in here. First-boot
+  # migrate still uses POSTGRES_USER from the host. Export DATABASE_URL in the
+  # shell to point at a managed database instead (and set PG_SSLMODE=require).
   # ---------------------------------------------------------------------------
   app:
     profiles: ["full"]
@@ -96,7 +96,8 @@ services:
       - "3000:3000"
     environment:
       NODE_ENV: production
-      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-user}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-scholaragent}}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://scholaragent_runtime:${PG_RUNTIME_PASSWORD:-runtime}@postgres:5432/${POSTGRES_DB:-scholaragent}}
+      DATABASE_SERVICE_URL: ${DATABASE_SERVICE_URL:-postgresql://scholaragent_migrator:${PG_MIGRATOR_PASSWORD:-migrator}@postgres:5432/${POSTGRES_DB:-scholaragent}}
       # The bundled Postgres container does not terminate TLS.
       PG_SSLMODE: ${PG_SSLMODE:-disable}
       PG_POOL_MAX: "10"
@@ -121,7 +122,8 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
-      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-user}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-scholaragent}}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://scholaragent_runtime:${PG_RUNTIME_PASSWORD:-runtime}@postgres:5432/${POSTGRES_DB:-scholaragent}}
+      DATABASE_SERVICE_URL: ${DATABASE_SERVICE_URL:-postgresql://scholaragent_migrator:${PG_MIGRATOR_PASSWORD:-migrator}@postgres:5432/${POSTGRES_DB:-scholaragent}}
       PG_SSLMODE: ${PG_SSLMODE:-disable}
       PG_POOL_MAX: "10"
       PG_POOL_MIN: "1"
@@ -131,6 +133,6 @@ services:
 
 volumes:
   # Resolves to scholaragent_scholaragent-pgdata under the default project name,
-  # which is the volume already holding the 001_initial_schema database — so
-  # this adopts the existing data instead of starting empty.
+  # which is the volume already holding the database — so this adopts the
+  # existing data instead of starting empty. Reset it after the 001–004 squash.
   scholaragent-pgdata:
