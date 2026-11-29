@@ -58,9 +58,18 @@ services:
     volumes:
       - scholaragent-redisdata:/data
       - ./docker/redis.conf:/usr/local/etc/redis/redis.conf:ro
-    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+      - ./docker/redis-entrypoint.sh:/usr/local/bin/scholaragent-redis-entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/scholaragent-redis-entrypoint.sh"]
+    environment:
+      # Fail-closed: Compose interpolates `.env` (or the shell), not `.env.local`.
+      # No defaults. See `.env.example`.
+      REDIS_ADMIN_PASSWORD: ${REDIS_ADMIN_PASSWORD:?set REDIS_ADMIN_PASSWORD in .env}
+      REDIS_WEB_PASSWORD: ${REDIS_WEB_PASSWORD:?set REDIS_WEB_PASSWORD in .env}
+      REDIS_WORKER_PASSWORD: ${REDIS_WORKER_PASSWORD:?set REDIS_WORKER_PASSWORD in .env}
+      # redis-cli healthcheck. redis-cli reads REDISCLI_AUTH; it is never echoed.
+      REDISCLI_AUTH: ${REDIS_ADMIN_PASSWORD:?set REDIS_ADMIN_PASSWORD in .env}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "redis-cli", "--user", "sa_admin", "ping"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -110,6 +119,8 @@ services:
       PG_POOL_MAX: "10"
       PG_POOL_MIN: "1"
       REDIS_URL: redis://redis:6379
+      REDIS_USERNAME: sa_web
+      REDIS_PASSWORD: ${REDIS_WEB_PASSWORD:?set REDIS_WEB_PASSWORD in .env}
 
   whatsapp-worker:
     profiles: ["full"]
@@ -135,6 +146,8 @@ services:
       PG_POOL_MAX: "10"
       PG_POOL_MIN: "1"
       REDIS_URL: redis://redis:6379
+      REDIS_USERNAME: sa_worker
+      REDIS_PASSWORD: ${REDIS_WORKER_PASSWORD:?set REDIS_WORKER_PASSWORD in .env}
       WORKER_SHUTDOWN_TIMEOUT_MS: "25000"
       WHATSAPP_JOB_TIMEOUT_MS: "90000"
 

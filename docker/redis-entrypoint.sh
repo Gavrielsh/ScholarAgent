@@ -1,0 +1,85 @@
+#!/bin/sh
+# ScholarAgent Redis boot: write an ACL file from env, then exec the official
+# image entrypoint (drops to the redis user, then redis-server).
+#
+# No `set -x`. Passwords stay in the environment; the ACL file stores SHA-256
+# hashes (`#<hex>`), never plaintext. Do not echo REDIS_*_PASSWORD.
+#
+# Final command lists (empirically confirmed against BullMQ 5.78 Queue.add /
+# Worker + ioredis 5.11; see scripts/redis_persistence_acl.ts):
+#
+# sa_web (Next.js producer + wa:idempotency:* SET NX / DEL). No @keyspace,
+# @scripting, or @dangerous wholesale. No blocking, no memory-summarization,
+# no admin:* keys.
+#   connection: +ping +echo +hello +select +quit +client|setname +client|setinfo
+#   scripting:  +eval +evalsha +script|load +script|exists
+#   strings:    +get +set +del +expire +pexpire +pttl +exists +incr +type
+#   hash:       +hset +hget +hmget +hgetall +hincrby +hexists +hdel +hlen +hmset
+#   list:       +lpush +rpush +llen +lindex +lrange
+#   zset:       +zadd +zcard +zrange +zscore +zrem
+#   stream:     +xadd +xtrim
+#   then:       -@dangerous +info
+#
+# sa_worker (consume all three queues + enqueue memory-summarization + admin:*
+# GET/SET/DEL/EXPIRE). Producer commands plus consume-side Lua:
+#   list extra: +lpop +rpop +lrem +lset +ltrim +lpos +rpoplpush
+#   set:        +sadd +srem +scard +sismember +smembers
+#   zset extra: +zcount +zrangebyscore +zremrangebyrank +zremrangebyscore
+#               +zrevrange +zrevrangebyscore +zpopmin
+#   +rename     (moveToFinished / removeOnComplete)
+#   then:       -@dangerous +info +bzpopmin
+#   +bzpopmin is @dangerous so it is re-added after the category strip.
+#
+# Denied for both app users (asserted by test:redis): KEYS, SCRIPT FLUSH,
+# CLIENT KILL, CONFIG, FLUSHALL, DEBUG.
+
+set -eu
+
+: "${REDIS_ADMIN_PASSWORD:?REDIS_ADMIN_PASSWORD is unset or empty}"
+: "${REDIS_WEB_PASSWORD:?REDIS_WEB_PASSWORD is unset or empty}"
+: "${REDIS_WORKER_PASSWORD:?REDIS_WORKER_PASSWORD is unset or empty}"
+
+# Newlines would split the ACL file into extra directives. `printf '%s'`
+# emits no trailing newline, so wc -l is 0 unless the value itself has one.
+reject_newline() {
+  if [ "$(printf '%s' "$2" | wc -l)" -gt 0 ]; then
+    echo "redis-entrypoint: $1 contains a newline" >&2
+    exit 1
+  fi
+}
+reject_newline REDIS_ADMIN_PASSWORD "$REDIS_ADMIN_PASSWORD"
+reject_newline REDIS_WEB_PASSWORD "$REDIS_WEB_PASSWORD"
+reject_newline REDIS_WORKER_PASSWORD "$REDIS_WORKER_PASSWORD"
+
+hash_pw() {
+  printf '%s' "$1" | sha256sum | cut -d ' ' -f 1
+}
+
+# tmpfs: not persisted on the data volume. chmod 600, redis-owned so the
+# dropped-privilege redis-server can read it and no other user can.
+ACL_FILE=/dev/shm/users.acl
+umask 077
+
+admin_hash=$(hash_pw "$REDIS_ADMIN_PASSWORD")
+web_hash=$(hash_pw "$REDIS_WEB_PASSWORD")
+worker_hash=$(hash_pw "$REDIS_WORKER_PASSWORD")
+
+# Producer commands (Queue.add + SET NX/DEL). Consume-side list/zset/set
+# commands live only on sa_worker. Kept as one line so ACL LIST is reviewable.
+WEB_CMDS='+ping +echo +hello +select +quit +client|setname +client|setinfo +eval +evalsha +script|load +script|exists +get +set +del +expire +pexpire +pttl +exists +incr +type +hset +hget +hmget +hgetall +hincrby +hexists +hdel +hlen +hmset +lpush +rpush +llen +lindex +lrange +zadd +zcard +zrange +zscore +zrem +xadd +xtrim -@dangerous +info'
+
+# Full Lua surface for a Worker (moveToActive / moveToFinished / stalled /
+# removeOnComplete) plus commands -@dangerous stripped.
+WORKER_CMDS='+ping +echo +hello +select +quit +client|setname +client|setinfo +eval +evalsha +script|load +script|exists +get +set +del +expire +pexpire +pttl +exists +incr +type +rename +hset +hget +hmget +hgetall +hincrby +hexists +hdel +hlen +hmset +lpush +rpush +lpop +rpop +llen +lindex +lrange +lrem +lset +ltrim +lpos +rpoplpush +sadd +srem +scard +sismember +smembers +zadd +zcard +zcount +zrange +zrangebyscore +zrem +zremrangebyrank +zremrangebyscore +zrevrange +zrevrangebyscore +zscore +zpopmin +xadd +xtrim -@dangerous +info +bzpopmin'
+
+{
+  printf '%s\n' 'user default off sanitize-payload'
+  printf '%s\n' "user sa_admin on #${admin_hash} ~* &* +@all"
+  printf '%s\n' "user sa_web on #${web_hash} sanitize-payload ~wa:idempotency:* ~bull:whatsapp-incoming:* ~bull:document-ingestion:* resetchannels -@all ${WEB_CMDS}"
+  printf '%s\n' "user sa_worker on #${worker_hash} sanitize-payload ~bull:whatsapp-incoming:* ~bull:document-ingestion:* ~bull:memory-summarization:* ~admin:l0session:* ~admin:analytics:* resetchannels -@all ${WORKER_CMDS}"
+} > "$ACL_FILE"
+
+chown redis:redis "$ACL_FILE"
+chmod 600 "$ACL_FILE"
+
+exec /usr/local/bin/docker-entrypoint.sh redis-server /usr/local/etc/redis/redis.conf --aclfile "$ACL_FILE"

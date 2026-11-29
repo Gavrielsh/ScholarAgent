@@ -33,6 +33,16 @@ import {
 } from "@/lib/domain/chat/session/memoryWorker";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 
+// Prefer the worker ACL user. Must run before create*Worker() below: Queue
+// constructors are lazy, Worker constructors are not. REDIS_USERNAME /
+// REDIS_PASSWORD would otherwise override userinfo in REDIS_WORKER_URL (compose
+// sets those for the container; local .env.local uses REDIS_WORKER_URL).
+if (process.env.REDIS_WORKER_URL?.trim()) {
+  process.env.REDIS_URL = process.env.REDIS_WORKER_URL.trim();
+  delete process.env.REDIS_USERNAME;
+  delete process.env.REDIS_PASSWORD;
+}
+
 if (!process.env.WHATSAPP_ACCESS_TOKEN?.trim() || !process.env.WHATSAPP_PHONE_NUMBER_ID?.trim()) {
   logError(
     "whatsapp_worker_missing_credentials",
@@ -67,6 +77,10 @@ logInfo("whatsapp_worker_started", "WhatsApp queue consumers are running.", {
 });
 
 void (async () => {
+  // ACL: sa_worker is not granted CLIENT LIST (@admin). Under the locked-down
+  // Redis this call returns NOPERM and we only log. Duplicate-consumer
+  // detection is therefore best-effort and silent when ACL is on — see the
+  // draft PR for an ACL-safe SET NX alternative (not implemented here).
   try {
     const peers = await getWhatsAppIncomingQueue().getWorkers();
     if (peers.length > 1) {
