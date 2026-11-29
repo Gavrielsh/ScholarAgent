@@ -150,8 +150,8 @@ jobs:
 
       # Same image, redis.conf, entrypoint and ACL as local compose. The
       # vanilla `services.redis` ping-without-auth container cannot exercise
-      # this; test:redis also docker-kills the container and runs
-      # `compose down` / `up`, which would fight a GHA service container.
+      # this; test:redis also docker-kills that container and recreates it
+      # with `compose rm -sf redis` / `up -d redis`, which would fight a GHA service container.
       - name: Start Redis (compose ACL + AOF)
         run: docker compose up -d redis
 

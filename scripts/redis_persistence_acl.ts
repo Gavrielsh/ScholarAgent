@@ -4,7 +4,8 @@
  *   npm run test:redis
  *
  * Needs compose Redis with docker/redis.conf + docker/redis-entrypoint.sh
- * (AOF everysec, named volume, ACL). Stop `npm run worker:whatsapp` first —
+ * (AOF everysec, named volume, ACL). Docker commands are limited to
+ * scholaragent-redis. Stop `npm run worker:whatsapp` first —
  * consume checks start their own Workers on the real queue names (ACL is
  * prefix-scoped to those names).
  *
@@ -207,6 +208,29 @@ async function expectNoperm(fn: () => Promise<unknown>, label: string): Promise<
 }
 
 function docker(args: string[]): string {
+  const joined = args.join(" ");
+  const compose = args[0] === "compose";
+  const removesRedisOnly =
+    compose &&
+    args[1] === "rm" &&
+    args.includes("redis") &&
+    !args.includes("-v") &&
+    !args.includes("--volumes");
+  const startsRedisOnly = compose && args[1] === "up" && args[args.length - 1] === "redis";
+  const touchesNamedRedis =
+    (args[0] === "kill" || args[0] === "start" || args[0] === "inspect") &&
+    args.includes(CONTAINER);
+  if (
+    /\bdown\b/.test(joined) ||
+    joined.includes("postgres") ||
+    joined.includes("scholaragent-pg") ||
+    (compose && !removesRedisOnly && !startsRedisOnly) ||
+    (!compose && !touchesNamedRedis)
+  ) {
+    throw new Error(
+      `test:redis refused to run "docker ${joined}". It may only inspect, kill, start, remove, or recreate ${CONTAINER}.`
+    );
+  }
   const result = spawnSync("docker", args, { encoding: "utf8", cwd: process.cwd() });
   if (result.status !== 0) {
     throw new Error(
@@ -332,7 +356,52 @@ async function consumeOne(
   }
 }
 
+function sameDirectory(left: string, right: string): boolean {
+  const normalize = (value: string) => value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return normalize(left) === normalize(right);
+}
+
+/** Refuse to run unless REDIS_URL is the loopback port of this repo's compose Redis. */
+function assertComposeRedisTarget(): void {
+  let labelsRaw = "";
+  let portsRaw = "";
+  try {
+    labelsRaw = docker(["inspect", CONTAINER, "--format", "{{json .Config.Labels}}"]);
+    portsRaw = docker(["inspect", CONTAINER, "--format", "{{json .NetworkSettings.Ports}}"]);
+  } catch (err) {
+    throw new Error(
+      `test:redis only operates on the compose container ${CONTAINER}. It is not available, so this script stops before touching Docker. ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+  const labels = JSON.parse(labelsRaw) as Record<string, string>;
+  const ports = JSON.parse(portsRaw) as Record<string, { HostIp: string; HostPort: string }[] | null>;
+  const service = labels["com.docker.compose.service"];
+  const workingDir = labels["com.docker.compose.project.working_dir"] ?? "";
+  if (service !== "redis" || !sameDirectory(workingDir, process.cwd())) {
+    throw new Error(
+      `test:redis refused to continue: ${CONTAINER} is compose service "${service || "unknown"}" from "${workingDir || "unknown"}", not redis in ${process.cwd()}.`
+    );
+  }
+  const { host, port } = redisEndpoint();
+  const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+  const published = Object.values(ports).flatMap((bindings) => bindings ?? []);
+  const matches = published.some(
+    (binding) =>
+      binding.HostPort === String(port) &&
+      (binding.HostIp === "127.0.0.1" || binding.HostIp === "::1" || binding.HostIp === "0.0.0.0" || binding.HostIp === "")
+  );
+  if (!loopback || !matches) {
+    const where = published.map((binding) => `${binding.HostIp}:${binding.HostPort}`).join(", ") || "nothing";
+    throw new Error(
+      `test:redis refused to continue: REDIS_URL points at ${host}:${port}, not ${CONTAINER} (${where}). This script will not stop another Redis.`
+    );
+  }
+}
+
 async function main(): Promise<void> {
+  assertComposeRedisTarget();
   const adminPassword = requiredEnv("REDIS_ADMIN_PASSWORD");
   const webPassword = requiredEnv("REDIS_WEB_PASSWORD");
   const workerPassword = requiredEnv("REDIS_WORKER_PASSWORD");
@@ -571,11 +640,11 @@ async function main(): Promise<void> {
   });
 
   const recreateJobId = `aclprobe_vol_${randomUUID()}`;
-  await check("job survives docker compose down (no -v) then up via named volume", async () => {
+  await check("job survives removing and recreating only the redis container", async () => {
     const queue = await enqueueDelayedProbe(webBull, WHATSAPP_INCOMING_QUEUE_NAME, recreateJobId);
     await queue.close();
     await sleep(AOF_FLUSH_MS);
-    docker(["compose", "down"]);
+    docker(["compose", "rm", "-sf", "redis"]);
     docker(["compose", "up", "-d", "redis"]);
     await waitForRedis(adminPassword);
     await assertJobSurvived(webBull, WHATSAPP_INCOMING_QUEUE_NAME, recreateJobId);
