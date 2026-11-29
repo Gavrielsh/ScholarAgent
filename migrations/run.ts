@@ -8,6 +8,7 @@
 //   004_rls_policies_and_grants ENABLE/FORCE RLS, policies, explicit GRANT/REVOKE
 //   005_rls_chat_and_grants_hardening L0/L1 staff-report scope; L2/L3 own-sender only
 //   006_whatsapp_inbox         durable inbound accept-record, FORCE RLS, sweeper functions
+//   007_whatsapp_outbox        per-chunk outbound rows, FORCE RLS, attempt-budget reclaim
 //
 // First boot connects as the Docker bootstrap superuser (DATABASE_URL, with
 // DATABASE_MIGRATOR_URL unset or also the superuser). Later runs may use

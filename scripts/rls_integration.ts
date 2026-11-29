@@ -187,6 +187,13 @@ async function cleanup(): Promise<void> {
     await client.query(`DELETE FROM knowledge_gaps WHERE asker_id = $1`, [MARKER]);
     await client.query(`DELETE FROM users WHERE phone_number = ANY($1::text[])`, [allPhones]);
     await client.query(
+      `DELETE FROM whatsapp_outbox
+        WHERE sender_id = ANY($1::text[])
+           OR base_key LIKE $2
+           OR idempotency_key LIKE $2`,
+      [allPhones, `rlsit${RUN}%`]
+    );
+    await client.query(
       `DELETE FROM whatsapp_inbox
         WHERE message_id LIKE $1
            OR sender_id = ANY($2::text[])
@@ -1180,6 +1187,446 @@ async function whatsappInbox(): Promise<void> {
   });
 }
 
+async function plantProcessing(
+  senderId: string,
+  messageId: string,
+  kind: "chat" | "document",
+  attempts: number,
+  claimedAt: "now" | "stale-chat" | "stale-document"
+): Promise<void> {
+  await insertInbox(senderId, messageId, kind);
+  const claimed =
+    claimedAt === "now"
+      ? "now()"
+      : claimedAt === "stale-chat"
+        ? "now() - interval '3 minutes'"
+        : "now() - interval '6 minutes'";
+  await withSenderTransaction(senderId, (client) =>
+    client.query(
+      `UPDATE whatsapp_inbox
+          SET status = 'processing', claimed_at = ${claimed}, attempts = $2
+        WHERE message_id = $1`,
+      [messageId, attempts]
+    )
+  );
+}
+
+async function whatsappOutbox(): Promise<void> {
+  console.log(chalk.bold("\n  whatsapp_outbox\n"));
+
+  const sender = phones.l3;
+  const other = phones.l2;
+  const base = `rlsit${RUN}-ob`;
+  const poison = {
+    retry: `rlsit${RUN}-poison-retry`,
+    chat: `rlsit${RUN}-poison-chat`,
+    docOk: `rlsit${RUN}-poison-doc-ok`,
+    doc: `rlsit${RUN}-poison-doc`,
+    live: `rlsit${RUN}-poison-live`,
+    released: `rlsit${RUN}-poison-released`,
+    ancient: `rlsit${RUN}-poison-ancient`,
+  };
+
+  await check("chat retry under the attempt budget is still reclaimed", async () => {
+    await plantProcessing(sender, poison.retry, "chat", 4, "stale-chat");
+    const result = await query<{ message_id: string | null }>(
+      `SELECT message_id FROM reclaim_stale_inbox()`
+    );
+    assert(
+      result.rows.some((row) => row.message_id === poison.retry),
+      "chat row under the budget was not returned"
+    );
+    const row = await inboxRow(poison.retry);
+    assert(row?.status === "received", `status is ${row?.status}`);
+    assert(row?.last_error == null, `last_error is ${row?.last_error}`);
+  });
+
+  await check("chat row at the attempt budget is dead immediately", async () => {
+    await plantProcessing(sender, poison.chat, "chat", 5, "stale-chat");
+    const result = await query<{ message_id: string | null }>(
+      `SELECT message_id FROM reclaim_stale_inbox()`
+    );
+    assert(
+      !result.rows.some((row) => row.message_id === poison.chat),
+      "exhausted chat row was returned as work"
+    );
+    const row = await inboxRow(poison.chat);
+    assert(row?.status === "dead", `status is ${row?.status}`);
+    assert(row?.last_error === "attempts_exhausted", `last_error is ${row?.last_error}`);
+    assert(row?.payload?.stub === true, "exhausted row was not scrubbed");
+    assert(row?.payload?.messageBody === undefined, "message text survived attempts_exhausted");
+  });
+
+  await check("document retry under the attempt budget is still reclaimed", async () => {
+    await plantProcessing(other, poison.docOk, "document", 2, "stale-document");
+    const result = await query<{ message_id: string | null }>(
+      `SELECT message_id FROM reclaim_stale_inbox()`
+    );
+    assert(
+      result.rows.some((row) => row.message_id === poison.docOk),
+      "document row under the budget was not returned"
+    );
+    assert((await inboxRow(poison.docOk))?.status === "received", "document retry was not reset");
+  });
+
+  await check("document row at the attempt budget is dead immediately", async () => {
+    await plantProcessing(other, poison.doc, "document", 3, "stale-document");
+    const result = await query<{ message_id: string | null }>(
+      `SELECT message_id FROM reclaim_stale_inbox()`
+    );
+    assert(
+      !result.rows.some((row) => row.message_id === poison.doc),
+      "exhausted document row was returned as work"
+    );
+    const row = await inboxRow(poison.doc);
+    assert(row?.status === "dead", `status is ${row?.status}`);
+    assert(row?.last_error === "attempts_exhausted", `last_error is ${row?.last_error}`);
+  });
+
+  await check("a fresh lease at the budget stays in flight", async () => {
+    await plantProcessing(sender, poison.live, "chat", 5, "now");
+    const result = await query<{ message_id: string | null }>(
+      `SELECT message_id FROM reclaim_stale_inbox()`
+    );
+    assert(
+      !result.rows.some((row) => row.message_id === poison.live),
+      "in-flight last attempt was reclaimed"
+    );
+    const row = await inboxRow(poison.live);
+    assert(row?.status === "processing", `status is ${row?.status}`);
+    assert(row?.last_error == null, `last_error is ${row?.last_error}`);
+  });
+
+  await check("a released row at the budget is dead on the next reclaim", async () => {
+    await plantProcessing(sender, poison.released, "chat", 5, "now");
+    const released = await query<{ release_inbox_lease: boolean }>(
+      `SELECT release_inbox_lease($1)`,
+      [poison.released]
+    );
+    assert(released.rows[0]?.release_inbox_lease === true, "lease was not released");
+    const result = await query<{ message_id: string | null }>(
+      `SELECT message_id FROM reclaim_stale_inbox()`
+    );
+    assert(
+      !result.rows.some((row) => row.message_id === poison.released),
+      "released exhausted row was returned as work"
+    );
+    const row = await inboxRow(poison.released);
+    assert(row?.status === "dead", `status is ${row?.status}`);
+    assert(row?.last_error === "attempts_exhausted", `last_error is ${row?.last_error}`);
+  });
+
+  await check("24h backstop still marks stuck_timeout", async () => {
+    await insertInbox(sender, poison.ancient);
+    await withServiceClient((client) =>
+      client.query(
+        `UPDATE whatsapp_inbox
+            SET created_at = now() - interval '25 hours', attempts = 1
+          WHERE message_id = $1`,
+        [poison.ancient]
+      )
+    );
+    const result = await query<{ message_id: string | null }>(
+      `SELECT message_id FROM reclaim_stale_inbox()`
+    );
+    assert(
+      !result.rows.some((row) => row.message_id === poison.ancient),
+      "24h row was returned as work"
+    );
+    const row = await inboxRow(poison.ancient);
+    assert(row?.status === "dead", `status is ${row?.status}`);
+    assert(row?.last_error === "stuck_timeout", `last_error is ${row?.last_error}`);
+  });
+
+  await check("claim_stuck_notices lists budget and timeout deaths only", async () => {
+    const result = await query<{ message_id: string }>(
+      `SELECT message_id FROM claim_stuck_notices(100000)`
+    );
+    const ids = result.rows.map((row) => row.message_id);
+    assert(ids.includes(poison.chat), "attempts_exhausted row was not listed");
+    assert(ids.includes(poison.ancient), "stuck_timeout row was not listed");
+    assert(!ids.includes(poison.retry), "a live retry was listed for a stuck notice");
+    await withSenderTransaction(sender, (client) =>
+      client.query(
+        `INSERT INTO whatsapp_outbox
+           (idempotency_key, base_key, sequence, sender_id, inbox_message_id, kind, body)
+         VALUES ($1, $2, 1, $3, $4, 'stuck', 'notice-fixture')`,
+        [`${poison.chat}:stuck:1`, `${poison.chat}:stuck`, sender, poison.chat]
+      )
+    );
+    const again = await query<{ message_id: string }>(
+      `SELECT message_id FROM claim_stuck_notices(100000)`
+    );
+    assert(
+      !again.rows.some((row) => row.message_id === poison.chat),
+      "a row that already has a stuck group was listed again"
+    );
+  });
+
+  await check("runtime cannot read or write whatsapp_outbox", async () => {
+    await expectDenied(() => query(`SELECT body FROM whatsapp_outbox WHERE base_key = $1`, [base]));
+    await expectDenied(() =>
+      query(
+        `INSERT INTO whatsapp_outbox
+           (idempotency_key, base_key, sequence, sender_id, kind, body)
+         VALUES ($1, $2, 1, $3, 'assistant', 'runtime')`,
+        [`${base}:1`, base, sender]
+      )
+    );
+    await expectDenied(() =>
+      query(`UPDATE whatsapp_outbox SET body = 'runtime' WHERE base_key = $1`, [`${poison.chat}:stuck`])
+    );
+    await expectDenied(() => query(`DELETE FROM whatsapp_outbox WHERE base_key = $1`, [`${poison.chat}:stuck`]));
+  });
+
+  await check("app reads its own outbox body; runtime table privilege is not required", async () => {
+    const body = await withSenderTransaction(sender, async (client) => {
+      const result = await client.query<{ body: string }>(
+        `SELECT body FROM whatsapp_outbox WHERE idempotency_key = $1`,
+        [`${poison.chat}:stuck:1`]
+      );
+      return result.rows[0]?.body;
+    });
+    assert(body === "notice-fixture", "sender transaction could not read the outbox body");
+  });
+
+  await check("chunk 2 is rejected until chunk 1 exists", async () => {
+    await expectSqlState("SAF06", () =>
+      withSenderTransaction(sender, (client) =>
+        client.query(
+          `INSERT INTO whatsapp_outbox
+             (idempotency_key, base_key, sequence, sender_id, kind, body)
+           VALUES ($1, $2, 2, $3, 'assistant', 'chunk-2')`,
+          [`${base}:2`, base, sender]
+        )
+      )
+    );
+  });
+
+  await check("a mismatched idempotency key is rejected", async () => {
+    await expectSqlState("SAF07", () =>
+      withSenderTransaction(sender, (client) =>
+        client.query(
+          `INSERT INTO whatsapp_outbox
+             (idempotency_key, base_key, sequence, sender_id, kind, body)
+           VALUES ($1, $2, 1, $3, 'assistant', 'chunk-1')`,
+          [`${base}:wrong`, base, sender]
+        )
+      )
+    );
+  });
+
+  await withSenderTransaction(sender, async (client) => {
+    await client.query(
+      `INSERT INTO whatsapp_outbox
+         (idempotency_key, base_key, sequence, sender_id, kind, body)
+       VALUES ($1, $2, 1, $3, 'assistant', 'chunk-1')`,
+      [`${base}:1`, base, sender]
+    );
+    await client.query(
+      `INSERT INTO whatsapp_outbox
+         (idempotency_key, base_key, sequence, sender_id, kind, body)
+       VALUES ($1, $2, 2, $3, 'assistant', 'chunk-2')`,
+      [`${base}:2`, base, sender]
+    );
+  });
+
+  await check("chunk 2 cannot be sent before chunk 1", async () => {
+    await expectSqlState("SAF05", () =>
+      withSenderTransaction(sender, (client) =>
+        client.query(
+          `UPDATE whatsapp_outbox SET status = 'sending', claimed_at = now() WHERE idempotency_key = $1`,
+          [`${base}:2`]
+        )
+      )
+    );
+    const first = await withSenderTransaction(sender, async (client) => {
+      const result = await client.query<{ status: string }>(
+        `UPDATE whatsapp_outbox
+            SET status = 'sending', claimed_at = now()
+          WHERE idempotency_key = $1
+          RETURNING status`,
+        [`${base}:1`]
+      );
+      return result.rows[0]?.status;
+    });
+    assert(first === "sending", `chunk 1 status is ${first}`);
+    await expectSqlState("SAF05", () =>
+      withSenderTransaction(sender, (client) =>
+        client.query(
+          `UPDATE whatsapp_outbox SET status = 'sending' WHERE idempotency_key = $1`,
+          [`${base}:2`]
+        )
+      )
+    );
+  });
+
+  await check("sent scrubs the body and then the next chunk may be claimed", async () => {
+    await withSenderTransaction(sender, (client) =>
+      client.query(
+        `UPDATE whatsapp_outbox
+            SET status = 'sent', body = 'still-here'
+          WHERE idempotency_key = $1`,
+        [`${base}:1`]
+      )
+    );
+    const row = await withServiceClient(async (client) => {
+      const result = await client.query<{ status: string; body: string | null }>(
+        `SELECT status, body FROM whatsapp_outbox WHERE idempotency_key = $1`,
+        [`${base}:1`]
+      );
+      return result.rows[0];
+    });
+    assert(row?.status === "sent", `status is ${row?.status}`);
+    assert(row?.body == null, "sent row kept its body");
+    const second = await withSenderTransaction(sender, async (client) => {
+      const result = await client.query<{ status: string }>(
+        `UPDATE whatsapp_outbox SET status = 'sending', claimed_at = now()
+          WHERE idempotency_key = $1 RETURNING status`,
+        [`${base}:2`]
+      );
+      return result.rows[0]?.status;
+    });
+    assert(second === "sending", `chunk 2 status is ${second}`);
+  });
+
+  await check("app cannot reset a sending chunk; release_outbox_lease can", async () => {
+    await expectSqlState("SAF03", () =>
+      withSenderTransaction(sender, (client) =>
+        client.query(`UPDATE whatsapp_outbox SET status = 'pending' WHERE idempotency_key = $1`, [
+          `${base}:2`,
+        ])
+      )
+    );
+    await expectDenied(() =>
+      withSenderTransaction(sender, (client) =>
+        client.query(`SELECT release_outbox_lease($1)`, [`${base}:2`])
+      )
+    );
+    const released = await query<{ release_outbox_lease: boolean }>(
+      `SELECT release_outbox_lease($1)`,
+      [`${base}:2`]
+    );
+    assert(released.rows[0]?.release_outbox_lease === true, "outbox lease was not released");
+    const row = await withServiceClient(async (client) => {
+      const result = await client.query<{ status: string; body: string | null }>(
+        `SELECT status, body FROM whatsapp_outbox WHERE idempotency_key = $1`,
+        [`${base}:2`]
+      );
+      return result.rows[0];
+    });
+    assert(row?.status === "pending", `status is ${row?.status}`);
+    assert(row?.body === "chunk-2", "release dropped the chunk body");
+  });
+
+  await check("the attempt past the budget becomes dead without a send", async () => {
+    const budgetBase = `rlsit${RUN}-ob-budget`;
+    await withSenderTransaction(sender, (client) =>
+      client.query(
+        `INSERT INTO whatsapp_outbox
+           (idempotency_key, base_key, sequence, sender_id, kind, body)
+         VALUES ($1, $2, 1, $3, 'assistant', 'budget-chunk')`,
+        [`${budgetBase}:1`, budgetBase, sender]
+      )
+    );
+    await withServiceClient((client) =>
+      client.query(`UPDATE whatsapp_outbox SET attempts = 5 WHERE idempotency_key = $1`, [
+        `${budgetBase}:1`,
+      ])
+    );
+    const claimed = await withSenderTransaction(sender, async (client) => {
+      const result = await client.query<{ status: string; body: string | null; attempts: number }>(
+        `UPDATE whatsapp_outbox
+            SET status = 'sending', claimed_at = now()
+          WHERE idempotency_key = $1
+          RETURNING status, body, attempts`,
+        [`${budgetBase}:1`]
+      );
+      return result.rows[0];
+    });
+    assert(claimed?.status === "dead", `status is ${claimed?.status}`);
+    assert(claimed?.attempts === 6, `attempts is ${claimed?.attempts}`);
+    assert(claimed?.body == null, "dead row kept its body");
+  });
+
+  await check("another sender and L1 cannot see the outbox row", async () => {
+    const foreign = await withSenderTransaction(other, (client) =>
+      client.query(`SELECT 1 FROM whatsapp_outbox WHERE base_key = $1`, [base])
+    );
+    assert(foreign.rowCount === 0, "another sender read the outbox row");
+    const l1 = await withRlsTransaction(1, (client) =>
+      client.query(`SELECT 1 FROM whatsapp_outbox WHERE base_key = $1`, [base])
+    );
+    assert(l1.rowCount === 0, "L1 read the outbox row");
+    const empty = await withAppRoleTransaction((client) =>
+      client.query(`SELECT 1 FROM whatsapp_outbox WHERE base_key = $1`, [base])
+    );
+    assert(empty.rowCount === 0, "empty GUC read the outbox row");
+    const l0 = await withRlsTransaction(0, (client) =>
+      client.query<{ idempotency_key: string }>(
+        `SELECT idempotency_key FROM whatsapp_outbox WHERE base_key = $1 ORDER BY sequence`,
+        [base]
+      )
+    );
+    sameSet(
+      l0.rows.map((row) => row.idempotency_key),
+      [`${base}:1`, `${base}:2`]
+    );
+  });
+
+  await check("L0 cannot update another sender's outbox row", async () => {
+    const updated = await withRlsTransaction(0, (client) =>
+      client.query(`UPDATE whatsapp_outbox SET attempts = 9 WHERE idempotency_key = $1`, [`${base}:1`])
+    );
+    assert(updated.rowCount === 0, `L0 updated ${updated.rowCount} outbox rows`);
+  });
+
+  await check("app cannot delete or execute outbox recovery functions", async () => {
+    await expectDenied(() =>
+      withSenderTransaction(sender, (client) =>
+        client.query(`DELETE FROM whatsapp_outbox WHERE idempotency_key = $1`, [`${base}:2`])
+      )
+    );
+    await expectDenied(() =>
+      withAppRoleTransaction((client) => client.query(`SELECT * FROM reclaim_stale_outbox()`))
+    );
+    await expectDenied(() =>
+      withAppRoleTransaction((client) => client.query(`SELECT purge_whatsapp_outbox()`))
+    );
+    await expectDenied(() =>
+      withAppRoleTransaction((client) => client.query(`SELECT * FROM claim_stuck_notices(1)`))
+    );
+  });
+
+  await check("purge removes an old dead chunk and keeps a fresh one", async () => {
+    const oldKey = `rlsit${RUN}-ob-old:1`;
+    await withServiceClient((client) =>
+      client.query(
+        `INSERT INTO whatsapp_outbox
+           (idempotency_key, base_key, sequence, sender_id, kind, status, updated_at)
+         VALUES ($1, $2, 1, $3, 'apology', 'dead', now() - interval '91 days')`,
+        [oldKey, `rlsit${RUN}-ob-old`, sender]
+      )
+    );
+    const removed = await query<{ purge_whatsapp_outbox: number }>(`SELECT purge_whatsapp_outbox()`);
+    assert(Number(removed.rows[0]?.purge_whatsapp_outbox) >= 1, "purge removed nothing");
+    const gone = await withServiceClient(async (client) => {
+      const result = await client.query(`SELECT 1 FROM whatsapp_outbox WHERE idempotency_key = $1`, [
+        oldKey,
+      ]);
+      return result.rowCount;
+    });
+    assert(gone === 0, "old dead chunk survived purge");
+    const kept = await withServiceClient(async (client) => {
+      const result = await client.query(`SELECT 1 FROM whatsapp_outbox WHERE idempotency_key = $1`, [
+        `${base}:2`,
+      ]);
+      return result.rowCount;
+    });
+    assert(kept === 1, "fresh chunk was purged");
+  });
+}
+
 async function main(): Promise<void> {
   console.log(chalk.bold("\n  ScholarAgent multi-table RLS integration\n"));
   console.log(chalk.dim(`  fixture marker ${MARKER}\n`));
@@ -1193,6 +1640,7 @@ async function main(): Promise<void> {
     await usersRegistry();
     await auditAndGaps();
     await whatsappInbox();
+    await whatsappOutbox();
   } finally {
     try {
       await cleanup();
