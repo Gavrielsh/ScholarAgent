@@ -241,16 +241,27 @@ BEGIN
    WHERE status IN ('received', 'processing')
      AND created_at < now() - interval '24 hours';
 
+  -- Stale processing goes back to received. Received rows older than 10s are
+  -- returned as well, unchanged, so a crash after the insert and before
+  -- enqueue is picked up by the sweeper. UNION drops a row that both arms see.
   RETURN QUERY
-  UPDATE whatsapp_inbox
-     SET status = 'received',
-         claimed_at = NULL
-   WHERE status = 'processing'
-     AND claimed_at < now() - CASE kind
-           WHEN 'document' THEN interval '330 seconds'
-           ELSE interval '120 seconds'
-         END
-  RETURNING whatsapp_inbox.message_id, whatsapp_inbox.sender_id, whatsapp_inbox.kind;
+  WITH reset AS (
+    UPDATE whatsapp_inbox
+       SET status = 'received',
+           claimed_at = NULL
+     WHERE status = 'processing'
+       AND claimed_at < now() - CASE kind
+             WHEN 'document' THEN interval '330 seconds'
+             ELSE interval '120 seconds'
+           END
+    RETURNING message_id, sender_id, kind
+  )
+  SELECT reset.message_id, reset.sender_id, reset.kind FROM reset
+  UNION
+  SELECT whatsapp_inbox.message_id, whatsapp_inbox.sender_id, whatsapp_inbox.kind
+    FROM whatsapp_inbox
+   WHERE status = 'received'
+     AND created_at < now() - interval '10 seconds';
 END;
 $$;
 

@@ -60,21 +60,27 @@ export function getWhatsAppIncomingQueue(): Queue<InboxJobRef> {
   return incomingQueue;
 }
 
+export async function enqueueWhatsAppInboxJob(ref: InboxJobRef): Promise<string> {
+  if (ref.kind !== "chat") {
+    throw new Error("WhatsApp incoming queue only accepts chat inbox jobs.");
+  }
+  const job = await getWhatsAppIncomingQueue().add("process-incoming", ref, {
+    jobId: whatsappIncomingJobId(ref.messageId),
+  });
+  return job.id ?? String(job.name);
+}
+
 export async function enqueueWhatsAppIncomingMessage(
   event: ParsedInboundEvent
 ): Promise<string> {
   if (!event.messageId) {
     throw new Error("WhatsApp incoming job requires a message id.");
   }
-  const data: InboxJobRef = {
+  return enqueueWhatsAppInboxJob({
     messageId: event.messageId,
     senderId: event.senderId,
     kind: "chat",
-  };
-  const job = await getWhatsAppIncomingQueue().add("process-incoming", data, {
-    jobId: whatsappIncomingJobId(event.messageId),
   });
-  return job.id ?? String(job.name);
 }
 
 export async function closeWhatsAppIncomingQueue(): Promise<void> {

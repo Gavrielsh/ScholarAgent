@@ -90,21 +90,27 @@ export function documentIngestionJobId(messageId: string): string {
  * job is still retained, BullMQ refuses a job with the same id, so a Meta
  * redelivery cannot start a second ingestion of the same document.
  */
+export async function enqueueDocumentInboxJob(ref: InboxJobRef): Promise<string> {
+  if (ref.kind !== "document") {
+    throw new Error("Document ingestion queue only accepts document inbox jobs.");
+  }
+  const job = await getDocumentIngestionQueue().add("ingest-document", ref, {
+    jobId: documentIngestionJobId(ref.messageId),
+  });
+  return job.id ?? String(job.name);
+}
+
 export async function enqueueDocumentIngestion(
   event: ParsedInboundDocumentEvent
 ): Promise<string> {
   if (!event.messageId) {
     throw new Error("Document ingestion job requires a message id.");
   }
-  const data: InboxJobRef = {
+  return enqueueDocumentInboxJob({
     messageId: event.messageId,
     senderId: event.senderId,
     kind: "document",
-  };
-  const job = await getDocumentIngestionQueue().add("ingest-document", data, {
-    jobId: documentIngestionJobId(event.messageId),
   });
-  return job.id ?? String(job.name);
 }
 
 export async function closeDocumentIngestionQueue(): Promise<void> {
