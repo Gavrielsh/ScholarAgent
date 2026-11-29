@@ -129,6 +129,29 @@ function enqueueDelivery(delivery: InboundDelivery): Promise<string> {
   }
 }
 
+/**
+ * BullMQ waits forever when Redis is down (`maxRetriesPerRequest: null`).
+ * Bound that wait so the webhook can ACK the inbox row instead of holding
+ * Meta open until it redelivers.
+ */
+const ENQUEUE_TIMEOUT_MS = parsePositiveInt(process.env.WHATSAPP_ENQUEUE_TIMEOUT_MS, 2_000);
+
+async function enqueueDeliveryOrTimeout(delivery: InboundDelivery): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const enqueue = enqueueDelivery(delivery);
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("enqueue_timeout")), ENQUEUE_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([enqueue, timeout]);
+  } catch (err) {
+    void enqueue.catch(() => undefined);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function GET(request: NextRequest): Promise<NextResponse> {
   const { searchParams } = new URL(request.url);
   const mode = searchParams.get("hub.mode");
@@ -269,7 +292,7 @@ export async function POST(request: NextRequest): Promise<Response> {
   // received, and the sweeper inside the worker process re-enqueues it. A 503
   // here would make Meta redeliver a message we have already accepted.
   try {
-    const jobId = await enqueueDelivery(delivery);
+    const jobId = await enqueueDeliveryOrTimeout(delivery);
     logInfo("whatsapp_webhook_enqueued", "Inbound message queued for processing.", {
       jobId,
       kind: delivery.kind,

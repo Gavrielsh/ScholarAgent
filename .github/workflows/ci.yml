@@ -158,7 +158,7 @@ jobs:
       - name: Redis Persistence and ACL
         run: npm run test:redis
 
-      # Applies 001 → 005 as the bootstrap superuser so CREATE EXTENSION and
+      # Applies 001 → 006 as the bootstrap superuser so CREATE EXTENSION and
       # CREATE ROLE succeed, then ALTER ROLE sets the runtime/migrator passwords
       # used by ingest and eval:seed below.
       - name: Apply Migrations
@@ -172,6 +172,9 @@ jobs:
 
       - name: Multi-table RLS Integration
         run: npm run test:rls
+
+      - name: Inbox reliability
+        run: npm run test:inbox
 
       - name: Ingest Evaluation Corpus
         run: npm run ingest -- --base local_data/eval_corpus

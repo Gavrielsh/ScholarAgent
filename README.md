@@ -105,8 +105,8 @@ flowchart TB
     subgraph EDGE["Edge — app/api/whatsapp/webhook/route.ts"]
         direction TB
         SIG["1 · Verify HMAC-SHA256<br/>against raw body bytes"]
-        IDEM["2 · Redis SET NX<br/>idempotency claim"]
-        ENQ["3 · Enqueue job"]
+        IDEM["2 · Inbox INSERT<br/>whatsapp_inbox unique message id"]
+        ENQ["3 · Enqueue thin job<br/>id, sender, kind"]
         ACK["4 · ACK 200<br/>(receipt fired, not awaited)"]
         SIG --> IDEM --> ENQ --> ACK
     end
@@ -415,8 +415,9 @@ npm run migrate
 **4 — Verify.** No database, Redis or network needed:
 
 ```sh
-npm test            # 285 tests, 23 suites (no database)
-npm run test:rls    # live Postgres multi-table RLS matrix
+npm test            # 288 tests, 24 suites (no database)
+npm run test:rls    # live Postgres multi-table RLS matrix, including whatsapp_inbox
+npm run test:inbox  # live inbox failure windows (needs Postgres and compose Redis)
 npm run test:redis  # live Redis AOF + ACL (needs compose Redis)
 npx tsc --noEmit
 npm run lint
@@ -468,7 +469,7 @@ Presenting this live? See **[`docs/demo_runbook.md`](docs/demo_runbook.md)**.
 
 | Path | What lives there |
 |---|---|
-| `app/api/` | Webhook, upload and deletion endpoints. The webhook verifies, claims, enqueues, ACKs — nothing more |
+| `app/api/` | Webhook, upload and deletion endpoints. The webhook verifies, inserts one inbox row, enqueues, ACKs |
 | `lib/core/` | `db.ts` (RLS transactions, hybrid retrieval, RRF), queue, redis, telemetry, IR metrics |
 | `lib/security/` | `auth.ts` (four-tier RBAC), `crypto.ts` (HMAC), `guardrails.ts` (PII, distress handoff) |
 | `lib/domain/` | `chat/` (agent, RAG, LLM adapters, re-rank), `ingestion/`, `whatsapp/`, `admin/` |
