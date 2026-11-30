@@ -4,16 +4,11 @@
 // describes each chunk, uploader turns an uploaded file into a stored document,
 // and documentIngestionProcessor drives the whole thing for a WhatsApp upload.
 //
-// Embedding lives in lib/domain/ingestion/embeddings.ts, not here. This file
-// statically imports mammoth and pdf-parse, and the retrieval path needs
-// embedText on every RAG query — merging the two would put both parsers in the
-// chat agent's module graph.
+// Embedding lives in lib/domain/ingestion/embeddings.ts, not here. PDF and DOCX
+// parsing lives in parseChild.mjs, spawned by parseIsolate.ts, so this module
+// does not load either parser. The retrieval path needs embedText on every RAG
+// query — merging the two would put both parsers in the chat agent's module graph.
 
-import mammoth from "mammoth";
-// pdf-parse v2 exports a class-based API with named exports (no default export).
-// LoadParameters.data accepts Uint8Array | ArrayBuffer | Buffer.
-// TextResult.text holds the concatenated text from all pages.
-import { PDFParse } from "pdf-parse";
 import { redactPii } from "@/lib/security/guardrails";
 import {
   isElevatedRole,
@@ -33,6 +28,13 @@ import { parseNonNegativeInt, parsePositiveInt } from "@/lib/core/env";
 import { TerminalNotifyError, UserNotifiedFailureError } from "@/lib/core/queue";
 import { abortableSleep, isAbortError, isHttpTimeoutError } from "@/lib/core/http/fetchWithTimeout";
 import { embedTextBatch } from "@/lib/domain/ingestion/embeddings";
+import {
+  assertMimeMatchesContent,
+  DocumentParseError,
+  EXTRACTION_FAILED_MESSAGE,
+  extractTextFromUpload,
+} from "@/lib/domain/ingestion/parseIsolate";
+
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import {
   downloadWhatsAppMedia,
@@ -44,6 +46,13 @@ import {
 import { dispatchOutbound, whatsAppOutboxEnabled } from "@/lib/domain/whatsapp/dispatch";
 import type { DeliveryResult, OutboxKind } from "@/lib/domain/whatsapp/outbox";
 import type { ParsedInboundDocumentEvent } from "@/lib/domain/whatsapp/types";
+
+export {
+  assertMimeMatchesContent,
+  DocumentParseError,
+  EXTRACTION_FAILED_MESSAGE,
+  extractTextFromUpload,
+};
 
 // -------------------------------------------------------------------------
 // Chunking
@@ -589,26 +598,6 @@ export interface UploadDocumentResult {
   failures: Array<{ index: number; error: string }>;
 }
 
-/**
- * Rejects a claimed MIME type that does not match the file's magic bytes.
- * Text types are not sniffed (UTF-8 has no reliable header).
- */
-export function assertMimeMatchesContent(bytes: Uint8Array, mimeType: string): void {
-  const mime = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (mime === "application/pdf") {
-    const header = String.fromCharCode(bytes[0] ?? 0, bytes[1] ?? 0, bytes[2] ?? 0, bytes[3] ?? 0);
-    if (header !== "%PDF") {
-      throw new Error("סוג הקובץ המוצהר הוא PDF אך תוכן הקובץ אינו PDF.");
-    }
-    return;
-  }
-  if (mime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") {
-    if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
-      throw new Error("סוג הקובץ המוצהר הוא DOCX אך תוכן הקובץ אינו ארכיון ZIP.");
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Core ingestion function
 // ---------------------------------------------------------------------------
@@ -708,62 +697,6 @@ export async function ingestDocument(input: UploadDocumentInput): Promise<Upload
     insertedChunkIds: result.insertedChunkIds,
     failures: [],
   };
-}
-
-// ---------------------------------------------------------------------------
-// Text extraction
-// ---------------------------------------------------------------------------
-
-type TextExtractor = (bytes: ArrayBuffer) => Promise<string>;
-
-const EXTRACTORS: Record<string, TextExtractor> = {
-  // Plain text formats — decoded directly as UTF-8; no additional libraries needed.
-  "text/plain":    async (bytes) => new TextDecoder("utf-8").decode(bytes),
-  "text/markdown": async (bytes) => new TextDecoder("utf-8").decode(bytes),
-  "text/csv":      async (bytes) => new TextDecoder("utf-8").decode(bytes),
-
-  // PDF — pdf-parse v2 class-based API.
-  // PDFParse constructor accepts LoadParameters.data as Uint8Array | ArrayBuffer.
-  // getText() returns a TextResult whose .text property holds the full document text.
-  // destroy() releases the pdfjs DocumentLoadingTask and worker (prevents resource leaks
-  // when many PDFs are processed in a batch ingestion loop).
-  "application/pdf": async (bytes) => {
-    const parser = new PDFParse({ data: new Uint8Array(bytes) });
-    try {
-      const result = await parser.getText();
-      return result.text.trim();
-    } finally {
-      await parser.destroy();
-    }
-  },
-
-  // DOCX — mammoth (already in package.json as a dependency).
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-    async (bytes) =>
-      (await mammoth.extractRawText({ buffer: Buffer.from(bytes) })).value ?? "",
-};
-
-/**
- * Extracts plain text from a raw file buffer based on its MIME type.
- * Throws for unsupported types rather than returning empty text silently.
- *
- * Supported MIME types:
- *   text/plain · text/markdown · text/csv
- *   application/pdf
- *   application/vnd.openxmlformats-officedocument.wordprocessingml.document
- */
-export async function extractTextFromUpload(
-  bytes: ArrayBuffer,
-  mimeType: string
-): Promise<string> {
-  const extractor = EXTRACTORS[mimeType];
-  if (!extractor) {
-    const supported = Object.keys(EXTRACTORS).join(", ");
-    throw new Error(
-      `Unsupported MIME type for text extraction: "${mimeType}". Supported: ${supported}`
-    );
-  }
-  return extractor(bytes);
 }
 
 // -------------------------------------------------------------------------
@@ -976,6 +909,19 @@ async function authorizeSender(
   return { ok: true, user };
 }
 
+function userParseError(err: DocumentParseError): DocumentIngestionUserError {
+  if (err.code === "unsupported") {
+    return new DocumentIngestionUserError(UNSUPPORTED_TYPE_MESSAGE, err.message);
+  }
+  if (err.code === "mismatch") {
+    return new DocumentIngestionUserError(err.message, err.message);
+  }
+  if (err.code === "too-large" || err.code === "output-cap" || err.code === "zip-bomb") {
+    return new DocumentIngestionUserError(TOO_LARGE_MESSAGE, err.message);
+  }
+  return new DocumentIngestionUserError(EXTRACTION_FAILED_MESSAGE, err.message);
+}
+
 /** Download → parse → redact → chunk. Throws `DocumentIngestionUserError` on bad input. */
 async function extractChunks(
   event: ParsedInboundDocumentEvent,
@@ -998,16 +944,17 @@ async function extractChunks(
     throw err;
   }
 
-  // REUSE: the same extractor table the HTTP upload route uses, so PDF/DOCX/
-  // text handling cannot diverge between the two ingestion channels.
+  // Same extractor the HTTP upload route and the CLI use. PDF and DOCX run in
+  // a child process; a failure of that child is a property of the file.
   let rawText: string;
   try {
-    rawText = await extractTextFromUpload(media.bytes, event.mimeType);
+    rawText = await extractTextFromUpload(media.bytes, event.mimeType, ctx.signal);
   } catch (err) {
-    throw new DocumentIngestionUserError(
-      UNSUPPORTED_TYPE_MESSAGE,
-      err instanceof Error ? err.message : String(err)
-    );
+    if (err instanceof DocumentParseError) {
+      if (err.retryable) throw err;
+      throw userParseError(err);
+    }
+    throw err;
   }
 
   if (!rawText.trim()) {
