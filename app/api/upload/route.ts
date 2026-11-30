@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
+
 import { NextRequest, NextResponse } from "next/server";
 
 import { parsePositiveInt } from "@/lib/core/env";
-import { isAbortError } from "@/lib/core/http/fetchWithTimeout";
 import {
   isPayloadTooLargeError,
   readRequestBodyWithLimit,
@@ -10,14 +11,20 @@ import {
 import { logError, logWarn } from "@/lib/core/logger";
 import { assertMinimumLevel, canClassifyAtLevel, type PermissionLevel } from "@/lib/security/auth";
 import { extractUserContext, UnauthenticatedError } from "@/lib/security/extractUser";
+import { enqueueHttpUploadJob } from "@/lib/domain/ingestion/worker";
 import {
+  assertDocxZipBudget,
   assertMimeMatchesContent,
-  DocumentLimitError,
   DocumentParseError,
   EXTRACTION_FAILED_MESSAGE,
-  extractTextFromUpload,
-  ingestDocument,
-} from "@/lib/domain/ingestion/pipeline";
+} from "@/lib/domain/ingestion/parseIsolate";
+import {
+  insertUploadJob,
+  sanitizeUploadFilename,
+  UPLOAD_CAP_MESSAGE,
+  UPLOAD_TOO_LARGE_MESSAGE,
+  UploadJobCapError,
+} from "@/lib/domain/ingestion/uploadJob";
 
 // Per-upload size ceiling, 10 MB unless UPLOAD_MAX_BYTES says otherwise.
 const MAX_FILE_BYTES = parsePositiveInt(process.env.UPLOAD_MAX_BYTES, 10 * 1024 * 1024);
@@ -26,13 +33,16 @@ const MAX_BODY_BYTES = parsePositiveInt(
   process.env.UPLOAD_BODY_MAX_BYTES,
   11 * 1024 * 1024
 );
+const ENQUEUE_TIMEOUT_MS = parsePositiveInt(process.env.UPLOAD_ENQUEUE_TIMEOUT_MS, 2_000);
+
+const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
 const ALLOWED_MIME_TYPES = new Set<string>([
   "text/plain",
   "text/markdown",
   "text/csv",
   "application/pdf",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  DOCX_MIME,
 ]);
 
 // Only Manager (L1) and Admin (L0) may upload knowledge into the corpus.
@@ -46,6 +56,20 @@ function jsonError(
   extra?: Record<string, unknown>
 ): NextResponse {
   return NextResponse.json({ ok: false, error: message, ...extra }, { status });
+}
+
+async function enqueueOrTimeout(jobId: string): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      enqueueHttpUploadJob(jobId),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("enqueue_timeout")), ENQUEUE_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -134,7 +158,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     return jsonError(415, `סוג קובץ לא נתמך: ${file.type || "<unknown>"}.`);
   }
 
-  // ── 4. Extract text ──────────────────────────────────────────────────────
   let bytes: ArrayBuffer;
   try {
     bytes = await file.arrayBuffer();
@@ -143,95 +166,60 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     return jsonError(400, "קריאת הקובץ שהועלה נכשלה.");
   }
 
+  const view = new Uint8Array(bytes);
   try {
-    // Its messages are ours and written for the client, so they are returned.
-    assertMimeMatchesContent(new Uint8Array(bytes), file.type);
+    assertMimeMatchesContent(view, file.type);
+    if (file.type === DOCX_MIME) assertDocxZipBudget(view);
   } catch (err) {
-    return jsonError(422, err instanceof Error ? err.message : "סוג הקובץ אינו תואם לתוכנו.");
-  }
-
-  let text: string;
-  try {
-    text = await extractTextFromUpload(bytes, file.type, request.signal);
-  } catch (err) {
-    if (request.signal.aborted || isAbortError(err)) {
-      return jsonError(408, "הבקשה בוטלה לפני שהסתיימה קליטת המסמך.");
-    }
     if (err instanceof DocumentParseError && err.code === "mismatch") {
       return jsonError(422, err.message);
     }
-    if (err instanceof DocumentParseError && err.retryable) {
-      logError("upload_extraction_failed", err, {
-        userId: user.userId,
-        mimeType: file.type,
-        sizeBytes: file.size,
-      });
-      return jsonError(502, "טעינת המסמך נכשלה. אפשר לנסות שוב בעוד מספר דקות.");
+    if (
+      err instanceof DocumentParseError &&
+      (err.code === "zip-bomb" || err.code === "too-large")
+    ) {
+      return jsonError(422, UPLOAD_TOO_LARGE_MESSAGE);
     }
-    // A parser's own message can carry library internals, so it goes to the log
-    // and the client gets a fixed explanation.
-    logError("upload_extraction_failed", err, {
-      userId: user.userId,
-      mimeType: file.type,
-      sizeBytes: file.size,
-    });
+    logError("upload_check_failed", err, { userId: user.userId, mimeType: file.type });
     return jsonError(422, EXTRACTION_FAILED_MESSAGE);
   }
 
-  if (!text.trim()) {
-    return jsonError(422, "לא נמצא טקסט שניתן לחלץ מהקובץ.");
-  }
-
-  // ── 5. Ingest (chunk → embed → insert) ───────────────────────────────────
+  // ── 4. Persist and wake the document worker ──────────────────────────────
+  // Parsing and embedding happen on doc-worker. A failed enqueue still returns
+  // 202: the row is durable and the document sweeper re-enqueues it.
+  const jobId = randomUUID();
   try {
-    const result = await ingestDocument({
-      filename: file.name,
-      mimeType: file.type,
-      text,
-      classificationLevel: classificationLevel as PermissionLevel,
-      uploadedByUserId: user.userId,
-      uploadedByPermissionLevel: user.permissionLevel,
-      extraMetadata: {
-        organization_id: user.organizationId ?? null,
-        original_size_bytes: file.size,
-      },
-      // A client that disconnects cancels the embedding run rather than letting
-      // it finish and bill for a document nobody is waiting on.
-      signal: request.signal,
-    });
-
-    return NextResponse.json(
-      {
-        ok: true,
-        message: "המסמך נטען למאגר הידע בהצלחה.",
-        ...result,
-      },
-      { status: 201 }
-    );
-  } catch (err) {
-    if (err instanceof DocumentLimitError) {
-      // The caller can fix this by splitting the file, so it is a 4xx and says so.
-      return jsonError(
-        413,
-        `המסמך גדול מדי לקליטה בבת אחת (${err.chunkCount} קטעים, המקסימום הוא ${err.limit}). ` +
-          "יש לפצל אותו לקבצים קטנים יותר."
-      );
-    }
-
-    if (request.signal.aborted || isAbortError(err)) {
-      return jsonError(408, "הבקשה בוטלה לפני שהסתיימה קליטת המסמך.");
-    }
-
-    // The upstream body (embedding provider, Postgres) can name hosts, keys and
-    // SQL. It belongs in the log, never in the response.
-    logError("upload_ingest_failed", err, {
+    await insertUploadJob({
+      id: jobId,
       userId: user.userId,
-      filename: file.name,
+      permissionLevel: user.permissionLevel,
+      bytes: view,
+      mimeType: file.type,
+      filename: sanitizeUploadFilename(file.name),
+      classificationLevel: classificationLevel as PermissionLevel,
+    });
+  } catch (err) {
+    if (err instanceof UploadJobCapError) {
+      logWarn("upload_job_cap", "Uploader already has the maximum number of in-flight jobs.", {
+        userId: user.userId,
+      });
+      return jsonError(429, UPLOAD_CAP_MESSAGE);
+    }
+    logError("upload_job_insert_failed", err, {
+      userId: user.userId,
       mimeType: file.type,
       sizeBytes: file.size,
     });
-    return jsonError(502, "טעינת המסמך נכשלה. אפשר לנסות שוב בעוד מספר דקות.");
+    return jsonError(503, "שמירת בקשת ההעלאה נכשלה. אפשר לנסות שוב בעוד מספר דקות.");
   }
+
+  try {
+    await enqueueOrTimeout(jobId);
+  } catch (err) {
+    logError("upload_enqueue_failed", err, { userId: user.userId, jobId });
+  }
+
+  return NextResponse.json({ ok: true, jobId, status: "queued" }, { status: 202 });
 }
 
 // Reject other verbs explicitly so misconfigured clients get a clear signal.
