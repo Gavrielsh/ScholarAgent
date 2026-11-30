@@ -87,6 +87,10 @@ function fourChunkBody(): string {
   return "a".repeat(WHATSAPP_TEXT_CHAR_LIMIT * 3 + 5);
 }
 
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function chunkStates(baseKey: string): Promise<{ sequence: number; status: string; body: string | null }[]> {
   return withServiceClient(async (client) => {
     const result = await client.query<{ sequence: number; status: string; body: string | null }>(
@@ -354,6 +358,97 @@ async function main(): Promise<void> {
       assert(
         !after.some((notice) => notice.messageId === stuckId),
         "staged stuck notice was listed again"
+      );
+    });
+
+    await check("two concurrent callers send a pending chunk once", async () => {
+      const key = `${PREFIX}-race`;
+      let calls = 0;
+      const send = async (): Promise<void> => {
+        calls += 1;
+        await wait(300);
+      };
+      const results = await Promise.allSettled([
+        deliverOutbound({ key, senderId: SENDER, body: "race-fixture", kind: "assistant", send }),
+        deliverOutbound({ key, senderId: SENDER, body: "race-fixture", kind: "assistant", send }),
+      ]);
+      let finished = 0;
+      let held = 0;
+      for (const result of results) {
+        if (result.status === "fulfilled") {
+          finished += 1;
+          continue;
+        }
+        held += 1;
+        const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
+        assert(message === "outbox_lease_held", `refused with ${message}`);
+      }
+      assert(calls === 1, `graph calls ${calls}`);
+      assert(finished === 1 && held === 1, `finished ${finished}, refused ${held}`);
+      const rows = await chunkStates(key);
+      assert(
+        rows.length === 1 && rows[0]?.status === "sent" && rows[0]?.body == null,
+        "race did not leave one sent row"
+      );
+    });
+
+    await check("a backdated lease lets the next caller send once", async () => {
+      const key = `${PREFIX}-takeover`;
+      let firstCalls = 0;
+      let secondCalls = 0;
+      let releaseFirst = (): void => undefined;
+      const hold = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let entered = (): void => undefined;
+      const claimed = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const first = deliverOutbound({
+        key,
+        senderId: SENDER,
+        body: "takeover-fixture",
+        kind: "assistant",
+        send: async () => {
+          firstCalls += 1;
+          entered();
+          await hold;
+        },
+      });
+      try {
+        await Promise.race([
+          claimed,
+          wait(5_000).then(() => {
+            throw new Error("first caller did not reach the mock");
+          }),
+        ]);
+        await withSenderTransaction(SENDER, (client) =>
+          client.query(
+            `UPDATE whatsapp_outbox
+                SET claimed_at = now() - interval '3 minutes'
+              WHERE idempotency_key = $1 AND status = 'sending'`,
+            [`${key}:1`]
+          )
+        );
+        await deliverOutbound({
+          key,
+          senderId: SENDER,
+          body: "takeover-fixture",
+          kind: "assistant",
+          send: async () => {
+            secondCalls += 1;
+          },
+        });
+        assert(secondCalls === 1, `takeover sent ${secondCalls} times`);
+      } finally {
+        releaseFirst();
+        await first;
+      }
+      assert(firstCalls === 1, `in-flight mock ran ${firstCalls} times`);
+      const rows = await chunkStates(key);
+      assert(
+        rows.length === 1 && rows[0]?.status === "sent" && rows[0]?.body == null,
+        "takeover did not leave one sent row"
       );
     });
 
