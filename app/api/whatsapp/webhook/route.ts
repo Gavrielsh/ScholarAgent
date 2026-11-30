@@ -42,8 +42,6 @@ import type { WhatsAppWebhookPayload } from "@/lib/domain/whatsapp/types";
 
 export const runtime = "nodejs";
 
-const DOCUMENT_RECEIPT_MESSAGE = "המסמך התקבל ונכנס לתור עיבוד.";
-
 /** Over-cap notice. The body was not stored, so this must not say the message was received. */
 const REGISTERED_FLOOD_ACK = "יש עומס כבד כרגע. נסו שוב בקרוב, ואם ההודעה דחופה נסו שוב בעוד כמה דקות.";
 
@@ -111,31 +109,6 @@ async function sendRegisteredFloodAck(to: string): Promise<void> {
       "inbox_sender_flood_ack_failed",
       err instanceof Error ? err.message : String(err),
       { senderId: redactPhone(to), timeoutMs: RECEIPT_TIMEOUT_MS }
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function sendQueuedReceipt(to: string, messageId: string | null): Promise<void> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), RECEIPT_TIMEOUT_MS);
-
-  try {
-    await sendWhatsAppTextMessage({
-      to,
-      body: DOCUMENT_RECEIPT_MESSAGE,
-      signal: controller.signal,
-    });
-    logInfo("whatsapp_document_receipt_sent", "Queued-for-processing notice delivered.", {
-      to: redactPhone(to),
-      messageId,
-    });
-  } catch (err) {
-    logWarn(
-      "whatsapp_document_receipt_failed",
-      err instanceof Error ? err.message : String(err),
-      { to: redactPhone(to), messageId, timeoutMs: RECEIPT_TIMEOUT_MS }
     );
   } finally {
     clearTimeout(timer);
@@ -352,22 +325,8 @@ export async function POST(request: NextRequest): Promise<Response> {
     return ack();
   }
 
-  // 4 — Confirm receipt of a document. Fired, not awaited: the job is already
-  // on the queue (step 3), so this notice's own outcome cannot change the ACK,
-  // and awaiting it would add up to RECEIPT_TIMEOUT_MS of pure latency to a
-  // route whose own file header promises "the absolute minimum" before ACKing.
-  // Safe because sendQueuedReceipt never rejects (see its docstring) and this
-  // route runs as a long-lived Node process (`runtime = "nodejs"`, one process
-  // per docker-compose), not on a runtime that can freeze after `return`.
-  //
-  // Ingestion runs for anywhere between seconds and minutes, so without this the
-  // admin has no feedback at all until it finishes. Chat messages skip it: the
-  // worker's read receipt and typing indicator already cover that case, and a
-  // second message per turn would be noise.
-  if (delivery.kind === "document") {
-    void sendQueuedReceipt(senderId, messageId);
-  }
-
-  // 5 — ACK.
+  // The document queued-receipt is sent by the ingestion worker, after
+  // authorizeSender succeeds, so an unknown or non-elevated sender never gets it.
+  // The registered flood notice above stays on this route, outside the outbox.
   return ack();
 }

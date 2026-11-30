@@ -191,7 +191,7 @@ export function createDocumentIngestionWorker(): Worker<InboxJobRef> {
           // process pays for resolving it.
           const { processDocumentIngestion } = await import("@/lib/domain/ingestion/pipeline");
 
-          await processDocumentIngestion(event, { attempt, maxAttempts: attempts, signal });
+          return await processDocumentIngestion(event, { attempt, maxAttempts: attempts, signal });
         });
       });
     },
