@@ -1,8 +1,9 @@
 /**
  * Shared process for the chat role and the document role.
  *
- * Chat consumes whatsapp-incoming and memory-summarization, and it is the
- * only sweeper. Document consumes document-ingestion and nothing else.
+ * Chat consumes whatsapp-incoming and memory-summarization, and it sweeps the
+ * WhatsApp inbox and outbox. Document consumes document-ingestion and sweeps
+ * HTTP upload jobs.
  * Each role holds sa:worker:lease:<role>. A second process exits 1.
  */
 
@@ -259,6 +260,46 @@ export async function startWorker(role: WorkerRole): Promise<void> {
         label: "bullmq_queue_documents",
         close: documents.closeDocumentIngestionQueue,
       });
+
+      let sweepInFlight = false;
+      let purgeInFlight = false;
+
+      const sweepUploads = async (): Promise<void> => {
+        if (sweepInFlight) return;
+        sweepInFlight = true;
+        try {
+          await documents.sweepUploadJobs();
+        } catch (err) {
+          logError("upload_sweep_failed", err);
+        } finally {
+          sweepInFlight = false;
+        }
+      };
+
+      const purgeUploads = async (): Promise<void> => {
+        if (purgeInFlight) return;
+        purgeInFlight = true;
+        try {
+          const removed = await documents.purgeExpiredUploadJobs();
+          if (removed > 0) {
+            logInfo("upload_purge_completed", "Purged expired upload job metadata.", { removed });
+          }
+        } catch (err) {
+          logError("upload_purge_failed", err);
+        } finally {
+          purgeInFlight = false;
+        }
+      };
+
+      sweepTimer = setInterval(() => {
+        void sweepUploads();
+      }, INBOX_SWEEP_INTERVAL_MS);
+      sweepTimer.unref?.();
+      purgeTimer = setInterval(() => {
+        void purgeUploads();
+      }, INBOX_PURGE_INTERVAL_MS);
+      purgeTimer.unref?.();
+      void sweepUploads();
     }
   } catch (err) {
     lease.stopRefreshing();
@@ -273,8 +314,8 @@ export async function startWorker(role: WorkerRole): Promise<void> {
     queues: running.map((item) => item.worker.name),
     pid: process.pid,
     shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS,
-    inboxSweepIntervalMs: role === "chat" ? INBOX_SWEEP_INTERVAL_MS : 0,
-    inboxPurgeIntervalMs: role === "chat" ? INBOX_PURGE_INTERVAL_MS : 0,
+    inboxSweepIntervalMs: INBOX_SWEEP_INTERVAL_MS,
+    inboxPurgeIntervalMs: INBOX_PURGE_INTERVAL_MS,
   });
 
   const shutdown = async (signal: string): Promise<void> => {

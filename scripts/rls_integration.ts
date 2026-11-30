@@ -26,6 +26,7 @@ import {
   withRlsTransaction,
   withSenderTransaction,
   withServiceClient,
+  withUserTransaction,
 } from "@/lib/core/db";
 import {
   deleteAdminManagedUser,
@@ -185,6 +186,13 @@ async function cleanup(): Promise<void> {
     await client.query(`DELETE FROM user_memories WHERE sender_id = ANY($1::text[])`, [allPhones]);
     await client.query(`DELETE FROM audit_logs WHERE user_id = $1`, [MARKER]);
     await client.query(`DELETE FROM knowledge_gaps WHERE asker_id = $1`, [MARKER]);
+    await client.query(
+      `DELETE FROM upload_jobs
+        WHERE uploaded_by IN (
+          SELECT id FROM users WHERE phone_number = ANY($1::text[]) OR phone_number = $2
+        )`,
+      [allPhones, `155${RUN}9`]
+    );
     await client.query(`DELETE FROM users WHERE phone_number = ANY($1::text[])`, [allPhones]);
     await client.query(
       `DELETE FROM whatsapp_outbox
@@ -1627,6 +1635,216 @@ async function whatsappOutbox(): Promise<void> {
   });
 }
 
+async function uploadJobs(): Promise<void> {
+  console.log(chalk.bold("\n  upload_jobs\n"));
+
+  const listed = await query<{ id: string; phone_number: string }>(
+    `SELECT id, phone_number FROM users WHERE phone_number = ANY($1::text[])`,
+    [[phones.l0, phones.l1, phones.l1peer]]
+  );
+  const byPhone = new Map(listed.rows.map((row) => [row.phone_number, row.id]));
+  const l0 = byPhone.get(phones.l0);
+  const l1 = byPhone.get(phones.l1);
+  const peer = byPhone.get(phones.l1peer);
+  assert(l0 && l1 && peer, "fixture user ids missing");
+
+  const visibleId = randomUUID();
+  const claimId = randomUUID();
+  const bytes = Buffer.from("rls-fixture");
+
+  async function insertJob(userId: string, level: 0 | 1, id: string): Promise<void> {
+    await withUserTransaction(userId, level, (client) =>
+      client.query(
+        `INSERT INTO upload_jobs (
+           id, uploaded_by, file_bytes, mime_type, filename, classification_level, size_bytes
+         ) VALUES ($1, $2, $3, 'text/plain', 'rls-fixture.txt', $4, $5)`,
+        [id, userId, bytes, level, bytes.length]
+      )
+    );
+  }
+
+  await check("the uploader can read the job status and not the bytes", async () => {
+    await insertJob(l1, 1, visibleId);
+    const seen = await withUserTransaction(l1, 1, (client) =>
+      client.query<{ status: string }>(`SELECT status FROM upload_jobs WHERE id = $1`, [visibleId])
+    );
+    assert(seen.rows[0]?.status === "queued", "owner did not see the queued job");
+    await expectDenied(() =>
+      withUserTransaction(l1, 1, (client) =>
+        client.query(`SELECT file_bytes FROM upload_jobs WHERE id = $1`, [visibleId])
+      )
+    );
+  });
+
+  await check("another L1 cannot see the job, and an empty GUC sees nothing", async () => {
+    const other = await withUserTransaction(peer, 1, (client) =>
+      client.query(`SELECT id FROM upload_jobs WHERE id = $1`, [visibleId])
+    );
+    assert(other.rowCount === 0, "peer L1 read the job");
+    const l1Only = await withRlsTransaction(1, (client) =>
+      client.query(`SELECT id FROM upload_jobs WHERE id = $1`, [visibleId])
+    );
+    assert(l1Only.rowCount === 0, "L1 without a user id read the job");
+    const empty = await withAppRoleTransaction((client) =>
+      client.query(`SELECT id FROM upload_jobs WHERE id = $1`, [visibleId])
+    );
+    assert(empty.rowCount === 0, "empty GUC read the job");
+  });
+
+  await check("L0 can read another user's job status", async () => {
+    const seen = await withRlsTransaction(0, (client) =>
+      client.query<{ id: string }>(`SELECT id FROM upload_jobs WHERE id = $1`, [visibleId])
+    );
+    assert(seen.rows[0]?.id === visibleId, "L0 did not see the job");
+    const asUser = await withUserTransaction(l0, 0, (client) =>
+      client.query(`SELECT id FROM upload_jobs WHERE id = $1`, [visibleId])
+    );
+    assert(asUser.rowCount === 1, "L0 user transaction did not see the job");
+  });
+
+  await check("the app role cannot insert a job for someone else or a terminal status", async () => {
+    await expectDenied(() =>
+      withUserTransaction(l1, 1, (client) =>
+        client.query(
+          `INSERT INTO upload_jobs (
+             id, uploaded_by, file_bytes, mime_type, filename, classification_level, size_bytes
+           ) VALUES ($1, $2, $3, 'text/plain', 'rls-fixture.txt', 1, $4)`,
+          [randomUUID(), l0, bytes, bytes.length]
+        )
+      )
+    );
+    await expectDenied(() =>
+      withUserTransaction(l1, 1, (client) =>
+        client.query(
+          `INSERT INTO upload_jobs (
+             id, uploaded_by, status, file_bytes, mime_type, filename, classification_level, size_bytes
+           ) VALUES ($1, $2, 'failed', $3, 'text/plain', 'rls-fixture.txt', 1, $4)`,
+          [randomUUID(), l1, bytes, bytes.length]
+        )
+      )
+    );
+  });
+
+  await check("the app role cannot update, delete, or execute worker functions", async () => {
+    await expectDenied(() =>
+      withUserTransaction(l1, 1, (client) =>
+        client.query(`UPDATE upload_jobs SET attempts = 9 WHERE id = $1`, [visibleId])
+      )
+    );
+    await expectDenied(() =>
+      withUserTransaction(l1, 1, (client) =>
+        client.query(`DELETE FROM upload_jobs WHERE id = $1`, [visibleId])
+      )
+    );
+    await expectDenied(() =>
+      withAppRoleTransaction((client) => client.query(`SELECT * FROM claim_upload_job($1)`, [visibleId]))
+    );
+    await expectDenied(() =>
+      withAppRoleTransaction((client) => client.query(`SELECT purge_upload_jobs()`))
+    );
+    await expectDenied(() => query(`UPDATE upload_jobs SET attempts = 9 WHERE id = $1`, [visibleId]));
+  });
+
+  await check("claim returns the bytes once and complete scrubs them", async () => {
+    await insertJob(l1, 1, claimId);
+    const first = await query<{ attempts: number; file_bytes: Buffer }>(
+      `SELECT attempts, file_bytes FROM claim_upload_job($1)`,
+      [claimId]
+    );
+    assert(first.rowCount === 1, "claim returned no row");
+    assert(first.rows[0]?.attempts === 1, "claim did not increment attempts");
+    assert(first.rows[0]?.file_bytes.equals(bytes), "claim did not return the staged bytes");
+    const second = await query(`SELECT id FROM claim_upload_job($1)`, [claimId]);
+    assert(second.rowCount === 0, "a second claim returned a row");
+    const done = await query<{ complete_upload_job: boolean }>(
+      `SELECT complete_upload_job($1, $1, 1) AS complete_upload_job`,
+      [claimId]
+    );
+    assert(done.rows[0]?.complete_upload_job === true, "complete did not settle the row");
+    const stored = await withServiceClient(async (client) => {
+      const result = await client.query<{ status: string; file_bytes: Buffer | null }>(
+        `SELECT status, file_bytes FROM upload_jobs WHERE id = $1`,
+        [claimId]
+      );
+      return result.rows[0];
+    });
+    assert(stored?.status === "completed", "job was not completed");
+    assert(stored?.file_bytes === null, "completed job kept its bytes");
+  });
+
+  await check("a terminal update scrubs bytes even when the writer forgets", async () => {
+    const id = randomUUID();
+    await withServiceClient((client) =>
+      client.query(
+        `INSERT INTO upload_jobs (
+           id, uploaded_by, status, file_bytes, mime_type, filename, classification_level, size_bytes
+         ) VALUES ($1, $2, 'processing', $3, 'text/plain', 'rls-fixture.txt', 1, $4)`,
+        [id, l1, bytes, bytes.length]
+      )
+    );
+    await withServiceClient((client) =>
+      client.query(`UPDATE upload_jobs SET status = 'failed', error_code = 'ingest_failed' WHERE id = $1`, [
+        id,
+      ])
+    );
+    const stored = await withServiceClient(async (client) => {
+      const result = await client.query<{ file_bytes: Buffer | null }>(
+        `SELECT file_bytes FROM upload_jobs WHERE id = $1`,
+        [id]
+      );
+      return result.rows[0]?.file_bytes ?? null;
+    });
+    assert(stored === null, "failed job kept its bytes");
+  });
+
+  await check("an eleventh in-flight job is rejected", async () => {
+    for (let i = 0; i < 10; i += 1) {
+      await insertJob(peer, 1, randomUUID());
+    }
+    await expectSqlState("UPL01", () => insertJob(peer, 1, randomUUID()));
+  });
+
+  await check("purge drops an old completed job and keeps a recent failure", async () => {
+    const oldCompleted = randomUUID();
+    const recentFailed = randomUUID();
+    const oldFailed = randomUUID();
+    const staged = Buffer.from("rls-fixture");
+    await withServiceClient(async (client) => {
+      for (const id of [oldCompleted, recentFailed, oldFailed]) {
+        await client.query(
+          `INSERT INTO upload_jobs (
+             id, uploaded_by, status, file_bytes, mime_type, filename, classification_level, size_bytes
+           ) VALUES ($1, $2, 'processing', $3, 'text/plain', 'rls-fixture.txt', 1, $4)`,
+          [id, l0, staged, staged.length]
+        );
+      }
+      await client.query(`UPDATE upload_jobs SET status = 'completed' WHERE id = $1`, [oldCompleted]);
+      await client.query(
+        `UPDATE upload_jobs SET status = 'failed', error_code = 'ingest_failed' WHERE id = ANY($1::uuid[])`,
+        [[recentFailed, oldFailed]]
+      );
+      await client.query(
+        `UPDATE upload_jobs SET updated_at = now() - interval '8 days' WHERE id = ANY($1::uuid[])`,
+        [[oldCompleted, recentFailed]]
+      );
+      await client.query(
+        `UPDATE upload_jobs SET updated_at = now() - interval '31 days' WHERE id = $1`,
+        [oldFailed]
+      );
+    });
+    const removed = await query<{ purge_upload_jobs: number }>(`SELECT purge_upload_jobs()`);
+    assert(Number(removed.rows[0]?.purge_upload_jobs) >= 2, "purge removed fewer than two rows");
+    const left = await withServiceClient(async (client) => {
+      const result = await client.query<{ id: string }>(
+        `SELECT id FROM upload_jobs WHERE id = ANY($1::uuid[])`,
+        [[oldCompleted, recentFailed, oldFailed]]
+      );
+      return result.rows.map((row) => row.id);
+    });
+    sameSet(left, [recentFailed]);
+  });
+}
+
 async function main(): Promise<void> {
   console.log(chalk.bold("\n  ScholarAgent multi-table RLS integration\n"));
   console.log(chalk.dim(`  fixture marker ${MARKER}\n`));
@@ -1641,6 +1859,7 @@ async function main(): Promise<void> {
     await auditAndGaps();
     await whatsappInbox();
     await whatsappOutbox();
+    await uploadJobs();
   } finally {
     try {
       await cleanup();

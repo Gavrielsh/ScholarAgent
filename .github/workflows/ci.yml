@@ -165,7 +165,7 @@ jobs:
       - name: Worker isolation
         run: npm run test:workers
 
-      # Applies 001 → 007 as the bootstrap superuser so CREATE EXTENSION and
+      # Applies 001 → 008 as the bootstrap superuser so CREATE EXTENSION and
       # CREATE ROLE succeed, then ALTER ROLE sets the runtime/migrator passwords
       # used by ingest and eval:seed below.
       - name: Apply Migrations
@@ -179,6 +179,13 @@ jobs:
 
       - name: Multi-table RLS Integration
         run: npm run test:rls
+
+      - name: Upload job reliability
+        env:
+          SUPABASE_JWT_SECRET: ci-upload-jwt-secret
+          SUPABASE_URL: http://127.0.0.1:54321
+          EMBEDDING_PROVIDER: mock
+        run: npm run test:upload
 
       - name: Inbox reliability
         run: npm run test:inbox

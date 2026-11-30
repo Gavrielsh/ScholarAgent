@@ -67,6 +67,23 @@ export class UserNotifiedFailureError extends UnrecoverableError {
  * swallowing the send error would complete the job and leave the user silent
  * for the claim TTL.
  */
+/**
+ * Thrown after an HTTP upload row is already terminal in Postgres.
+ *
+ * Distinct from UserNotifiedFailureError: nobody was sent a WhatsApp notice.
+ * BullMQ still files the job under `failed` so a corpus rejection is not
+ * reported as a completed queue job. The status the client polls is the row.
+ */
+export class UploadJobTerminalError extends UnrecoverableError {
+  readonly errorCode: string;
+
+  constructor(errorCode: string) {
+    super(`Upload job reached a terminal failure (${errorCode}).`);
+    this.name = "UploadJobTerminalError";
+    this.errorCode = errorCode;
+  }
+}
+
 export class TerminalNotifyError extends Error {
   readonly cause: unknown;
 

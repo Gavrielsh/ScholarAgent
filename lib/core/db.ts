@@ -322,6 +322,44 @@ export async function withSenderTransaction<T>(
   });
 }
 
+const USER_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Own-upload reads and the HTTP upload insert. Sets `app.user_id` so
+ * upload_jobs RLS can see the caller's rows, plus the permission GUC so L0
+ * can read every job. An empty user id matches nothing.
+ */
+export async function withUserTransaction<T>(
+  userId: string,
+  permissionLevel: AccessLevel,
+  fn: (client: PoolClient) => Promise<T>
+): Promise<T> {
+  if (!USER_ID_RE.test(userId)) {
+    throw new Error("app.user_id is not a UUID.");
+  }
+  return withClient(async (client) => {
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT set_config('app.user_id', $1, true)", [userId]);
+      await client.query("SELECT set_config('app.user_permission_level', $1, true)", [
+        String(permissionLevel),
+      ]);
+      await enterAppRole(client);
+      const result = await fn(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackErr) {
+        logError("postgres_user_rollback_error", rollbackErr);
+      }
+      throw err;
+    }
+  });
+}
+
 /**
  * BEGIN → SET LOCAL ROLE scholaragent_app → fn → COMMIT.
  *
