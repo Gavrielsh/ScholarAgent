@@ -367,18 +367,20 @@ npm install
 
 **1 — Configure.** Copy `.env.example` to `.env.local`. The filename matters:
 the app and every script call `dotenv.config({ path: ".env.local" })`
-explicitly. Compose interpolates **`.env`**, not `.env.local`: copy the three
+explicitly. Compose interpolates **`.env`**, not `.env.local`: copy the four
 `REDIS_*_PASSWORD` lines into a gitignored `.env` as well (fail-closed, no
-defaults). Passwords inside `REDIS_URL` / `REDIS_WORKER_URL` must be
-URL-encoded (`encodeURIComponent`).
+defaults). Passwords inside `REDIS_URL`, `REDIS_CHAT_WORKER_URL` and
+`REDIS_DOC_WORKER_URL` must be URL-encoded (`encodeURIComponent`).
 
 ```env
 DATABASE_URL=postgresql://user:password@localhost:5432/scholaragent
 REDIS_ADMIN_PASSWORD=
 REDIS_WEB_PASSWORD=
-REDIS_WORKER_PASSWORD=
+REDIS_CHAT_WORKER_PASSWORD=
+REDIS_DOC_WORKER_PASSWORD=
 REDIS_URL=redis://sa_web:URL_ENCODED_WEB_PASSWORD@127.0.0.1:6379
-REDIS_WORKER_URL=redis://sa_worker:URL_ENCODED_WORKER_PASSWORD@127.0.0.1:6379
+REDIS_CHAT_WORKER_URL=redis://sa_chat_worker:URL_ENCODED_CHAT_WORKER_PASSWORD@127.0.0.1:6379
+REDIS_DOC_WORKER_URL=redis://sa_doc_worker:URL_ENCODED_DOC_WORKER_PASSWORD@127.0.0.1:6379
 PG_SSLMODE=disable
 
 LLM_PROVIDER=gemini          # gemini | claude | openai | mock
@@ -397,8 +399,9 @@ The credentials above match the `docker-compose.yml` defaults
 (`POSTGRES_USER=user`, `POSTGRES_PASSWORD=password`, `POSTGRES_DB=scholaragent`).
 
 **2 — Start infrastructure.** The default profile brings up Postgres
-(`pgvector/pgvector:pg16`) and Redis only; the app and worker containers sit
-behind the `full` profile.
+(`pgvector/pgvector:pg16`) and Redis only; the app and the two worker
+containers sit behind the `full` profile. Chat and documents are one image
+and two commands.
 
 ```sh
 docker compose up -d                  # postgres + redis
@@ -419,21 +422,24 @@ already has 001–005, are written up in [`docs/applying_006.md`](docs/applying_
 **4 — Verify.** No database, Redis or network needed:
 
 ```sh
-npm test            # 308 tests, 27 suites (no database)
+npm test            # 318 tests, 28 suites (no database)
 npm run test:rls    # live Postgres multi-table RLS matrix, including whatsapp_inbox
 npm run test:inbox  # live inbox failure windows (needs Postgres and compose Redis)
 npm run test:outbox # live outbox resume, apology, and sweeper (needs migrated Postgres)
 npm run test:redis  # live Redis AOF + ACL (needs compose Redis)
+npm run test:workers # chat stays up while a document consumer is blocked
 npx tsc --noEmit
 npm run lint
 ```
 
-**5 — Run.** Two processes — the worker is not optional; the webhook only
-enqueues.
+**5 — Run.** Three processes — the workers are not optional; the webhook only
+enqueues. Chat owns the sweeper. A second process of the same role exits
+because the lease is already held.
 
 ```sh
-npm run dev               # Next.js app on :3000
-npm run worker:whatsapp   # in a second terminal
+npm run dev            # Next.js app on :3000
+npm run worker:chat    # chat, memory, sweeper
+npm run worker:doc     # document ingestion only
 ```
 
 ### Reproducing the thesis results
