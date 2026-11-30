@@ -72,7 +72,7 @@ async function expectDenied(fn: () => Promise<unknown>): Promise<void> {
   throw new Error("expected permission denial, but the statement succeeded");
 }
 
-async function expectThrow(fn: () => Promise<void>, needle: string): Promise<void> {
+async function expectThrow(fn: () => Promise<unknown>, needle: string): Promise<void> {
   try {
     await fn();
   } catch (err) {

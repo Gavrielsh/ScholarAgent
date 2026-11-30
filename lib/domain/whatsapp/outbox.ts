@@ -386,7 +386,6 @@ async function sendApologyOnce(input: DeliverOutboundInput): Promise<void> {
     kind: "apology",
     inboxMessageId: input.inboxMessageId ?? null,
     finalAttempt: input.finalAttempt,
-    signal: input.signal,
     send: input.send,
   });
 }

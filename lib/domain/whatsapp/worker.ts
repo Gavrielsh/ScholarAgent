@@ -143,7 +143,7 @@ export function createWhatsAppIncomingWorker(): Worker<InboxJobRef> {
 
           const typing = startTypingKeepAlive(ref.senderId, event.messageId, signal);
           try {
-            await processIncomingMessage(event, { attempt, maxAttempts: attempts, signal });
+            return await processIncomingMessage(event, { attempt, maxAttempts: attempts, signal });
           } finally {
             // Must run even on timeout, or the 20s keep-alive interval outlives
             // the job and keeps poking the Graph API for a conversation that ended.

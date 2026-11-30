@@ -8,6 +8,7 @@
 
 import { query, withSenderTransaction } from "@/lib/core/db";
 import { logWarn } from "@/lib/core/logger";
+import type { DeliveryResult } from "@/lib/domain/whatsapp/outbox";
 import { TerminalNotifyError, UserNotifiedFailureError } from "@/lib/core/queue";
 import { truncateInboundMessage } from "@/lib/domain/chat/session/context";
 import type {
@@ -293,20 +294,23 @@ export async function reclaimStaleInbox(): Promise<InboxJobRef[]> {
 }
 
 /**
- * Claims the inbox row, runs the handler, then marks done.
+ * Claims the inbox row, runs the handler, then settles the inbox.
  *
- * A retryable failure releases the lease so the next BullMQ attempt can claim
- * the same row. The final attempt, and a failure that already told the user,
- * moves the row to failed (which scrubs the payload). A row that is already
- * terminal is a no-op. A row still in processing belongs to a live attempt or
- * a lease the sweeper has not expired yet — the caller must retry, not start
- * a second handler.
+ * `sent` (and a handler that returns nothing) marks done. `in_flight` leaves
+ * the row processing so BullMQ does not retry; the sweeper finishes the group.
+ * `dead` marks failed/outbox_dead when the row is still processing, and never
+ * marks it done. A retryable failure releases the lease so the next BullMQ
+ * attempt can claim the same row. The final attempt, and a failure that
+ * already told the user, moves the row to failed (which scrubs the payload).
+ * A row that is already terminal is a no-op. A row still in processing belongs
+ * to a live attempt or a lease the sweeper has not expired yet — the caller
+ * must retry, not start a second handler.
  */
 export async function runInboxJob(
   ref: InboxJobRef,
   attempt: number,
   maxAttempts: number,
-  run: (claim: InboxClaim) => Promise<void>
+  run: (claim: InboxClaim) => Promise<DeliveryResult | void>
 ): Promise<void> {
   const claim = await claimInboxMessage(ref);
   if (!claim) {
@@ -318,7 +322,12 @@ export async function runInboxJob(
   }
 
   try {
-    await run(claim);
+    const outcome = (await run(claim)) ?? "sent";
+    if (outcome === "in_flight") return;
+    if (outcome === "dead") {
+      await completeInboxMessage(ref, "failed", "outbox_dead");
+      return;
+    }
   } catch (err) {
     const notified = err instanceof UserNotifiedFailureError;
     const noticeFailed = err instanceof TerminalNotifyError;

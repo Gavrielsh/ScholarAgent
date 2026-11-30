@@ -42,6 +42,12 @@ import {
   sendWhatsAppTextMessage,
   UNAUTHORIZED_NUMBER_MESSAGE,
 } from "@/lib/domain/whatsapp/client";
+import {
+  dispatchOutbound,
+  resumeAssistantIfPresent,
+  whatsAppOutboxEnabled,
+} from "@/lib/domain/whatsapp/dispatch";
+import type { DeliveryResult } from "@/lib/domain/whatsapp/outbox";
 
 // -------------------------------------------------------------------------
 // Payload parsing
@@ -320,14 +326,32 @@ async function alreadyReplied(senderId: string, inboundMessageId: string): Promi
 async function replyAndPersist(
   inbound: SanitizedInbound,
   body: string,
-  signal: AbortSignal
-): Promise<void> {
-  await sendWhatsAppTextMessage({ to: inbound.senderId, body, signal });
-  await persistTurn(
-    inbound.senderId,
-    { role: "assistant", content: body, messageId: outboundMessageId(inbound.messageId) },
-    "chat_history_outbound_persist_failed"
-  );
+  ctx: IncomingMessageContext
+): Promise<DeliveryResult> {
+  const messageId = inbound.messageId;
+  const finalAttempt = ctx.attempt >= ctx.maxAttempts;
+  let result: DeliveryResult = "sent";
+  if (messageId && whatsAppOutboxEnabled()) {
+    result = await dispatchOutbound({
+      key: `${messageId}:assistant`,
+      senderId: inbound.senderId,
+      kind: "assistant",
+      body,
+      inboxMessageId: messageId,
+      finalAttempt,
+      signal: ctx.signal,
+    });
+  } else {
+    await sendWhatsAppTextMessage({ to: inbound.senderId, body, signal: ctx.signal });
+  }
+  if (result !== "dead") {
+    await persistTurn(
+      inbound.senderId,
+      { role: "assistant", content: body, messageId: outboundMessageId(messageId) },
+      "chat_history_outbound_persist_failed"
+    );
+  }
+  return result;
 }
 
 /**
@@ -395,7 +419,7 @@ function resolveSafety(inbound: SanitizedInbound, userContext: UserContext): Inb
 async function handleInboundMessage(
   event: ParsedInboundEvent,
   ctx: IncomingMessageContext
-): Promise<void> {
+): Promise<DeliveryResult> {
   // ── STEP 1: redact before anything else touches the message ───────────────
   const inbound = sanitizeInbound(event);
   const { senderId, messageId } = inbound;
@@ -405,13 +429,25 @@ async function handleInboundMessage(
   // deterministic id (outboundMessageId), so if it exists the reply reached the
   // user and a later step of the job is what failed. Running again would pay for
   // another retrieval + LLM call and send a second copy of the answer.
-  if (ctx.attempt > 1 && messageId && (await alreadyReplied(senderId, messageId))) {
+  const finalAttempt = ctx.attempt >= ctx.maxAttempts;
+  if (messageId && whatsAppOutboxEnabled()) {
+    const earlier = await resumeAssistantIfPresent(senderId, messageId, finalAttempt, ctx.signal);
+    if (earlier) {
+      logInfo("whatsapp_retry_reply_already_sent", "Earlier attempt already reached the outbox; resuming.", {
+        senderId: redactPhone(senderId),
+        messageId,
+        attempt: ctx.attempt,
+        result: earlier,
+      });
+      return earlier;
+    }
+  } else if (ctx.attempt > 1 && messageId && (await alreadyReplied(senderId, messageId))) {
     logInfo("whatsapp_retry_reply_already_sent", "Earlier attempt already replied; skipping.", {
       senderId: redactPhone(senderId),
       messageId,
       attempt: ctx.attempt,
     });
-    return;
+    return "sent";
   }
 
   // ── STEP 2: identity ──────────────────────────────────────────────────────
@@ -422,12 +458,23 @@ async function handleInboundMessage(
   const userContext: UserContext | null = await lookupUserByPhone(senderId);
 
   if (!userContext) {
-    await sendWhatsAppTextMessage({
-      to: senderId,
+    if (!messageId || !whatsAppOutboxEnabled()) {
+      await sendWhatsAppTextMessage({
+        to: senderId,
+        body: UNAUTHORIZED_NUMBER_MESSAGE,
+        signal: ctx.signal,
+      });
+      return "sent";
+    }
+    return dispatchOutbound({
+      key: `${messageId}:unauthorized`,
+      senderId,
+      kind: "unauthorized",
       body: UNAUTHORIZED_NUMBER_MESSAGE,
+      inboxMessageId: messageId,
+      finalAttempt,
       signal: ctx.signal,
     });
-    return;
   }
 
   // ── STEP 3: safety gate — evaluated before the first DB write ─────────────
@@ -443,8 +490,7 @@ async function handleInboundMessage(
   );
 
   if (safety.action === "handoff" || safety.action === "block") {
-    await replyAndPersist(inbound, safety.response, ctx.signal);
-    return;
+    return replyAndPersist(inbound, safety.response, ctx);
   }
 
   inbound.queryText = safety.query;
@@ -475,12 +521,14 @@ async function handleInboundMessage(
     priorMessages,
     buttonId: inbound.buttonId,
     signal: ctx.signal,
+    messageId,
+    finalAttempt,
   });
 
   // Interactive buttons were already delivered by the handler; sending anything
   // else here would duplicate the menu.
   if (processResult.kind === "interactive_sent") {
-    return;
+    return processResult.delivery ?? "sent";
   }
 
   // An empty answer means routing fell through without producing anything (see
@@ -499,8 +547,7 @@ async function handleInboundMessage(
         intent: processResult.intent,
       }
     );
-    await replyAndPersist(inbound, FALLBACK_ERROR_MESSAGE, ctx.signal);
-    return;
+    return replyAndPersist(inbound, FALLBACK_ERROR_MESSAGE, ctx);
   }
 
   logInfo("whatsapp_outbound_ready", "Sending baseline reply.", {
@@ -511,21 +558,8 @@ async function handleInboundMessage(
     answerLen: outbound.length,
   });
 
-  await sendWhatsAppTextMessage({ to: senderId, body: outbound, signal: ctx.signal });
-
-  // Recorded immediately after the send, ahead of the metrics and gap writes
-  // below: this row is what a retry's idempotency check looks for, so every
-  // statement between the send and this write widens the window in which a
-  // failure would let the reply go out twice.
-  await persistTurn(
-    senderId,
-    {
-      role: "assistant",
-      content: outbound,
-      messageId: outboundMessageId(messageId),
-    },
-    "chat_history_outbound_persist_failed"
-  );
+  const delivered = await replyAndPersist(inbound, outbound, ctx);
+  if (delivered === "dead") return delivered;
 
   if (processResult.ragMetrics) {
     try {
@@ -573,6 +607,7 @@ async function handleInboundMessage(
   // a Redis blip here must not fail a completed job into a BullMQ retry (which
   // would re-send the reply). Same reasoning as knowledge-gap recording above.
   await maybeEnqueueMemorySummarization({ senderId, messageId });
+  return delivered;
 }
 
 /**
@@ -594,7 +629,7 @@ async function handleProcessingFailure(
   err: unknown,
   event: ParsedInboundEvent,
   ctx: IncomingMessageContext
-): Promise<void> {
+): Promise<DeliveryResult> {
   if (err instanceof TerminalNotifyError) {
     throw err;
   }
@@ -610,7 +645,7 @@ async function handleProcessingFailure(
       messageId,
       attempt: ctx.attempt,
     });
-    return;
+    return "sent";
   }
 
   const aborted = isAbortError(err);
@@ -637,19 +672,29 @@ async function handleProcessingFailure(
   // Terminal. One apology, best effort. Throwing afterwards is safe from the
   // apology-spam failure mode this function exists to prevent: the error is
   // unrecoverable, so BullMQ records the failure and does not retry it.
+  // Terminal. One apology, best effort. signal stays null: if the job deadline
+  // is what failed, the signal is already aborted and passing it would suppress
+  // the one message the user actually needs to receive.
+  let apology: DeliveryResult;
   try {
-    await sendWhatsAppTextMessage({
-      to: senderId,
-      body: FALLBACK_ERROR_MESSAGE,
-      // Deliberately NOT ctx.signal: if the job deadline is what failed, the
-      // signal is already aborted and passing it would suppress the one message
-      // the user actually needs to receive.
-      signal: null,
-    });
-    logInfo("whatsapp_fallback_notice_sent", "Final-attempt apology delivered.", {
-      senderId: redactPhone(senderId),
-      messageId,
-    });
+    if (messageId && whatsAppOutboxEnabled()) {
+      apology = await dispatchOutbound({
+        key: `${messageId}:apology`,
+        senderId,
+        kind: "apology",
+        body: FALLBACK_ERROR_MESSAGE,
+        inboxMessageId: messageId,
+        finalAttempt: true,
+        signal: null,
+      });
+    } else {
+      await sendWhatsAppTextMessage({
+        to: senderId,
+        body: FALLBACK_ERROR_MESSAGE,
+        signal: null,
+      });
+      apology = "sent";
+    }
   } catch (sendErr) {
     logError("whatsapp_fallback_notice_failed", sendErr, {
       senderId: redactPhone(senderId),
@@ -658,7 +703,16 @@ async function handleProcessingFailure(
     throw new TerminalNotifyError(sendErr);
   }
 
-  throw new UserNotifiedFailureError(err);
+  if (apology === "sent") {
+    logInfo("whatsapp_fallback_notice_sent", "Final-attempt apology delivered.", {
+      senderId: redactPhone(senderId),
+      messageId,
+    });
+    throw new UserNotifiedFailureError(err);
+  }
+  // in_flight: the sweeper finishes the apology and marks the inbox. dead: the
+  // user was not told, and runInboxJob must not record user_notified.
+  return apology;
 }
 
 /**
@@ -671,10 +725,10 @@ async function handleProcessingFailure(
 export async function processIncomingMessage(
   event: ParsedInboundEvent,
   ctx: IncomingMessageContext
-): Promise<void> {
+): Promise<DeliveryResult> {
   try {
-    await handleInboundMessage(event, ctx);
+    return await handleInboundMessage(event, ctx);
   } catch (err) {
-    await handleProcessingFailure(err, event, ctx);
+    return await handleProcessingFailure(err, event, ctx);
   }
 }
