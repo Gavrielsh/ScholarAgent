@@ -75,7 +75,9 @@ jobs:
   #      scholaragent_runtime entering scholaragent_app. Self-contained fixtures;
   #      does not need the eval corpus.
   #   2. compose Redis with the same conf/entrypoint/ACL as local, then
-  #      `test:redis` (AOF restart survival + ACL denial).
+  #      `test:redis` (AOF restart survival + ACL denial) and `test:workers`
+  #      (a blocked document consumer does not stall chat; the role lease
+  #      refuses a second holder).
   #   3. ingest the L0/L1/L2 evaluation corpus and `eval:seed`, which plants
   #      canaries and asserts both retrieval controls:
   #        - positive: with RLS bypassed, each canary IS retrievable;
@@ -122,9 +124,11 @@ jobs:
       # defaults). Alphanumeric so they need no URL-encoding in REDIS_URL.
       REDIS_ADMIN_PASSWORD: ci-redis-admin
       REDIS_WEB_PASSWORD: ci-redis-web
-      REDIS_WORKER_PASSWORD: ci-redis-worker
+      REDIS_CHAT_WORKER_PASSWORD: ci-redis-chat
+      REDIS_DOC_WORKER_PASSWORD: ci-redis-doc
       REDIS_URL: redis://sa_web:ci-redis-web@localhost:6379
-      REDIS_WORKER_URL: redis://sa_worker:ci-redis-worker@localhost:6379
+      REDIS_CHAT_WORKER_URL: redis://sa_chat_worker:ci-redis-chat@localhost:6379
+      REDIS_DOC_WORKER_URL: redis://sa_doc_worker:ci-redis-doc@localhost:6379
       # Deterministic and offline. `mock` here swaps the chat adapter; the
       # embedding provider below is separate, because LLM_PROVIDER never
       # governed embeddings (see lib/domain/ingestion/embeddings.ts).
@@ -157,6 +161,9 @@ jobs:
 
       - name: Redis Persistence and ACL
         run: npm run test:redis
+
+      - name: Worker isolation
+        run: npm run test:workers
 
       # Applies 001 → 007 as the bootstrap superuser so CREATE EXTENSION and
       # CREATE ROLE succeed, then ALTER ROLE sets the runtime/migrator passwords

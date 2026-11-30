@@ -30,7 +30,7 @@ export class RedisUrlError extends Error {
  *
  * Compose interpolates raw `REDIS_*_PASSWORD` into `REDIS_PASSWORD` (not into
  * the URL) so special characters there are fine. This check is for REDIS_URL
- * / REDIS_WORKER_URL only.
+ * and the role URLs (REDIS_CHAT_WORKER_URL / REDIS_DOC_WORKER_URL) only.
  */
 export function assertRedisUrlPasswordEncoding(url: string): void {
   const stripped = url.replace(/^rediss?:\/\//i, "");

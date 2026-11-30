@@ -16,14 +16,16 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 308 tests across 27 suites, no DB or network needed
+npm test                # jest — 318 tests across 28 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
 npm run test:rls        # multi-table RLS matrix against live Postgres (not part of npm test)
 npm run test:redis      # AOF restart survival + ACL denial against compose Redis
+npm run test:workers    # chat stays responsive while document consumption is blocked
 npm run dev             # Next.js app (webhook + upload routes)
-npm run worker:whatsapp # BullMQ worker; must run alongside dev for chat to work
+npm run worker:chat     # chat queue, memory queue, sweeper; alongside dev
+npm run worker:doc      # document queue only
 npm run ingest          # ingest local_data/documents (--base to point elsewhere)
 npm run eval:seed       # plant canaries + run positive/negative RLS controls
 npm run benchmark       # Experiment 1: retrieval arms R1-R4
@@ -38,7 +40,8 @@ CI (`.github/workflows/ci.yml`) runs typecheck → lint → test on Node 20, the
 builds both Docker images. The three check steps use `if: ${{ !cancelled() }}`
 so one failure does not mask the others. A separate `security-eval-gate` job runs
 the migrations, `test:rls` (multi-table RLS matrix), `test:redis` (compose Redis
-with AOF + ACL), and `eval:seed` against real Postgres and Redis.
+with AOF + ACL), `test:workers` (chat/document isolation), and `eval:seed`
+against real Postgres and Redis.
 
 **Node.js 20.18+** is required: every `node --import tsx` script in
 `package.json` passes `--env-file-if-exists=.env.local`, which loads the file
@@ -46,10 +49,14 @@ with AOF + ACL), and `eval:seed` against real Postgres and Redis.
 module scope). Real environment variables still win over the file.
 
 `docker compose up -d` starts **only** Postgres (pgvector/pgvector:pg16) and
-Redis. Redis requires `REDIS_ADMIN_PASSWORD`, `REDIS_WEB_PASSWORD` and
-`REDIS_WORKER_PASSWORD` in `.env` (fail-closed, no defaults; Compose does not
-read `.env.local`). The `app` and `whatsapp-worker` services sit behind the
-`full` profile.
+Redis. Redis requires `REDIS_ADMIN_PASSWORD`, `REDIS_WEB_PASSWORD`,
+`REDIS_CHAT_WORKER_PASSWORD` and `REDIS_DOC_WORKER_PASSWORD` in `.env`
+(fail-closed, no defaults; Compose does not read `.env.local`). The `app`,
+`chat-worker` and `doc-worker` services sit behind the `full` profile. One
+image, two commands: chat is 512m / 1 CPU / pool 5, document is 1536m /
+1.5 CPU / pool 4, document concurrency 2. Each process holds
+`sa:worker:lease:chat` or `sa:worker:lease:doc` and exits 1 if that key is
+already held.
 
 ---
 
@@ -108,7 +115,10 @@ Two placements are deliberate and have bitten before:
 - **`lib/domain/chat/state.ts`** holds only `ChatMessage`. Folding it into
   `agent.ts` creates an `agent → rag → agent` import cycle.
 - **`lib/domain/whatsapp/worker.ts`** owns the queue *and* the handler. Only
-  generic plumbing lives in `lib/core/queue.ts`.
+  generic plumbing lives in `lib/core/queue.ts`. The processes are
+  `scripts/chat_worker.ts` and `scripts/doc_worker.ts` (`scripts/worker_main.ts`).
+  Chat also runs the memory worker and is the only sweeper. The duplicate-consumer
+  lease is `lib/core/workerLease.ts`.
 
 Imports use the `@/` alias (`tsconfig.json` paths, mirrored in
 `jest.config.js` `moduleNameMapper`). Use it rather than deep relative paths.
@@ -264,7 +274,7 @@ seconds. The order is fixed:
    `WHATSAPP_WEBHOOK_RECEIPT_TIMEOUT_MS`. The global 300 / minute cap still
    applies only to senders absent from `users`.
 4. Enqueue. Failure or a 2s timeout still ACKs: the row stays `received` and the
-   sweeper in `scripts/whatsapp_worker.ts` re-enqueues it. Redis down is no
+   sweeper in `scripts/chat_worker.ts` re-enqueues it. Redis down is no
    longer a 503.
 5. ACK.
 
@@ -306,14 +316,14 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **308 tests, 27 suites, all passing**, in roughly
+`npm test` is the baseline: **318 tests, 28 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
 
 ```
 lib/core/             db.identifier, db.lexical, db.parentChunks (incl. reconcile backfill),
-                      irMetrics, queue, telemetry (incl. cost pricing + metadata-only traces),
+                      irMetrics, queue, workerLease, telemetry (incl. cost pricing + metadata-only traces),
                       logger (redaction), http/readBodyWithLimit
 lib/security/         auth, crypto, guardrails
 lib/domain/chat/      agent, knowledgeGaps, rag, rerank, session/memoryWorker
@@ -324,8 +334,8 @@ scripts/              grade_qrels, data/golden_dataset
 
 Live Postgres is a separate command: `npm run test:rls` (`scripts/rls_integration.ts`).
 `npm run test:inbox` and `npm run test:outbox` are the same kind of check.
-CI `security-eval-gate` runs them after migrate, then `eval:seed`. Do not fold those
-checks into `npm test`.
+CI `security-eval-gate` runs `test:redis` and `test:workers` before migrate, then
+the Postgres checks, then `eval:seed`. Do not fold those checks into `npm test`.
 
 Test files sit next to the code they cover (`*.test.ts`). When changing
 anything in the RLS path, the webhook ACK path, or the retry path, add to the
