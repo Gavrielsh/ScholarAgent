@@ -24,12 +24,8 @@ import {
   enqueueDocumentInboxJob,
 } from "@/lib/domain/ingestion/worker";
 import { purgeWhatsAppInbox, reclaimStaleInbox } from "@/lib/domain/whatsapp/inbox";
-import {
-  claimStuckNotices,
-  logStuckNoticesPending,
-  purgeWhatsAppOutbox,
-  reclaimStaleOutbox,
-} from "@/lib/domain/whatsapp/outbox";
+import { purgeWhatsAppOutbox } from "@/lib/domain/whatsapp/outbox";
+import { sweepOutbound } from "@/lib/domain/whatsapp/sweep";
 import {
   closeWhatsAppIncomingQueue,
   createWhatsAppIncomingWorker,
@@ -88,6 +84,14 @@ let purgeInFlight = false;
 async function sweepInbox(): Promise<void> {
   if (sweepInFlight) return;
   sweepInFlight = true;
+  // Finish outbox groups before reclaiming the inbox. A group that completes
+  // here is marked done, so the inbox reclaim below does not start it again.
+  // The flag off skips resume and the stuck notice; purge below still runs.
+  try {
+    await sweepOutbound();
+  } catch (err) {
+    logError("outbox_sweep_failed", err);
+  }
   try {
     const rows = await reclaimStaleInbox();
     let enqueued = 0;
@@ -107,23 +111,6 @@ async function sweepInbox(): Promise<void> {
     }
   } catch (err) {
     logError("inbox_sweep_failed", err);
-  }
-
-  // Reclaim lists stale sending rows and old pending rows. It does not send.
-  // 2b resumes each group with deliverOutbound inside withSenderTransaction
-  // (scholaragent_app under RLS). stageStuckNotice is the same identity for
-  // the :stuck row. This process does not call either yet.
-  try {
-    const pending = await reclaimStaleOutbox();
-    if (pending.length > 0) {
-      logInfo("outbox_sweep_pending", "Outbound chunks are waiting for a resume.", {
-        count: pending.length,
-      });
-    }
-    const notices = await claimStuckNotices(50);
-    logStuckNoticesPending(notices.map((notice) => notice.messageId));
-  } catch (err) {
-    logError("outbox_sweep_failed", err);
   } finally {
     sweepInFlight = false;
   }

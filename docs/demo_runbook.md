@@ -198,8 +198,7 @@ Only if asked about production engineering.
 | **175–206** | Stream body cap (1 MiB) first; then HMAC-SHA256 against the bounded UTF-8 bytes; then `JSON.parse`. |
 | **245–289** | One `whatsapp_inbox` insert. Postgres down → 503. Duplicate or flood → 200. Redis is not the accept record. |
 | **139–158, 291–309** | Enqueue is best-effort and bounded by a 2s timeout. Failure still ACKs; the worker sweeper re-enqueues a stale `received` row. |
-| **311–325** | The non-blocking receipt, only after a successful enqueue: `void sendQueuedReceipt(...)`. |
-| **327–328** | The ACK. |
+| **328–331** | The route no longer sends the document receipt. The worker sends it after `authorizeSender` succeeds. The ACK follows the enqueue. |
 
 ---
 

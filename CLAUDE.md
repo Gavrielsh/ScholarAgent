@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 298 tests across 25 suites, no DB or network needed
+npm test                # jest — 308 tests across 27 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -91,7 +91,7 @@ lib/domain/
   ingestion/pipeline.ts (chunking, extraction, ingest), embeddings.ts,
             retrieval.ts, retrievalArms.ts, worker.ts
   whatsapp/ webhook.ts (parsing/safety), worker.ts (the real work), inbox.ts,
-            outbox.ts (chunk delivery; not on the live send path until PR 2b), client.ts, types.ts
+            outbox.ts, dispatch.ts (the live send switch), sweep.ts, client.ts, types.ts
   admin/    auditLogs.ts
 
 migrations/                  001 identities, 002 corpus, 003 users/chat/ops,
@@ -266,45 +266,36 @@ seconds. The order is fixed:
 4. Enqueue. Failure or a 2s timeout still ACKs: the row stays `received` and the
    sweeper in `scripts/whatsapp_worker.ts` re-enqueues it. Redis down is no
    longer a 503.
-5. For documents only, **fire-and-forget** the "received, queued" receipt when
-   enqueue succeeded.
-6. ACK.
+5. ACK.
 
-Step 5 is the non-blocking part and the reason it is safe:
-
-```ts
-if (delivery.kind === "document") {
-  void sendQueuedReceipt(senderId, messageId);   // fired, not awaited
-}
-```
-
-`sendWhatsAppTextMessage` retries up to 5 times with backoff, which can run for
-tens of seconds. Awaiting it would add up to `RECEIPT_TIMEOUT_MS` (default
-2500ms) of pure latency to the ACK, and a slow receipt would turn into a Meta
-redelivery of a document already on the queue. `sendQueuedReceipt` swallows its
-own errors on every path, so the un-awaited call can never surface as an
-unhandled rejection — **do not remove that try/catch**. This is sound only
-because the route runs as a long-lived Node process (`runtime = "nodejs"`, one
-container per compose service), not on a runtime that freezes after `return`.
-
-Chat messages intentionally skip the receipt: the worker's read receipt and
-typing indicator already cover it.
+The document "received, queued" receipt is not sent here. The ingestion worker
+sends `{messageId}:doc-receipt` only after `authorizeSender` returns a user, so
+an unknown number and a registered sender who may not upload never get it.
+The registered flood acknowledgment stays on this route, outside the outbox:
+it is fired and not awaited, and its try/catch swallows every error. Do not
+await it. `sendWhatsAppTextMessage` retries up to 5 times, and awaiting it
+would add up to `WHATSAPP_WEBHOOK_RECEIPT_TIMEOUT_MS` (default 2500ms) of
+latency to the ACK.
 
 **The only Postgres call in this file is that one inbox insert.** No LLM call
 belongs here. The RBAC gate is a further database round trip, so it lives in
 the ingestion worker (`authorizeSender` in `lib/domain/ingestion/pipeline.ts`).
-A consequence worth knowing: an unauthorized sender receives the queued-receipt
-first and the permission error second. The worker's inbox lease, not a Redis
-`SET NX`, is what a retried job claims. Terminal inbox rows scrub the payload.
-`reclaim_stale_inbox` and `purge_whatsapp_inbox` are migrator-owned definer
-functions; `scholaragent_app` cannot execute them.
+The worker's inbox lease, not a Redis `SET NX`, is what a retried job claims.
+Terminal inbox rows scrub the payload. `reclaim_stale_inbox` and
+`purge_whatsapp_inbox` are migrator-owned definer functions;
+`scholaragent_app` cannot execute them.
 
 Migration 007 adds `whatsapp_outbox` (one row per WhatsApp chunk) and teaches
 `reclaim_stale_inbox` to mark a row dead once it has used its attempt budget.
 The sweeper reads and writes outbox bodies only through `withSenderTransaction`
 (as `scholaragent_app`, under RLS). Runtime has no table DML, and the outbox
-definers do not return bodies. No production send path calls `deliverOutbound`
-yet; PR 2b is the switch. A stuck notice is listed, not sent.
+definers do not return bodies. Chat, document, menu, and stuck-notice sends go
+through `dispatchOutbound`. `WHATSAPP_OUTBOX_ENABLED` defaults to on (unset, or
+any value other than `false` or `0`). When it is off, handlers send directly
+and the sweeper skips outbox resume and stuck-notice sends. Purge still runs.
+Removal rule: after the outbox path has been stable, delete the variable, the
+direct branch, and the flag-off test in one commit. CI must fail if anything
+still reads `WHATSAPP_OUTBOX_ENABLED`.
 
 Postgres down on the inbox insert is the 503. Enqueue failure or a flood cap
 ACKs 200: the row is either durable for the sweeper, or the insert was
@@ -315,7 +306,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **298 tests, 25 suites, all passing**, in roughly
+`npm test` is the baseline: **308 tests, 27 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -327,7 +318,7 @@ lib/core/             db.identifier, db.lexical, db.parentChunks (incl. reconcil
 lib/security/         auth, crypto, guardrails
 lib/domain/chat/      agent, knowledgeGaps, rag, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan), worker
-lib/domain/whatsapp/  webhook, worker, inbox, outbox
+lib/domain/whatsapp/  webhook, worker, inbox, outbox, dispatch, sweep
 scripts/              grade_qrels, data/golden_dataset
 ```
 

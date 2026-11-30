@@ -221,6 +221,31 @@ export async function readInboxStatus(ref: InboxJobRef): Promise<string | null> 
   return result.rows[0]?.status ?? null;
 }
 
+/**
+ * Settles a processing inbox row by message id. The outbox row does not store
+ * the inbox kind, and the guard still only allows processing → done|failed.
+ */
+export async function settleInboxByMessage(
+  senderId: string,
+  messageId: string,
+  status: InboxTerminalStatus,
+  lastError: string | null
+): Promise<boolean> {
+  assertInboxLastError(lastError);
+  const result = await withSenderTransaction(senderId, (client) =>
+    client.query(
+      `UPDATE whatsapp_inbox
+          SET status = $3,
+              last_error = $4
+        WHERE message_id = $1
+          AND sender_id = $2
+          AND status = 'processing'`,
+      [messageId, senderId, status, lastError]
+    )
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
 export async function completeInboxMessage(
   ref: InboxJobRef,
   status: InboxTerminalStatus,
