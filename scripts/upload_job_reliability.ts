@@ -26,15 +26,35 @@ import { closePool, query, withServiceClient } from "@/lib/core/db";
 import { getQueueConnection, UploadJobTerminalError } from "@/lib/core/queue";
 import { closeRedisClient } from "@/lib/core/redis";
 import { closeDocumentIngestionQueue, uploadJobBullId } from "@/lib/domain/ingestion/worker";
-import { insertAdminManagedUser } from "@/lib/security/auth";
+import { insertAdminManagedUser, normalizePhoneNumber } from "@/lib/security/auth";
 import { DOCUMENT_INGESTION_QUEUE_NAME } from "@/lib/domain/whatsapp/types";
 
 dotenv.config({ path: ".env.local" });
 process.env.EMBEDDING_PROVIDER = "mock";
 
-const RUN = randomUUID().replace(/-/g, "").slice(0, 7);
-const OWNER_PHONE = `1555${RUN}1`;
-const OTHER_PHONE = `1555${RUN}2`;
+// The registry stores normalizePhoneNumber(phone), which drops every non-digit.
+// A hex run id both shortens the value below 8 digits (insert returns false)
+// and makes the later SELECT miss the row that was stored. These phones are
+// already digits, 13 long, and do not start with 0, so normalization keeps them.
+function numericToken(length: number): string {
+  let digits = "";
+  while (digits.length < length) {
+    digits += randomUUID().replace(/\D/g, "");
+  }
+  return digits.slice(0, length);
+}
+
+function fixturePhone(suffix: "1" | "2"): string {
+  const phone = `1555${numericToken(8)}${suffix}`;
+  const normalized = normalizePhoneNumber(phone);
+  if (normalized !== phone) {
+    throw new Error("fixture phone is not stable under normalization");
+  }
+  return phone;
+}
+
+const OWNER_PHONE = fixturePhone("1");
+const OTHER_PHONE = fixturePhone("2");
 const DOCX_NOTE = "upload-fixture";
 
 interface Check {
