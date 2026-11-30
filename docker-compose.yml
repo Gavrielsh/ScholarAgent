@@ -50,8 +50,8 @@ services:
     image: redis:7-alpine
     container_name: scholaragent-redis
     restart: unless-stopped
-    # Loopback only. `app` / `whatsapp-worker` use the compose DNS name
-    # redis:6379 and do not need a host port. 0.0.0.0:6379 would expose an
+    # Loopback only. `app` / `chat-worker` / `doc-worker` use the compose DNS
+    # name redis:6379 and do not need a host port. 0.0.0.0:6379 would expose an
     # unauthenticated Redis to the LAN; do not widen this bind.
     ports:
       - "127.0.0.1:6379:6379"
@@ -65,7 +65,8 @@ services:
       # No defaults. See `.env.example`.
       REDIS_ADMIN_PASSWORD: ${REDIS_ADMIN_PASSWORD:?set REDIS_ADMIN_PASSWORD in .env}
       REDIS_WEB_PASSWORD: ${REDIS_WEB_PASSWORD:?set REDIS_WEB_PASSWORD in .env}
-      REDIS_WORKER_PASSWORD: ${REDIS_WORKER_PASSWORD:?set REDIS_WORKER_PASSWORD in .env}
+      REDIS_CHAT_WORKER_PASSWORD: ${REDIS_CHAT_WORKER_PASSWORD:?set REDIS_CHAT_WORKER_PASSWORD in .env}
+      REDIS_DOC_WORKER_PASSWORD: ${REDIS_DOC_WORKER_PASSWORD:?set REDIS_DOC_WORKER_PASSWORD in .env}
       # redis-cli healthcheck. redis-cli reads REDISCLI_AUTH; it is never echoed.
       REDISCLI_AUTH: ${REDIS_ADMIN_PASSWORD:?set REDIS_ADMIN_PASSWORD in .env}
     healthcheck:
@@ -75,7 +76,7 @@ services:
       retries: 5
 
   # ---------------------------------------------------------------------------
-  # Configuration for `app` and `whatsapp-worker` (the `full` profile).
+  # Configuration for `app`, `chat-worker`, and `doc-worker` (the `full` profile).
   #
   # Secrets and tuning (LLM_PROVIDER, GEMINI_API_KEY, WHATSAPP_*, ...) come from
   # .env.local through `env_file` — the same file `npm run dev` and every script
@@ -122,14 +123,18 @@ services:
       REDIS_USERNAME: sa_web
       REDIS_PASSWORD: ${REDIS_WEB_PASSWORD:?set REDIS_WEB_PASSWORD in .env}
 
-  whatsapp-worker:
+  # One image, two commands. Chat answers messages and owns the sweeper.
+  # Document parsing stays in the other process so a long file cannot stall chat.
+  chat-worker:
     profiles: ["full"]
     build:
       context: .
       dockerfile: docker/Dockerfile.worker
-    container_name: scholaragent-whatsapp-worker
+    container_name: scholaragent-chat-worker
     restart: unless-stopped
     stop_grace_period: 40s
+    mem_limit: 512m
+    cpus: "1.0"
     env_file:
       - path: .env.local
         required: false
@@ -143,13 +148,47 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql://scholaragent_runtime:${PG_RUNTIME_PASSWORD:-runtime}@postgres:5432/${POSTGRES_DB:-scholaragent}}
       DATABASE_SERVICE_URL: ${DATABASE_SERVICE_URL:-postgresql://scholaragent_migrator:${PG_MIGRATOR_PASSWORD:-migrator}@postgres:5432/${POSTGRES_DB:-scholaragent}}
       PG_SSLMODE: ${PG_SSLMODE:-disable}
-      PG_POOL_MAX: "10"
+      PG_POOL_MAX: "5"
       PG_POOL_MIN: "1"
       REDIS_URL: redis://redis:6379
-      REDIS_USERNAME: sa_worker
-      REDIS_PASSWORD: ${REDIS_WORKER_PASSWORD:?set REDIS_WORKER_PASSWORD in .env}
+      REDIS_USERNAME: sa_chat_worker
+      REDIS_PASSWORD: ${REDIS_CHAT_WORKER_PASSWORD:?set REDIS_CHAT_WORKER_PASSWORD in .env}
       WORKER_SHUTDOWN_TIMEOUT_MS: "25000"
       WHATSAPP_JOB_TIMEOUT_MS: "90000"
+      WHATSAPP_QUEUE_CONCURRENCY: "5"
+
+  doc-worker:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.worker
+    command: ["node", "--import", "tsx", "scripts/doc_worker.ts"]
+    container_name: scholaragent-doc-worker
+    restart: unless-stopped
+    stop_grace_period: 40s
+    mem_limit: 1536m
+    cpus: "1.5"
+    env_file:
+      - path: .env.local
+        required: false
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:-postgresql://scholaragent_runtime:${PG_RUNTIME_PASSWORD:-runtime}@postgres:5432/${POSTGRES_DB:-scholaragent}}
+      DATABASE_SERVICE_URL: ${DATABASE_SERVICE_URL:-postgresql://scholaragent_migrator:${PG_MIGRATOR_PASSWORD:-migrator}@postgres:5432/${POSTGRES_DB:-scholaragent}}
+      PG_SSLMODE: ${PG_SSLMODE:-disable}
+      PG_POOL_MAX: "4"
+      PG_POOL_MIN: "1"
+      REDIS_URL: redis://redis:6379
+      REDIS_USERNAME: sa_doc_worker
+      REDIS_PASSWORD: ${REDIS_DOC_WORKER_PASSWORD:?set REDIS_DOC_WORKER_PASSWORD in .env}
+      WORKER_SHUTDOWN_TIMEOUT_MS: "25000"
+      DOCUMENT_JOB_TIMEOUT_MS: "300000"
+      DOCUMENT_QUEUE_CONCURRENCY: "2"
 
 volumes:
   # Resolves to scholaragent_scholaragent-pgdata under the default project name,

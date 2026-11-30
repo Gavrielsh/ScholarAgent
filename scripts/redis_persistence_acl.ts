@@ -5,9 +5,9 @@
  *
  * Needs compose Redis with docker/redis.conf + docker/redis-entrypoint.sh
  * (AOF everysec, named volume, ACL). Docker commands are limited to
- * scholaragent-redis. Stop `npm run worker:whatsapp` first —
- * consume checks start their own Workers on the real queue names (ACL is
- * prefix-scoped to those names).
+ * scholaragent-redis. Stop `npm run worker:chat` and `npm run worker:doc`
+ * first — consume checks start their own Workers on the real queue names
+ * (ACL is prefix-scoped to those names).
  *
  * Command lists below are the empirically confirmed grants (BullMQ 5.78
  * Queue.add / Worker + ioredis 5.11). Keep them in lockstep with the comment
@@ -83,7 +83,7 @@ const SA_WEB_COMMANDS = [
   "info",
 ] as const;
 
-/** Extra sa_worker grants on top of SA_WEB_COMMANDS. */
+/** Extra consume grants shared by sa_chat_worker and sa_doc_worker. */
 const SA_WORKER_EXTRA = [
   "rename",
   "lpop",
@@ -404,10 +404,12 @@ async function main(): Promise<void> {
   assertComposeRedisTarget();
   const adminPassword = requiredEnv("REDIS_ADMIN_PASSWORD");
   const webPassword = requiredEnv("REDIS_WEB_PASSWORD");
-  const workerPassword = requiredEnv("REDIS_WORKER_PASSWORD");
+  const chatPassword = requiredEnv("REDIS_CHAT_WORKER_PASSWORD");
+  const docPassword = requiredEnv("REDIS_DOC_WORKER_PASSWORD");
 
   const webBull = bullConnection("sa_web", webPassword);
-  const workerBull = bullConnection("sa_worker", workerPassword);
+  const chatBull = bullConnection("sa_chat_worker", chatPassword);
+  const docBull = bullConnection("sa_doc_worker", docPassword);
 
   await waitForRedis(adminPassword);
 
@@ -429,8 +431,12 @@ async function main(): Promise<void> {
   console.log(chalk.bold("\nPersistence config"));
   const admin = new Redis({ ...authOptions("sa_admin", adminPassword), maxRetriesPerRequest: 1 });
   const web = new Redis({ ...authOptions("sa_web", webPassword), maxRetriesPerRequest: 1 });
-  const worker = new Redis({
-    ...authOptions("sa_worker", workerPassword),
+  const chat = new Redis({
+    ...authOptions("sa_chat_worker", chatPassword),
+    maxRetriesPerRequest: 1,
+  });
+  const doc = new Redis({
+    ...authOptions("sa_doc_worker", docPassword),
     maxRetriesPerRequest: 1,
   });
 
@@ -453,8 +459,13 @@ async function main(): Promise<void> {
     await check("ACL command lists match the entrypoint snapshot", async () => {
       const list = (await admin.acl("LIST")) as string[];
       const webBlob = aclCommandBlob(list, "sa_web");
-      const workerBlob = aclCommandBlob(list, "sa_worker");
+      const chatBlob = aclCommandBlob(list, "sa_chat_worker");
+      const docBlob = aclCommandBlob(list, "sa_doc_worker");
       const defaultBlob = aclCommandBlob(list, "default");
+      assert(
+        !list.some((entry) => entry.startsWith("user sa_worker ")),
+        "sa_worker must be removed; chat and document are separate users"
+      );
       assert(
         defaultBlob.includes(" on ") && !defaultBlob.includes("nopass"),
         `default must be password-protected for AOF replay, not nopass/off: ${defaultBlob}`
@@ -462,9 +473,14 @@ async function main(): Promise<void> {
       assertCommandsPresent(webBlob, SA_WEB_COMMANDS, "sa_web");
       assertCommandsAbsent(webBlob, FORBIDDEN_COMMANDS, "sa_web");
       assertCommandsAbsent(webBlob, ["bzpopmin", "rename"], "sa_web");
-      assertCommandsPresent(workerBlob, SA_WEB_COMMANDS, "sa_worker");
-      assertCommandsPresent(workerBlob, SA_WORKER_EXTRA, "sa_worker");
-      assertCommandsAbsent(workerBlob, FORBIDDEN_COMMANDS, "sa_worker");
+      for (const [username, blob] of [
+        ["sa_chat_worker", chatBlob],
+        ["sa_doc_worker", docBlob],
+      ] as const) {
+        assertCommandsPresent(blob, SA_WEB_COMMANDS, username);
+        assertCommandsPresent(blob, SA_WORKER_EXTRA, username);
+        assertCommandsAbsent(blob, FORBIDDEN_COMMANDS, username);
+      }
       assert(webBlob.includes("~wa:idempotency:*"), "sa_web missing idempotency key pattern");
       assert(webBlob.includes("~bull:whatsapp-incoming:*"), "sa_web missing chat queue pattern");
       assert(
@@ -472,6 +488,19 @@ async function main(): Promise<void> {
         "sa_web must not have memory-summarization keys"
       );
       assert(!webBlob.includes("admin:"), "sa_web must not have admin: keys");
+      assert(chatBlob.includes("~bull:whatsapp-incoming:*"), "chat user missing chat queue");
+      assert(chatBlob.includes("~bull:memory-summarization:*"), "chat user missing memory queue");
+      assert(chatBlob.includes("~bull:document-ingestion:*"), "chat user missing document queue");
+      assert(chatBlob.includes("~admin:l0session:*"), "chat user missing admin session keys");
+      assert(chatBlob.includes("~admin:analytics:*"), "chat user missing analytics keys");
+      assert(chatBlob.includes("~sa:worker:lease:chat"), "chat user missing its lease key");
+      assert(!chatBlob.includes("~sa:worker:lease:doc"), "chat user must not hold the doc lease key");
+      assert(docBlob.includes("~bull:document-ingestion:*"), "doc user missing document queue");
+      assert(docBlob.includes("~sa:worker:lease:doc"), "doc user missing its lease key");
+      assert(!docBlob.includes("whatsapp-incoming"), "doc user must not see the chat queue");
+      assert(!docBlob.includes("memory-summarization"), "doc user must not see the memory queue");
+      assert(!docBlob.includes("admin:"), "doc user must not see admin keys");
+      assert(!docBlob.includes("sa:worker:lease:chat"), "doc user must not hold the chat lease");
     });
 
     console.log(chalk.bold("\nAuthentication"));
@@ -595,34 +624,76 @@ async function main(): Promise<void> {
       }
     });
 
-    await check("sa_worker is denied FLUSHALL / KEYS / CONFIG and wa:idempotency:*", async () => {
-      await expectNoperm(() => worker.flushall(), "worker FLUSHALL");
-      await expectNoperm(() => worker.keys("*"), "worker KEYS");
-      await expectNoperm(() => worker.config("GET", "dir"), "worker CONFIG GET");
-      await expectNoperm(() => worker.get("wa:idempotency:aclprobe"), "worker GET idempotency");
+    await check("sa_chat_worker is denied FLUSHALL / KEYS / CONFIG and wa:idempotency:*", async () => {
+      await expectNoperm(() => chat.flushall(), "chat FLUSHALL");
+      await expectNoperm(() => chat.keys("*"), "chat KEYS");
+      await expectNoperm(() => chat.config("GET", "dir"), "chat CONFIG GET");
+      await expectNoperm(() => chat.get("wa:idempotency:aclprobe"), "chat GET idempotency");
     });
 
-    await check("sa_worker can SET/GET admin session keys", async () => {
+    await check("sa_chat_worker can SET/GET admin session keys", async () => {
       const key = `admin:l0session:aclprobe_${randomUUID()}`;
-      await worker.set(key, "1", "EX", 30);
-      const value = await worker.get(key);
+      await chat.set(key, "1", "EX", 30);
+      const value = await chat.get(key);
       assert(value === "1", `GET returned ${value}`);
-      await worker.del(key);
+      await chat.del(key);
     });
 
-    await check("sa_worker consumes all three queues end to end", async () => {
-      for (const name of [
-        WHATSAPP_INCOMING_QUEUE_NAME,
-        DOCUMENT_INGESTION_QUEUE_NAME,
-        MEMORY_SUMMARIZATION_QUEUE_NAME,
-      ]) {
-        await consumeOne(workerBull, name);
+    await check("sa_chat_worker consumes chat and memory and can enqueue a document job", async () => {
+      await consumeOne(chatBull, WHATSAPP_INCOMING_QUEUE_NAME);
+      await consumeOne(chatBull, MEMORY_SUMMARIZATION_QUEUE_NAME);
+      const queue = new Queue(DOCUMENT_INGESTION_QUEUE_NAME, { connection: chatBull });
+      try {
+        const job = await queue.add(
+          "acl-probe",
+          { probe: true },
+          { jobId: `aclprobe_${randomUUID()}`, delay: DELAY_MS }
+        );
+        assert(job.id, "no job id on document enqueue");
+        await job.remove();
+      } finally {
+        await queue.close();
+      }
+    });
+
+    await check("lease keys are writable only by the matching role", async () => {
+      await chat.set("sa:worker:lease:chat", "probe", "PX", 5_000);
+      await chat.del("sa:worker:lease:chat");
+      await expectNoperm(
+        () => chat.set("sa:worker:lease:doc", "probe", "PX", 5_000),
+        "chat SET doc lease"
+      );
+      await doc.set("sa:worker:lease:doc", "probe", "PX", 5_000);
+      await doc.del("sa:worker:lease:doc");
+      await expectNoperm(
+        () => doc.set("sa:worker:lease:chat", "probe", "PX", 5_000),
+        "doc SET chat lease"
+      );
+    });
+
+    await check("sa_doc_worker consumes only the document queue", async () => {
+      await consumeOne(docBull, DOCUMENT_INGESTION_QUEUE_NAME);
+      await expectNoperm(() => doc.flushall(), "doc FLUSHALL");
+      await expectNoperm(() => doc.keys("*"), "doc KEYS");
+      await expectNoperm(() => doc.config("GET", "dir"), "doc CONFIG GET");
+      await expectNoperm(() => doc.get("wa:idempotency:aclprobe"), "doc GET idempotency");
+      await expectNoperm(() => doc.get("admin:l0session:aclprobe"), "doc GET admin");
+      await expectNoperm(() => doc.get("bull:whatsapp-incoming:id"), "doc GET chat meta");
+      const chatQueue = new Queue(WHATSAPP_INCOMING_QUEUE_NAME, { connection: docBull });
+      try {
+        await expectNoperm(
+          () => chatQueue.add("acl-probe", { probe: true }, { jobId: `aclprobe_${randomUUID()}` }),
+          "doc Queue.add chat"
+        );
+      } finally {
+        await chatQueue.close();
       }
     });
   } finally {
     await admin.quit().catch(() => admin.disconnect());
     await web.quit().catch(() => web.disconnect());
-    await worker.quit().catch(() => worker.disconnect());
+    await chat.quit().catch(() => chat.disconnect());
+    await doc.quit().catch(() => doc.disconnect());
   }
 
   console.log(chalk.bold("\nRestart survival"));
