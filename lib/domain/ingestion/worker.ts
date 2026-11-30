@@ -20,6 +20,7 @@ import {
   LOCK_GRACE_MS,
   maxAttempts,
   runWithDeadline,
+  UploadJobTerminalError,
   UserNotifiedFailureError,
 } from "@/lib/core/queue";
 import { parsePositiveInt } from "@/lib/core/env";
@@ -37,6 +38,11 @@ import {
   runInboxJob,
   type InboxJobRef,
 } from "@/lib/domain/whatsapp/inbox";
+import {
+  listUploadJobsToEnqueue,
+  purgeUploadJobs,
+  reclaimStaleUploadJobs,
+} from "@/lib/domain/ingestion/uploadJob";
 
 // -------------------------------------------------------------------------
 // Queue
@@ -51,11 +57,22 @@ const DEFAULT_JOB_ATTEMPTS = 3;
 /** Wider than the chat queue's 2s: the usual cause of a retry here is provider throttling. */
 const DEFAULT_BACKOFF_MS = 5_000;
 
-let ingestionQueue: Queue<InboxJobRef> | null = null;
+export interface HttpUploadJobRef {
+  source: "http";
+  uploadJobId: string;
+}
 
-function getDocumentIngestionQueue(): Queue<InboxJobRef> {
+export type DocumentQueueJob = InboxJobRef | HttpUploadJobRef;
+
+export function isHttpUploadJob(data: DocumentQueueJob): data is HttpUploadJobRef {
+  return "source" in data && data.source === "http" && typeof data.uploadJobId === "string";
+}
+
+let ingestionQueue: Queue<DocumentQueueJob> | null = null;
+
+function getDocumentIngestionQueue(): Queue<DocumentQueueJob> {
   if (!ingestionQueue) {
-    ingestionQueue = new Queue<InboxJobRef>(DOCUMENT_INGESTION_QUEUE_NAME, {
+    ingestionQueue = new Queue<DocumentQueueJob>(DOCUMENT_INGESTION_QUEUE_NAME, {
       connection: getQueueConnection(),
       defaultJobOptions: {
         attempts: parsePositiveInt(
@@ -98,6 +115,71 @@ export async function enqueueDocumentInboxJob(ref: InboxJobRef): Promise<string>
     jobId: documentIngestionJobId(ref.messageId),
   });
   return job.id ?? String(job.name);
+}
+
+export function uploadJobBullId(uploadJobId: string): string {
+  return `upl_${uploadJobId.replace(/:/g, "_")}`;
+}
+
+/**
+ * Thin wake-up for one HTTP upload. The file stays in upload_jobs.
+ * A job id that is already queued is returned as-is so the sweeper and the
+ * route can both try without creating a second copy.
+ */
+export async function enqueueHttpUploadJob(uploadJobId: string): Promise<string> {
+  const queue = getDocumentIngestionQueue();
+  const jobId = uploadJobBullId(uploadJobId);
+  const existing = await queue.getJob(jobId);
+  if (existing) return existing.id ?? jobId;
+  try {
+    const job = await queue.add(
+      "ingest-upload",
+      { source: "http", uploadJobId },
+      { jobId }
+    );
+    return job.id ?? jobId;
+  } catch (err) {
+    const raced = await queue.getJob(jobId);
+    if (raced) return raced.id ?? jobId;
+    throw err;
+  }
+}
+
+const UPLOAD_SWEEP_MIN_AGE_SECONDS = 10;
+
+/** Re-enqueue queued upload rows and rows whose processing lease expired. */
+export async function sweepUploadJobs(): Promise<number> {
+  const jobTimeoutMs = parsePositiveInt(process.env.DOCUMENT_JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS);
+  const leaseSeconds = Math.ceil((jobTimeoutMs + 60_000) / 1000);
+  const reclaimed = await reclaimStaleUploadJobs(leaseSeconds);
+  if (reclaimed.promoted > 0) {
+    logWarn(
+      "upload_jobs_promoted_failed",
+      "Upload jobs were marked failed because they used their attempt budget.",
+      { count: reclaimed.promoted }
+    );
+  }
+  const waiting = await listUploadJobsToEnqueue(UPLOAD_SWEEP_MIN_AGE_SECONDS);
+  const ids = [...new Set([...reclaimed.ids, ...waiting])];
+  let enqueued = 0;
+  for (const id of ids) {
+    try {
+      await enqueueHttpUploadJob(id);
+      enqueued += 1;
+    } catch (err) {
+      logError("upload_sweep_enqueue_failed", err, { jobId: id });
+    }
+  }
+  if (enqueued > 0) {
+    logInfo("upload_sweep_reenqueued", "Re-enqueued upload jobs that were not on a live worker.", {
+      count: enqueued,
+    });
+  }
+  return enqueued;
+}
+
+export async function purgeExpiredUploadJobs(): Promise<number> {
+  return purgeUploadJobs();
 }
 
 export async function enqueueDocumentIngestion(
@@ -146,7 +228,23 @@ const DEFAULT_RATE_LIMIT_DURATION_MS = 60_000;
  */
 const DEFAULT_JOB_TIMEOUT_MS = 300_000;
 
-export function createDocumentIngestionWorker(): Worker<InboxJobRef> {
+function documentJobLogFields(data: DocumentQueueJob | undefined): {
+  messageId: string | null;
+  senderId: string | null;
+  uploadJobId: string | null;
+} {
+  if (!data) return { messageId: null, senderId: null, uploadJobId: null };
+  if (isHttpUploadJob(data)) {
+    return { messageId: null, senderId: null, uploadJobId: data.uploadJobId };
+  }
+  return {
+    messageId: data.messageId,
+    senderId: redactPhone(data.senderId),
+    uploadJobId: null,
+  };
+}
+
+export function createDocumentIngestionWorker(): Worker<DocumentQueueJob> {
   const concurrency = parsePositiveInt(
     process.env.DOCUMENT_QUEUE_CONCURRENCY,
     DEFAULT_CONCURRENCY
@@ -164,13 +262,22 @@ export function createDocumentIngestionWorker(): Worker<InboxJobRef> {
     DEFAULT_JOB_TIMEOUT_MS
   );
 
-  const worker = new Worker<InboxJobRef>(
+  const worker = new Worker<DocumentQueueJob>(
     DOCUMENT_INGESTION_QUEUE_NAME,
     async (job) => {
-      const ref = job.data;
       const attempt = currentAttempt(job);
       const attempts = maxAttempts(job);
 
+      if (isHttpUploadJob(job.data)) {
+        const uploadJobId = job.data.uploadJobId;
+        await runWithDeadline(job.id ?? uploadJobId, jobTimeoutMs, async (signal) => {
+          const { processHttpUpload } = await import("@/lib/domain/ingestion/httpUpload");
+          await processHttpUpload(uploadJobId, { attempt, maxAttempts: attempts, signal });
+        });
+        return;
+      }
+
+      const ref = job.data;
       await runWithDeadline(job.id ?? "<unknown>", jobTimeoutMs, async (signal) => {
         await runInboxJob(ref, attempt, attempts, async (claim) => {
           const event = documentEventFromInbox(ref, claim.payload);
@@ -205,16 +312,17 @@ export function createDocumentIngestionWorker(): Worker<InboxJobRef> {
   );
 
   worker.on("completed", (job) => {
+    const fields = documentJobLogFields(job.data);
     logInfo("document_queue_job_completed", "Document ingestion job finished.", {
       jobId: job.id,
-      messageId: job.data.messageId,
-      senderId: redactPhone(job.data.senderId),
+      ...fields,
       attempt: currentAttempt(job),
     });
   });
 
   worker.on("failed", (job, err) => {
     const timedOut = err instanceof JobTimeoutError;
+    const fields = documentJobLogFields(job?.data);
 
     // Terminal failures stay in BullMQ's `failed` set (bounded by `removeOnFail`
     // on the queue) for inspection and manual `job.retry()`. Not removed here:
@@ -223,11 +331,11 @@ export function createDocumentIngestionWorker(): Worker<InboxJobRef> {
     // ACKed, and it erased the only record of why a document never landed.
     logError("document_queue_job_failed", err, {
       jobId: job?.id ?? null,
-      messageId: job?.data.messageId ?? null,
-      senderId: job ? redactPhone(job.data.senderId) : null,
+      ...fields,
       attemptsMade: job?.attemptsMade ?? null,
-      // True when the admin already received the failure notice.
+      // True when the admin already received the WhatsApp failure notice.
       userNotified: err instanceof UserNotifiedFailureError,
+      uploadTerminal: err instanceof UploadJobTerminalError,
       timedOut,
       aborted: !timedOut && isAbortError(err),
     });

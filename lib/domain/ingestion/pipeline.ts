@@ -566,6 +566,13 @@ export interface UploadDocumentInput {
   /** Override chunking parameters per document type (optional). */
   chunkOptions?: ChunkOptions;
   source?: string;
+  /** Caller-supplied corpus id. HTTP upload uses the upload job id. */
+  documentId?: string;
+  /**
+   * Idempotency key. A second attempt that already committed this value is
+   * reported as already ingested instead of inserting another document.
+   */
+  externalMessageId?: string | null;
   /**
    * Cancellation from the caller — the HTTP request's own signal, so a client
    * that disconnects stops the embedding run instead of letting it finish and
@@ -610,7 +617,7 @@ export async function ingestDocument(input: UploadDocumentInput): Promise<Upload
     throw new Error("Corpus writes require L0 or L1.");
   }
 
-  const documentId = randomUUID();
+  const documentId = input.documentId ?? randomUUID();
   const sanitized = redactPii(input.text);
 
   // Small-to-big: children are embedded and searched, parents are what the LLM
@@ -663,7 +670,7 @@ export async function ingestDocument(input: UploadDocumentInput): Promise<Upload
     sizeBytes,
     sha256: null,
     externalMediaId: null,
-    externalMessageId: null,
+    externalMessageId: input.externalMessageId ?? null,
     uploadedByUserId: input.uploadedByUserId,
     uploadedByPhone: null,
     classificationLevel: input.classificationLevel,
