@@ -79,6 +79,14 @@ export function chunkWhatsAppText(text: string, limit = WHATSAPP_TEXT_CHAR_LIMIT
 export const UNAUTHORIZED_NUMBER_MESSAGE =
   "המספר אינו מזוהה במערכת. יש לפנות לאחד האחראים כדי להסדיר את הגישה.";
 
+/**
+ * Sent once when a reply cannot be finished. Also the single apology for a
+ * partial answer whose later chunks died. Owned here so the outbox and the
+ * chat handler cannot drift.
+ */
+export const FALLBACK_ERROR_MESSAGE =
+  "מצטערים, אירעה תקלה בעיבוד ההודעה. אפשר לנסות שוב בעוד רגע.";
+
 // -------------------------------------------------------------------------
 // Sending
 // -------------------------------------------------------------------------

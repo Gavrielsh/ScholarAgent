@@ -3,8 +3,10 @@ import { WHATSAPP_TEXT_CHAR_LIMIT } from "@/lib/domain/whatsapp/client";
 
 import {
   STUCK_NOTICE_TEXT,
+  apologyKeyForAssistant,
   chunksToSend,
   deliverOutbound,
+  interpretSentUpdate,
   logStuckNoticesPending,
   planOutboxChunks,
   resetStuckNoticeLogForTests,
@@ -162,5 +164,21 @@ describe("stuck notice log", () => {
     expect(payload.meta).toEqual({ count: 2, ids: ["wamid.fixture-a", "wamid.fixture-b"] });
     expect(lines[0]).not.toContain(STUCK_NOTICE_TEXT);
     expect(lines[0]).not.toMatch(/\+\d{10,15}/);
+  });
+});
+
+describe("sent update and apology key", () => {
+  it("treats a zero-row sent update as finished, in flight, or dead", () => {
+    expect(interpretSentUpdate(1, null)).toBe("continue");
+    expect(interpretSentUpdate(0, "sent")).toBe("continue");
+    expect(interpretSentUpdate(0, "sending")).toBe("in_flight");
+    expect(interpretSentUpdate(0, null)).toBe("in_flight");
+    expect(interpretSentUpdate(0, "dead")).toBe("dead");
+  });
+
+  it("builds one apology key for an assistant group and none for an apology", () => {
+    expect(apologyKeyForAssistant("wamid.fixture:assistant")).toBe("wamid.fixture:apology");
+    expect(apologyKeyForAssistant("wamid.fixture:apology")).toBeNull();
+    expect(apologyKeyForAssistant("wamid.fixture:doc-failure")).toBeNull();
   });
 });

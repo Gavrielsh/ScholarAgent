@@ -41,6 +41,8 @@ import {
   UNAUTHORIZED_NUMBER_MESSAGE,
   WhatsAppMediaError,
 } from "@/lib/domain/whatsapp/client";
+import { dispatchOutbound, whatsAppOutboxEnabled } from "@/lib/domain/whatsapp/dispatch";
+import type { DeliveryResult, OutboxKind } from "@/lib/domain/whatsapp/outbox";
 import type { ParsedInboundDocumentEvent } from "@/lib/domain/whatsapp/types";
 
 // -------------------------------------------------------------------------
@@ -769,6 +771,7 @@ export async function extractTextFromUpload(
 // -------------------------------------------------------------------------
 
 // ── Replies ────────────────────────────────────────────────────────────────
+const DOCUMENT_RECEIPT_MESSAGE = "המסמך התקבל ונכנס לתור עיבוד.";
 const SUCCESS_MESSAGE = "המסמך עובד בהצלחה וזמין במערכת.";
 const FAILURE_MESSAGE = "עיבוד המסמך נכשל. אפשר לנסות לשלוח אותו שוב בעוד מספר דקות.";
 // Identical wording to lib/domain/whatsapp/webhook.ts: an unregistered
@@ -834,8 +837,27 @@ class DocumentIngestionUserError extends Error {
   }
 }
 
-async function reply(to: string, body: string, signal: AbortSignal | null): Promise<void> {
-  await sendWhatsAppTextMessage({ to, body, signal });
+async function deliverDoc(
+  event: ParsedInboundDocumentEvent,
+  kind: OutboxKind,
+  body: string,
+  ctx: DocumentIngestionContext,
+  signal: AbortSignal | null
+): Promise<DeliveryResult> {
+  const messageId = event.messageId;
+  if (!messageId || !whatsAppOutboxEnabled()) {
+    await sendWhatsAppTextMessage({ to: event.senderId, body, signal });
+    return "sent";
+  }
+  return dispatchOutbound({
+    key: `${messageId}:${kind}`,
+    senderId: event.senderId,
+    kind,
+    body,
+    inboxMessageId: messageId,
+    finalAttempt: ctx.attempt >= ctx.maxAttempts,
+    signal,
+  });
 }
 
 /**
@@ -906,20 +928,28 @@ async function embedChunksInBatches(
  * Postgres round trip. The route ACKs 200 unconditionally; the decision to
  * accept or refuse the document is made on this side of the queue.
  *
- * Returns null when the sender was already answered and processing must stop.
+ * A refusal carries the delivery result. An unknown number is told
+ * `unauthorized` and never receives the queued receipt. A registered sender
+ * who may not upload is told `doc-denied`, also with no receipt.
  */
 async function authorizeSender(
   event: ParsedInboundDocumentEvent,
   ctx: DocumentIngestionContext
-): Promise<UserContext | null> {
+): Promise<{ ok: true; user: UserContext } | { ok: false; delivery: DeliveryResult }> {
   // A UserRegistryDbError propagates on purpose: Postgres being unreachable is
   // transient, so BullMQ should retry silently rather than tell an admin they
   // lack permission they actually have.
   const user = await lookupUserByPhone(event.senderId);
 
   if (!user) {
-    await reply(event.senderId, UNAUTHORIZED_NUMBER_MESSAGE, ctx.signal);
-    return null;
+    const delivery = await deliverDoc(
+      event,
+      "unauthorized",
+      UNAUTHORIZED_NUMBER_MESSAGE,
+      ctx,
+      ctx.signal
+    );
+    return { ok: false, delivery };
   }
 
   if (!isElevatedRole(user.permissionLevel)) {
@@ -933,11 +963,17 @@ async function authorizeSender(
         filename: event.filename,
       }
     );
-    await reply(event.senderId, PERMISSION_DENIED_MESSAGE, ctx.signal);
-    return null;
+    const delivery = await deliverDoc(
+      event,
+      "doc-denied",
+      PERMISSION_DENIED_MESSAGE,
+      ctx,
+      ctx.signal
+    );
+    return { ok: false, delivery };
   }
 
-  return user;
+  return { ok: true, user };
 }
 
 /** Download → parse → redact → chunk. Throws `DocumentIngestionUserError` on bad input. */
@@ -1020,10 +1056,15 @@ async function extractChunks(
 async function handleDocumentIngestion(
   event: ParsedInboundDocumentEvent,
   ctx: DocumentIngestionContext
-): Promise<void> {
+): Promise<DeliveryResult> {
   // ── STEP 1: identity + RBAC ───────────────────────────────────────────────
-  const user = await authorizeSender(event, ctx);
-  if (!user) return;
+  const auth = await authorizeSender(event, ctx);
+  if (!auth.ok) return auth.delivery;
+  const user = auth.user;
+
+  // The queued receipt is a progress note. It does not finish the inbox row.
+  // A retry resumes the same key, so a receipt that already went out is not sent twice.
+  await deliverDoc(event, "doc-receipt", DOCUMENT_RECEIPT_MESSAGE, ctx, ctx.signal);
 
   const classificationLevel = resolveClassificationLevel(event.caption, user.permissionLevel);
 
@@ -1102,7 +1143,7 @@ async function handleDocumentIngestion(
   });
 
   // ── STEP 5: close the loop ────────────────────────────────────────────────
-  await reply(event.senderId, SUCCESS_MESSAGE, ctx.signal);
+  return deliverDoc(event, "doc-success", SUCCESS_MESSAGE, ctx, ctx.signal);
 }
 
 /**
@@ -1119,7 +1160,7 @@ async function handleIngestionFailure(
   err: unknown,
   event: ParsedInboundDocumentEvent,
   ctx: DocumentIngestionContext
-): Promise<void> {
+): Promise<DeliveryResult> {
   if (err instanceof TerminalNotifyError) {
     throw err;
   }
@@ -1133,8 +1174,7 @@ async function handleIngestionFailure(
       filename: event.filename,
       mimeType: event.mimeType,
     });
-    await notify(event, err.reply, ctx);
-    return;
+    return notify(event, err.reply, ctx, "doc-failure");
   }
 
   // The document row is keyed on the Meta message id (migration 001), so a
@@ -1146,8 +1186,7 @@ async function handleIngestionFailure(
       messageId,
       attempt: ctx.attempt,
     });
-    await notify(event, SUCCESS_MESSAGE, ctx);
-    return;
+    return notify(event, SUCCESS_MESSAGE, ctx, "doc-success");
   }
 
   const isFinalAttempt = ctx.attempt >= ctx.maxAttempts;
@@ -1170,12 +1209,16 @@ async function handleIngestionFailure(
     throw err;
   }
 
-  await notify(event, FAILURE_MESSAGE, ctx);
-
-  // The admin has been told; end the retry loop but keep the failure on record.
-  // UserNotifiedFailureError is unrecoverable, so BullMQ files the job under
-  // `failed` rather than reporting a document that never landed as `completed`.
-  throw new UserNotifiedFailureError(err);
+  const told = await notify(event, FAILURE_MESSAGE, ctx, "doc-failure");
+  if (told === "sent") {
+    // The admin has been told; end the retry loop but keep the failure on record.
+    // UserNotifiedFailureError is unrecoverable, so BullMQ files the job under
+    // `failed` rather than reporting a document that never landed as `completed`.
+    throw new UserNotifiedFailureError(err);
+  }
+  // in_flight stays processing with no BullMQ retry. dead must not be recorded
+  // as user_notified: the failure text did not go out.
+  return told;
 }
 
 /**
@@ -1189,10 +1232,11 @@ async function handleIngestionFailure(
 async function notify(
   event: ParsedInboundDocumentEvent,
   body: string,
-  ctx: DocumentIngestionContext
-): Promise<void> {
+  ctx: DocumentIngestionContext,
+  kind: OutboxKind
+): Promise<DeliveryResult> {
   try {
-    await sendWhatsAppTextMessage({ to: event.senderId, body, signal: null });
+    return await deliverDoc(event, kind, body, ctx, null);
   } catch (sendErr) {
     logError("document_ingestion_notice_failed", sendErr, {
       senderId: redactPhone(event.senderId),
@@ -1213,10 +1257,10 @@ async function notify(
 export async function processDocumentIngestion(
   event: ParsedInboundDocumentEvent,
   ctx: DocumentIngestionContext
-): Promise<void> {
+): Promise<DeliveryResult> {
   try {
-    await handleDocumentIngestion(event, ctx);
+    return await handleDocumentIngestion(event, ctx);
   } catch (err) {
-    await handleIngestionFailure(err, event, ctx);
+    return await handleIngestionFailure(err, event, ctx);
   }
 }

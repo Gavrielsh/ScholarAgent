@@ -1,11 +1,10 @@
 /**
- * Live outbox checks. Postgres only. Does not call Graph and does not switch
- * any production send path.
+ * Live outbox checks. Postgres only. The send callback stands in for Graph,
+ * so a crash window can be counted without a network call.
  *
  *   npm run test:outbox
  *
- * Requires a database that has migrations 001–007 applied. The send callback
- * stands in for Graph so a crash window can be counted without a network call.
+ * Requires a database that has migrations 001–007 applied.
  */
 
 import { randomUUID } from "node:crypto";
@@ -14,7 +13,9 @@ import chalk from "chalk";
 import dotenv from "dotenv";
 
 import { closePool, query, withSenderTransaction, withServiceClient } from "@/lib/core/db";
-import { WHATSAPP_TEXT_CHAR_LIMIT } from "@/lib/domain/whatsapp/client";
+import { FALLBACK_ERROR_MESSAGE, WHATSAPP_TEXT_CHAR_LIMIT } from "@/lib/domain/whatsapp/client";
+import { interactiveMenuBody, parseInteractiveMenu } from "@/lib/domain/whatsapp/interactiveMenus";
+import { sweepOutbound } from "@/lib/domain/whatsapp/sweep";
 import {
   STUCK_NOTICE_TEXT,
   claimStuckNotices,
@@ -72,7 +73,7 @@ async function expectDenied(fn: () => Promise<unknown>): Promise<void> {
   throw new Error("expected permission denial, but the statement succeeded");
 }
 
-async function expectThrow(fn: () => Promise<void>, needle: string): Promise<void> {
+async function expectThrow(fn: () => Promise<unknown>, needle: string): Promise<void> {
   try {
     await fn();
   } catch (err) {
@@ -277,7 +278,7 @@ async function main(): Promise<void> {
             kind: "assistant",
             inboxMessageId: deadId,
             send: async (chunk) => {
-              second.push(chunk.sequence);
+              if (chunk.idempotencyKey.startsWith(`${deadBase}:`)) second.push(chunk.sequence);
               throw new Error("graph-down");
             },
           }),
@@ -310,6 +311,178 @@ async function main(): Promise<void> {
         !notices.some((notice) => notice.messageId === deadId),
         "outbox_dead was treated as a stuck notice"
       );
+
+      const apology = await chunkStates(`${deadId}:apology`);
+      assert(apology.length === 1, `apology rows ${apology.length}`);
+      await expectThrow(
+        () =>
+          deliverOutbound({
+            key: deadBase,
+            senderId: SENDER,
+            body,
+            kind: "assistant",
+            inboxMessageId: deadId,
+            send: async () => {
+              throw new Error("graph-down");
+            },
+          }),
+        "graph-down"
+      );
+      const apologyAgain = await chunkStates(`${deadId}:apology`);
+      assert(apologyAgain.length === 1, `apology was inserted again (${apologyAgain.length})`);
+    });
+
+    await check("a partial answer sends one apology and no stuck notice", async () => {
+      const id = `${PREFIX}-partial`;
+      const base = `${id}:assistant`;
+      await withSenderTransaction(SENDER, (client) =>
+        client.query(
+          `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+           VALUES ($1, $2, 'chat', '{"messageBody":"fixture"}'::jsonb)`,
+          [id, SENDER]
+        )
+      );
+      await withSenderTransaction(SENDER, (client) =>
+        client.query(
+          `UPDATE whatsapp_inbox
+              SET status = 'processing', claimed_at = now(), attempts = 1
+            WHERE message_id = $1`,
+          [id]
+        )
+      );
+      const body = "b".repeat(WHATSAPP_TEXT_CHAR_LIMIT + 5);
+      let apologies = 0;
+      const send = async (chunk: { sequence: number; body: string }): Promise<void> => {
+        if (chunk.body === FALLBACK_ERROR_MESSAGE) {
+          apologies += 1;
+          return;
+        }
+        if (chunk.sequence > 1) throw new Error("graph-down");
+      };
+      await expectThrow(
+        () =>
+          deliverOutbound({
+            key: base,
+            senderId: SENDER,
+            body,
+            kind: "assistant",
+            inboxMessageId: id,
+            send,
+          }),
+        "graph-down"
+      );
+      await withServiceClient((client) =>
+        client.query(`UPDATE whatsapp_outbox SET attempts = 4 WHERE idempotency_key = $1`, [
+          `${base}:2`,
+        ])
+      );
+      const result = await deliverOutbound({
+        key: base,
+        senderId: SENDER,
+        body,
+        kind: "assistant",
+        inboxMessageId: id,
+        send,
+      });
+      assert(result === "dead", `partial result ${result}`);
+      assert(apologies === 1, `apologies ${apologies}`);
+      const again = await deliverOutbound({
+        key: base,
+        senderId: SENDER,
+        body,
+        kind: "assistant",
+        inboxMessageId: id,
+        send,
+      });
+      assert(again === "dead", `repeat result ${again}`);
+      assert(apologies === 1, `apology was sent again (${apologies})`);
+      const chunks = await chunkStates(base);
+      assert(chunks[0]?.status === "sent", `chunk 1 is ${chunks[0]?.status}`);
+      assert(chunks[1]?.status === "dead", `chunk 2 is ${chunks[1]?.status}`);
+      const apology = await chunkStates(`${id}:apology`);
+      assert(
+        apology.length === 1 && apology[0]?.status === "sent" && apology[0]?.body == null,
+        "partial answer did not leave one sent apology"
+      );
+      const notices = await claimStuckNotices(100000);
+      assert(
+        !notices.some((notice) => notice.messageId === id),
+        "a partial answer was listed for the stuck notice"
+      );
+    });
+
+    await check("a zero-row sent update does not send again or fail the inbox", async () => {
+      const id = `${PREFIX}-zero`;
+      const key = `${id}:assistant`;
+      await withSenderTransaction(SENDER, (client) =>
+        client.query(
+          `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+           VALUES ($1, $2, 'chat', '{"messageBody":"fixture"}'::jsonb)`,
+          [id, SENDER]
+        )
+      );
+      await withSenderTransaction(SENDER, (client) =>
+        client.query(
+          `UPDATE whatsapp_inbox
+              SET status = 'processing', claimed_at = now(), attempts = 1
+            WHERE message_id = $1`,
+          [id]
+        )
+      );
+      let calls = 0;
+      let release = (): void => undefined;
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered = (): void => undefined;
+      const claimed = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const first = deliverOutbound({
+        key,
+        senderId: SENDER,
+        body: "zero-row-fixture",
+        kind: "assistant",
+        inboxMessageId: id,
+        send: async () => {
+          calls += 1;
+          entered();
+          await hold;
+        },
+      });
+      try {
+        await Promise.race([
+          claimed,
+          wait(5_000).then(() => {
+            throw new Error("zero-row caller did not reach the mock");
+          }),
+        ]);
+        await withServiceClient((client) =>
+          client.query(
+            `UPDATE whatsapp_outbox SET status = 'sent' WHERE idempotency_key = $1 AND status = 'sending'`,
+            [`${key}:1`]
+          )
+        );
+      } finally {
+        release();
+      }
+      const result = await first;
+      assert(result === "sent", `zero-row result ${result}`);
+      assert(calls === 1, `zero-row mock ran ${calls} times`);
+      const rows = await chunkStates(key);
+      assert(
+        rows.length === 1 && rows[0]?.status === "sent",
+        "zero-row update did not leave one sent row"
+      );
+      const inbox = await withServiceClient(async (client) => {
+        const found = await client.query<{ status: string; last_error: string | null }>(
+          `SELECT status, last_error FROM whatsapp_inbox WHERE message_id = $1`,
+          [id]
+        );
+        return found.rows[0];
+      });
+      assert(inbox?.status === "processing", `inbox status is ${inbox?.status}`);
+      assert(inbox?.last_error == null, `inbox last_error is ${inbox?.last_error}`);
     });
 
     await check("the stuck notice is staged as the sender and is not sent", async () => {
@@ -450,6 +623,180 @@ async function main(): Promise<void> {
         rows.length === 1 && rows[0]?.status === "sent" && rows[0]?.body == null,
         "takeover did not leave one sent row"
       );
+    });
+
+    await check("the sweeper resumes an interactive menu and does not send it twice", async () => {
+      const id = `${PREFIX}-menu`;
+      const key = `${id}:interactive`;
+      await withSenderTransaction(SENDER, (client) =>
+        client.query(
+          `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+           VALUES ($1, $2, 'chat', '{"messageBody":"fixture"}'::jsonb)`,
+          [id, SENDER]
+        )
+      );
+      await withSenderTransaction(SENDER, (client) =>
+        client.query(
+          `UPDATE whatsapp_inbox
+              SET status = 'processing', claimed_at = now(), attempts = 1
+            WHERE message_id = $1`,
+          [id]
+        )
+      );
+      await expectThrow(
+        () =>
+          deliverOutbound({
+            key,
+            senderId: SENDER,
+            body: interactiveMenuBody({ menu: "l0_history" }),
+            kind: "interactive",
+            inboxMessageId: id,
+            send: async () => {
+              throw new Error("graph-down");
+            },
+          }),
+        "graph-down"
+      );
+      await withServiceClient((client) =>
+        client.query(
+          `UPDATE whatsapp_outbox SET created_at = now() - interval '1 minute' WHERE base_key = $1`,
+          [key]
+        )
+      );
+      let menus = 0;
+      const send = async (kind: string, _to: string, body: string): Promise<void> => {
+        if (kind !== "interactive") throw new Error("unexpected-kind");
+        const menu = parseInteractiveMenu(body);
+        assert(menu.menu === "l0_history", "interactive resume was not the history menu");
+        menus += 1;
+      };
+      await sweepOutbound({ senderId: SENDER, send });
+      assert(menus === 1, `interactive resumes ${menus}`);
+      const settled = await withServiceClient(async (client) => {
+        const found = await client.query<{ status: string }>(
+          `SELECT status FROM whatsapp_inbox WHERE message_id = $1`,
+          [id]
+        );
+        return found.rows[0]?.status;
+      });
+      assert(settled === "done", `interactive inbox is ${settled}`);
+      await sweepOutbound({ senderId: SENDER, send });
+      assert(menus === 1, `interactive resume sent again (${menus})`);
+    });
+
+    await check("the sweeper sends the stuck notice once", async () => {
+      const id = `${PREFIX}-stuck-send`;
+      await withSenderTransaction(SENDER, (client) =>
+        client.query(
+          `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+           VALUES ($1, $2, 'chat', '{"stub":true}'::jsonb)`,
+          [id, SENDER]
+        )
+      );
+      await withServiceClient((client) =>
+        client.query(
+          `UPDATE whatsapp_inbox SET status = 'dead', last_error = 'stuck_timeout' WHERE message_id = $1`,
+          [id]
+        )
+      );
+      let notices = 0;
+      const send = async (kind: string, _to: string, body: string): Promise<void> => {
+        if (kind !== "stuck") throw new Error("unexpected-kind");
+        assert(body === STUCK_NOTICE_TEXT, "stuck notice text drifted");
+        notices += 1;
+      };
+      await sweepOutbound({ senderId: SENDER, send });
+      assert(notices === 1, `stuck sends ${notices}`);
+      const row = await chunkStates(`${id}:stuck`);
+      assert(row.length === 1 && row[0]?.status === "sent", "stuck notice was not sent");
+      await sweepOutbound({ senderId: SENDER, send });
+      assert(notices === 1, `stuck notice was sent again (${notices})`);
+    });
+
+    await check("a sent receipt does not finish the inbox and the flag skips resume", async () => {
+      const id = `${PREFIX}-receipt`;
+      const key = `${id}:doc-receipt`;
+      await withSenderTransaction(SENDER, (client) =>
+        client.query(
+          `INSERT INTO whatsapp_inbox (message_id, sender_id, kind, payload)
+           VALUES ($1, $2, 'document', '{"filename":"fixture.txt"}'::jsonb)`,
+          [id, SENDER]
+        )
+      );
+      await withSenderTransaction(SENDER, (client) =>
+        client.query(
+          `UPDATE whatsapp_inbox
+              SET status = 'processing', claimed_at = now(), attempts = 1
+            WHERE message_id = $1`,
+          [id]
+        )
+      );
+      await expectThrow(
+        () =>
+          deliverOutbound({
+            key,
+            senderId: SENDER,
+            body: "receipt-fixture",
+            kind: "doc-receipt",
+            inboxMessageId: id,
+            send: async () => {
+              throw new Error("graph-down");
+            },
+          }),
+        "graph-down"
+      );
+      await withServiceClient((client) =>
+        client.query(
+          `UPDATE whatsapp_outbox SET created_at = now() - interval '1 minute' WHERE base_key = $1`,
+          [key]
+        )
+      );
+      await sweepOutbound({
+        senderId: SENDER,
+        send: async (kind) => {
+          if (kind !== "doc-receipt") throw new Error("unexpected-kind");
+        },
+      });
+      const after = await withServiceClient(async (client) => {
+        const found = await client.query<{ status: string }>(
+          `SELECT status FROM whatsapp_inbox WHERE message_id = $1`,
+          [id]
+        );
+        return found.rows[0]?.status;
+      });
+      assert(after === "processing", `receipt inbox is ${after}`);
+
+      const held = `${PREFIX}-held`;
+      await deliverOutbound({
+        key: `${held}:assistant`,
+        senderId: SENDER,
+        body: "held-fixture",
+        kind: "assistant",
+        send: async () => {
+          throw new Error("graph-down");
+        },
+      }).catch(() => undefined);
+      await withServiceClient((client) =>
+        client.query(
+          `UPDATE whatsapp_outbox SET created_at = now() - interval '1 minute' WHERE base_key = $1`,
+          [`${held}:assistant`]
+        )
+      );
+      const previous = process.env.WHATSAPP_OUTBOX_ENABLED;
+      process.env.WHATSAPP_OUTBOX_ENABLED = "false";
+      try {
+        await sweepOutbound({
+          senderId: SENDER,
+          send: async () => {
+            throw new Error("flag-off-sent");
+          },
+        });
+      } finally {
+        if (previous === undefined) delete process.env.WHATSAPP_OUTBOX_ENABLED;
+        else process.env.WHATSAPP_OUTBOX_ENABLED = previous;
+      }
+      const heldRows = await chunkStates(`${held}:assistant`);
+      assert(heldRows[0]?.status === "pending", `flag-off resume left ${heldRows[0]?.status}`);
     });
 
     await check("the outbox path made no network call", async () => {

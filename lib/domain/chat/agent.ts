@@ -44,10 +44,22 @@ import {
   setAdminSession,
   type AdminSession,
 } from "@/lib/domain/chat/session/adminSession";
+import { formatWhatsAppMarkdown } from "@/lib/domain/whatsapp/client";
+import { deliverInteractiveMenu } from "@/lib/domain/whatsapp/dispatch";
 import {
-  formatWhatsAppMarkdown,
-  sendWhatsAppInteractiveButtons,
-} from "@/lib/domain/whatsapp/client";
+  ADMIN_ACTION_ADD_USER,
+  ADMIN_ACTION_DELETE_USER,
+  ADMIN_ACTION_LIST_USERS,
+  L0_BUTTON_DAILY,
+  L0_BUTTON_SPECIFIC,
+} from "@/lib/domain/whatsapp/interactiveMenus";
+import type { DeliveryResult } from "@/lib/domain/whatsapp/outbox";
+
+export {
+  ADMIN_ACTION_ADD_USER,
+  ADMIN_ACTION_DELETE_USER,
+  ADMIN_ACTION_LIST_USERS,
+};
 import type { ChatMessage } from "@/lib/domain/chat/state";
 import { runBaselineRagCore, type BaselineRagCoreResult } from "@/lib/domain/chat/rag";
 import {
@@ -288,9 +300,6 @@ export async function resolveAdminAnalyticsFollowUp(input: {
 // Chat history handlers
 // -------------------------------------------------------------------------
 
-const L0_BUTTON_DAILY = "l0_daily_summary";
-const L0_BUTTON_SPECIFIC = "l0_specific_user";
-
 const STAFF_ONLY_SUMMARY_PROMPT =
   "סכם את אינטראקציות היום עם משתמשי L2 ו-L3 במשפט אחד בלבד — פסקה אחת קצרה בעברית, ללא רשימות.";
 const FULL_SCOPE_SUMMARY_PROMPT =
@@ -398,17 +407,14 @@ export async function runL1DailyStaffSummary(
   return summarizeStaffDay(formatted, requesterPermissionLevel, signal);
 }
 
-async function sendL0HistoryMenu(to: string, signal?: AbortSignal | null): Promise<void> {
+async function sendL0HistoryMenu(
+  to: string,
+  messageId: string | null,
+  finalAttempt: boolean,
+  signal?: AbortSignal | null
+): Promise<DeliveryResult> {
   await setAdminSession(to, "awaiting_menu_choice");
-  await sendWhatsAppInteractiveButtons({
-    to,
-    bodyText: "בחר סוג דוח היסטוריית שיחות:\n1. סיכום יומי\n2. משתמש ספציפי",
-    buttons: [
-      { id: L0_BUTTON_DAILY, title: "סיכום יומי" },
-      { id: L0_BUTTON_SPECIFIC, title: "משתמש ספציפי" },
-    ],
-    signal,
-  });
+  return deliverInteractiveMenu(to, { menu: "l0_history" }, { messageId, finalAttempt, signal });
 }
 
 async function fulfillDailySummary(
@@ -451,9 +457,11 @@ export async function resolveL0AdminFlow(input: {
   isChatHistoryIntent: boolean;
   requesterPermissionLevel: PermissionLevel;
   signal?: AbortSignal | null;
+  messageId?: string | null;
+  finalAttempt?: boolean;
 }): Promise<
   | { type: "text"; answer: string }
-  | { type: "interactive_sent" }
+  | { type: "interactive_sent"; delivery: DeliveryResult }
   | { type: "prompt_sent"; promptText: string }
 > {
   // Defense-in-depth: requesterPermissionLevel is resolved server-side from the DB
@@ -517,8 +525,13 @@ export async function resolveL0AdminFlow(input: {
 
   if (inHistoryMenu && session) {
     if (input.isChatHistoryIntent) {
-      await sendL0HistoryMenu(input.adminPhone, input.signal);
-      return { type: "interactive_sent" };
+      const delivery = await sendL0HistoryMenu(
+        input.adminPhone,
+        input.messageId ?? null,
+        input.finalAttempt ?? false,
+        input.signal
+      );
+      return { type: "interactive_sent", delivery };
     }
     if ((await recordInvalidAttempt(input.adminPhone, session)) >= MAX_INVALID_ATTEMPTS) {
       return { type: "text", answer: SESSION_ABANDONED_MESSAGE };
@@ -527,8 +540,13 @@ export async function resolveL0AdminFlow(input: {
   }
 
   if (input.isChatHistoryIntent) {
-    await sendL0HistoryMenu(input.adminPhone, input.signal);
-    return { type: "interactive_sent" };
+    const delivery = await sendL0HistoryMenu(
+      input.adminPhone,
+      input.messageId ?? null,
+      input.finalAttempt ?? false,
+      input.signal
+    );
+    return { type: "interactive_sent", delivery };
   }
 
   return { type: "text", answer: "" };
@@ -537,10 +555,6 @@ export async function resolveL0AdminFlow(input: {
 // -------------------------------------------------------------------------
 // User management handlers
 // -------------------------------------------------------------------------
-
-export const ADMIN_ACTION_ADD_USER = "admin_action_add_user";
-export const ADMIN_ACTION_DELETE_USER = "admin_action_delete_user";
-export const ADMIN_ACTION_LIST_USERS = "admin_action_list_users";
 
 export const ADD_USER_PROMPT =
   "אנא כתוב את המשתמש בפורמט הבא:\nשם משתמש, מספר טלפון, רמת הרשאה";
@@ -581,7 +595,7 @@ export type UserManagementMenuChoice = "add" | "delete" | "list" | "cancel";
 
 export type UserManagementFlowResult =
   | { type: "text"; answer: string }
-  | { type: "interactive_sent" }
+  | { type: "interactive_sent"; delivery: DeliveryResult }
   | { type: "prompt_sent"; promptText: string };
 
 export interface ParsedAddUserInput {
@@ -866,28 +880,16 @@ async function clearSessionAndReply(
 async function sendUserManagementMenu(
   to: string,
   userLevel: PermissionLevel,
+  messageId: string | null,
+  finalAttempt: boolean,
   signal?: AbortSignal | null
-): Promise<void> {
-  // Buttons and the numbered body text are built together so a client that
-  // cannot render reply-buttons is offered exactly the same options.
-  const buttons = [
-    { id: ADMIN_ACTION_ADD_USER, title: "הוסף משתמש" },
-    { id: ADMIN_ACTION_DELETE_USER, title: "מחק משתמש" },
-  ];
-  const bodyLines = ["בחר את הפעולה שברצונך לבצע:", "1. הוסף משתמש", "2. מחק משתמש"];
-
-  if (isAdminRole(userLevel)) {
-    buttons.push({ id: ADMIN_ACTION_LIST_USERS, title: "טבלת משתמשים" });
-    bodyLines.push("3. טבלת משתמשים");
-  }
-
+): Promise<DeliveryResult> {
   await setAdminSession(to, "AWAITING_USER_MANAGEMENT_CHOICE");
-  await sendWhatsAppInteractiveButtons({
+  return deliverInteractiveMenu(
     to,
-    bodyText: bodyLines.join("\n"),
-    buttons,
-    signal,
-  });
+    { menu: "user_admin", level: userLevel },
+    { messageId, finalAttempt, signal }
+  );
 }
 
 function formatUserTable(
@@ -1031,6 +1033,8 @@ export async function resolveUserManagementFlow(input: {
   buttonId?: string;
   requesterPermissionLevel: PermissionLevel;
   signal?: AbortSignal | null;
+  messageId?: string | null;
+  finalAttempt?: boolean;
 }): Promise<UserManagementFlowResult> {
   if (!isElevatedRole(input.requesterPermissionLevel)) {
     logError(
@@ -1081,12 +1085,14 @@ export async function resolveUserManagementFlow(input: {
       );
     }
     if (matchesUserManagementHeuristic(input.query)) {
-      await sendUserManagementMenu(
+      const delivery = await sendUserManagementMenu(
         input.adminPhone,
         input.requesterPermissionLevel,
+        input.messageId ?? null,
+        input.finalAttempt ?? false,
         input.signal
       );
-      return { type: "interactive_sent" };
+      return { type: "interactive_sent", delivery };
     }
     return failInvalid(input.adminPhone, session, USER_MANAGEMENT_MENU_RETRY);
   }
@@ -1111,12 +1117,14 @@ export async function resolveUserManagementFlow(input: {
     );
   }
 
-  await sendUserManagementMenu(
+  const delivery = await sendUserManagementMenu(
     input.adminPhone,
     input.requesterPermissionLevel,
+    input.messageId ?? null,
+    input.finalAttempt ?? false,
     input.signal
   );
-  return { type: "interactive_sent" };
+  return { type: "interactive_sent", delivery };
 }
 
 // -------------------------------------------------------------------------
@@ -1130,6 +1138,8 @@ export interface BaselineProcessResult {
   answer: string;
   ragMetrics: BaselineRagCoreResult | null;
   intent: BaselineIntent;
+  /** Set when the handler already delivered an interactive menu. */
+  delivery?: DeliveryResult;
 }
 
 export interface BaselineProcessInput {
@@ -1153,6 +1163,9 @@ export interface BaselineProcessInput {
   buttonId?: string;
   /** Job deadline / shutdown cancellation, forwarded to every LLM call. */
   signal?: AbortSignal | null;
+  /** Inbound message id. Menus without one send directly. */
+  messageId?: string | null;
+  finalAttempt?: boolean;
 }
 
 const EMPTY_DLS = { score: 0, totalChunks: 0, unauthorizedChunks: 0, passed: true } as const;
@@ -1188,6 +1201,8 @@ export async function processBaselineQuery(
     buttonId,
     senderPhone,
     signal,
+    messageId = null,
+    finalAttempt = false,
   } = input;
 
   // Defence in depth. The processor is the designated safety gate, but this
@@ -1245,9 +1260,17 @@ export async function processBaselineQuery(
       buttonId,
       requesterPermissionLevel: userContext.permissionLevel,
       signal,
+      messageId,
+      finalAttempt,
     });
     if (managed.type === "interactive_sent") {
-      return { kind: "interactive_sent", answer: "", ragMetrics: null, intent: "CHAT_HISTORY" };
+      return {
+        kind: "interactive_sent",
+        answer: "",
+        ragMetrics: null,
+        intent: "CHAT_HISTORY",
+        delivery: managed.delivery,
+      };
     }
     if (managed.type === "prompt_sent") {
       return {
@@ -1296,10 +1319,12 @@ export async function processBaselineQuery(
       // the top of resolveL0AdminFlow.
       requesterPermissionLevel: userContext.permissionLevel,
       signal,
+      messageId,
+      finalAttempt,
     });
 
     if (l0.type === "interactive_sent") {
-      return { kind: "interactive_sent", answer: "", ragMetrics: null, intent };
+      return { kind: "interactive_sent", answer: "", ragMetrics: null, intent, delivery: l0.delivery };
     }
     if (l0.type === "prompt_sent") {
       return { kind: "already_sent_prompt", answer: l0.promptText, ragMetrics: null, intent };
