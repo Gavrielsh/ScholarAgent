@@ -37,7 +37,11 @@ import { isUniqueViolation } from "@/lib/core/db";
 import { isAbortError, isHttpTimeoutError } from "@/lib/core/http/fetchWithTimeout";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { TerminalNotifyError, UserNotifiedFailureError } from "@/lib/core/queue";
-import { sendWhatsAppTextMessage, UNAUTHORIZED_NUMBER_MESSAGE } from "@/lib/domain/whatsapp/client";
+import {
+  FALLBACK_ERROR_MESSAGE,
+  sendWhatsAppTextMessage,
+  UNAUTHORIZED_NUMBER_MESSAGE,
+} from "@/lib/domain/whatsapp/client";
 
 // -------------------------------------------------------------------------
 // Payload parsing
@@ -207,9 +211,6 @@ export function parseInboundDelivery(payload: WhatsAppWebhookPayload): InboundDe
 // -------------------------------------------------------------------------
 // Message processing
 // -------------------------------------------------------------------------
-
-const FALLBACK_ERROR_MESSAGE =
-  "מצטערים, אירעה תקלה בעיבוד ההודעה. אפשר לנסות שוב בעוד רגע.";
 
 /**
  * Per-attempt execution context supplied by the BullMQ worker.

@@ -31,7 +31,11 @@ import type { PoolClient } from "pg";
 
 import { query, withSenderTransaction } from "@/lib/core/db";
 import { logInfo, logWarn } from "@/lib/core/logger";
-import { chunkWhatsAppText, formatWhatsAppMarkdown } from "@/lib/domain/whatsapp/client";
+import {
+  chunkWhatsAppText,
+  FALLBACK_ERROR_MESSAGE,
+  formatWhatsAppMarkdown,
+} from "@/lib/domain/whatsapp/client";
 
 export const STUCK_NOTICE_TEXT =
   "לא הצלחנו לטפל בהודעה שלך. אם זה דחוף, נסו לשלוח אותה שוב בעוד כמה דקות.";
@@ -131,6 +135,31 @@ export class OutboxDeadError extends Error {
   }
 }
 
+/** What a caller should do with the inbox row after `deliverOutbound`. */
+export type DeliveryResult = "sent" | "in_flight" | "dead";
+
+/**
+ * A `sent` UPDATE that matches zero rows is not a failure. The chunk was
+ * finished by the owner (`sent`), taken over (`sending`), or retired (`dead`).
+ * `continue` means this chunk is done and later chunks may still be claimed.
+ */
+export function interpretSentUpdate(
+  rowCount: number,
+  status: string | null
+): "continue" | "in_flight" | "dead" {
+  if (rowCount > 0 || status === "sent") return "continue";
+  if (status === "dead") return "dead";
+  return "in_flight";
+}
+
+/** `{messageId}:assistant` → `{messageId}:apology`. Any other key has none. */
+export function apologyKeyForAssistant(baseKey: string): string | null {
+  const suffix = ":assistant";
+  if (!baseKey.endsWith(suffix)) return null;
+  const messageId = baseKey.slice(0, -suffix.length);
+  return messageId.length > 0 ? `${messageId}:apology` : null;
+}
+
 export function planOutboxChunks(baseKey: string, body: string, kind: OutboxKind): OutboxChunkPlan[] {
   const parts =
     kind === "interactive" ? [body] : chunkWhatsAppText(formatWhatsAppMarkdown(body));
@@ -216,7 +245,7 @@ function asRow(row: OutboxRow): OutboxRow {
  * Existing rows for the key are resumed; the body argument is ignored then,
  * so a retry cannot mint a second copy of an earlier chunk.
  */
-export async function deliverOutbound(input: DeliverOutboundInput): Promise<void> {
+export async function deliverOutbound(input: DeliverOutboundInput): Promise<DeliveryResult> {
   const plan = planOutboxChunks(input.key, input.body, input.kind);
   try {
     await withSenderTransaction(input.senderId, async (client) => {
@@ -248,7 +277,7 @@ export async function deliverOutbound(input: DeliverOutboundInput): Promise<void
     throw err;
   }
 
-  await sendPendingChunks(input);
+  return sendPendingChunks(input);
 }
 
 async function loadGroup(senderId: string, baseKey: string): Promise<OutboxRow[]> {
@@ -341,10 +370,67 @@ async function retireGroup(senderId: string, baseKey: string, failed: OutboxRow)
   });
 }
 
-async function sendPendingChunks(input: DeliverOutboundInput): Promise<void> {
-  const rows = await loadGroup(input.senderId, input.key);
-  const wanted = new Set(chunksToSend(rows));
+/**
+ * One apology for a dead assistant reply. A different key, so it is not a
+ * second copy of the answer, and its own death does not stage another one.
+ * Insert is ON CONFLICT DO NOTHING; a retry resumes the same row.
+ */
+async function sendApologyOnce(input: DeliverOutboundInput): Promise<void> {
+  if (input.kind !== "assistant") return;
+  const key = apologyKeyForAssistant(input.key);
+  if (!key) return;
+  await deliverOutbound({
+    key,
+    senderId: input.senderId,
+    body: FALLBACK_ERROR_MESSAGE,
+    kind: "apology",
+    inboxMessageId: input.inboxMessageId ?? null,
+    finalAttempt: input.finalAttempt,
+    signal: input.signal,
+    send: input.send,
+  });
+}
 
+async function recordChunkSent(
+  senderId: string,
+  idempotencyKey: string
+): Promise<"continue" | "in_flight" | "dead"> {
+  const updated = await withSenderTransaction(senderId, (client) =>
+    client.query(
+      `UPDATE whatsapp_outbox
+          SET status = 'sent'
+        WHERE idempotency_key = $1 AND sender_id = $2 AND status = 'sending'`,
+      [idempotencyKey, senderId]
+    )
+  );
+  const rowCount = updated.rowCount ?? 0;
+  if (rowCount > 0) return "continue";
+  const current = await withSenderTransaction(senderId, async (client) => {
+    const result = await client.query<{ status: string }>(
+      `SELECT status FROM whatsapp_outbox
+        WHERE idempotency_key = $1 AND sender_id = $2`,
+      [idempotencyKey, senderId]
+    );
+    return result.rows[0]?.status ?? null;
+  });
+  return interpretSentUpdate(0, current);
+}
+
+async function finishDead(input: DeliverOutboundInput, failed: OutboxRow): Promise<"dead"> {
+  await retireGroup(input.senderId, input.key, failed);
+  await sendApologyOnce(input);
+  return "dead";
+}
+
+async function sendPendingChunks(input: DeliverOutboundInput): Promise<DeliveryResult> {
+  const rows = await loadGroup(input.senderId, input.key);
+  if (rows.length === 0 || rows.every((row) => row.status === "sent")) return "sent";
+  if (rows.some((row) => row.status === "dead")) {
+    await sendApologyOnce(input);
+    return "dead";
+  }
+
+  const wanted = new Set(chunksToSend(rows));
   for (const row of rows) {
     if (!wanted.has(row.sequence)) continue;
 
@@ -353,8 +439,7 @@ async function sendPendingChunks(input: DeliverOutboundInput): Promise<void> {
       throw new Error("outbox_lease_held");
     }
     if (claimed.status === "dead") {
-      await retireGroup(input.senderId, input.key, claimed);
-      throw new OutboxDeadError();
+      return finishDead(input, claimed);
     }
     if (claimed.body == null) {
       throw new Error("outbox_missing_body");
@@ -367,12 +452,11 @@ async function sendPendingChunks(input: DeliverOutboundInput): Promise<void> {
         idempotencyKey: claimed.idempotency_key,
       });
     } catch (err) {
+      if (claimed.attempts >= attemptBudget(claimed.kind)) {
+        return finishDead(input, claimed);
+      }
       try {
-        if (claimed.attempts >= attemptBudget(claimed.kind)) {
-          await retireGroup(input.senderId, input.key, claimed);
-        } else {
-          await query(`SELECT release_outbox_lease($1)`, [claimed.idempotency_key]);
-        }
+        await query(`SELECT release_outbox_lease($1)`, [claimed.idempotency_key]);
       } catch (releaseErr) {
         logWarn("outbox_release_failed", "Could not release an outbound chunk after a send failure.", {
           code: pgCode(releaseErr),
@@ -388,14 +472,9 @@ async function sendPendingChunks(input: DeliverOutboundInput): Promise<void> {
       });
     }
 
-    await withSenderTransaction(input.senderId, (client) =>
-      client.query(
-        `UPDATE whatsapp_outbox
-            SET status = 'sent'
-          WHERE idempotency_key = $1 AND sender_id = $2 AND status = 'sending'`,
-        [claimed.idempotency_key, input.senderId]
-      )
-    );
+    const marked = await recordChunkSent(input.senderId, claimed.idempotency_key);
+    if (marked === "dead") return finishDead(input, claimed);
+    if (marked === "in_flight") return "in_flight";
 
     if (input.afterChunkSent) {
       await input.afterChunkSent({
@@ -404,6 +483,8 @@ async function sendPendingChunks(input: DeliverOutboundInput): Promise<void> {
       });
     }
   }
+
+  return "sent";
 }
 
 /**
