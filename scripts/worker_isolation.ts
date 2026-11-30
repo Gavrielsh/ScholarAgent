@@ -219,9 +219,11 @@ async function main(): Promise<void> {
   console.log(chalk.bold("\nSingleton lease"));
   const leaseRedis = new Redis({
     ...bullConnection("sa_chat_worker", chatPassword),
+    lazyConnect: true,
     maxRetriesPerRequest: 1,
     enableOfflineQueue: false,
   });
+  await leaseRedis.connect();
   try {
     await check("a second acquire of the chat lease returns false", async () => {
       const first = new WorkerLease(asLeaseRedis(leaseRedis), workerLeaseKey("chat"), () => undefined);

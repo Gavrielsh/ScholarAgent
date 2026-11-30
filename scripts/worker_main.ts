@@ -76,16 +76,27 @@ function assertWhatsAppCredentials(): void {
   }
 }
 
-function leaseClient(): Redis {
+async function openLeaseClient(): Promise<Redis> {
   const { url, username, password } = resolveRedisConnection();
-  return new Redis(url, {
+  // Offline queue off so a dropped connection throws on the next refresh
+  // instead of waiting out the job deadline. Connect first: a command issued
+  // while the socket is still opening throws the same error.
+  const client = new Redis(url, {
     username,
     password,
+    lazyConnect: true,
     maxRetriesPerRequest: 1,
     enableOfflineQueue: false,
     connectTimeout: 5_000,
     retryStrategy: (times) => (times > 4 ? null : Math.min(times * 100, 500)),
   });
+  try {
+    await client.connect();
+  } catch (err) {
+    client.disconnect();
+    throw err;
+  }
+  return client;
 }
 
 function asLeaseRedis(client: Redis): LeaseRedis {
@@ -130,7 +141,7 @@ export async function startWorker(role: WorkerRole): Promise<void> {
   assertWhatsAppCredentials();
   applyRedisIdentity(role);
 
-  const redis = leaseClient();
+  const redis = await openLeaseClient();
   let lostLease = false;
   const lease = new WorkerLease(asLeaseRedis(redis), workerLeaseKey(role), (decision) => {
     if (shuttingDown) return;
