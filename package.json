@@ -19,6 +19,7 @@
     "test:rls": "node --env-file-if-exists=.env.local --import tsx scripts/rls_integration.ts",
     "test:redis": "node --env-file-if-exists=.env.local --import tsx scripts/redis_persistence_acl.ts",
     "test:inbox": "node --env-file-if-exists=.env.local --import tsx scripts/inbox_reliability.ts",
+    "test:outbox": "node --env-file-if-exists=.env.local --import tsx scripts/outbox_reliability.ts",
     "ingest": "node --env-file-if-exists=.env.local --import tsx scripts/ingest_directory.ts",
     "reconcile": "node --env-file-if-exists=.env.local --import tsx scripts/reconcile_documents.ts"
   },
