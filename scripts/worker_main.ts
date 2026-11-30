@@ -1,0 +1,334 @@
+/**
+ * Shared process for the chat role and the document role.
+ *
+ * Chat consumes whatsapp-incoming and memory-summarization, and it is the
+ * only sweeper. Document consumes document-ingestion and nothing else.
+ * Each role holds sa:worker:lease:<role>. A second process exits 1.
+ */
+
+import type { Worker } from "bullmq";
+import Redis from "ioredis";
+
+import { closePool } from "@/lib/core/db";
+import { parsePositiveInt } from "@/lib/core/env";
+import { logError, logInfo, logWarn } from "@/lib/core/logger";
+import { closeRedisClient, resolveRedisConnection } from "@/lib/core/redis";
+import {
+  WorkerLease,
+  workerLeaseKey,
+  type LeaseRedis,
+  type WorkerRole,
+} from "@/lib/core/workerLease";
+
+const SHUTDOWN_TIMEOUT_MS = parsePositiveInt(process.env.WORKER_SHUTDOWN_TIMEOUT_MS, 25_000);
+const INBOX_SWEEP_INTERVAL_MS = parsePositiveInt(process.env.INBOX_SWEEP_INTERVAL_MS, 5_000);
+const INBOX_PURGE_INTERVAL_MS = parsePositiveInt(process.env.INBOX_PURGE_INTERVAL_MS, 60 * 60 * 1000);
+const FORCE_EXIT_TIMEOUT_MS = SHUTDOWN_TIMEOUT_MS + 5_000;
+
+const ROLE_USER: Record<WorkerRole, string> = {
+  chat: "sa_chat_worker",
+  doc: "sa_doc_worker",
+};
+
+const ROLE_URL: Record<WorkerRole, string> = {
+  chat: "REDIS_CHAT_WORKER_URL",
+  doc: "REDIS_DOC_WORKER_URL",
+};
+
+function applyRedisIdentity(role: WorkerRole): void {
+  const username = ROLE_USER[role];
+  const configuredUser = process.env.REDIS_USERNAME?.trim();
+  if (configuredUser) {
+    if (configuredUser !== username) {
+      logError(
+        "worker_redis_user_mismatch",
+        new Error(`REDIS_USERNAME is ${configuredUser}; this process requires ${username}`)
+      );
+      process.exit(1);
+    }
+    if (!process.env.REDIS_PASSWORD?.trim()) {
+      logError("worker_redis_password_missing", new Error("REDIS_PASSWORD is unset"));
+      process.exit(1);
+    }
+    return;
+  }
+
+  const dedicated = process.env[ROLE_URL[role]]?.trim();
+  if (!dedicated) {
+    logError(
+      "worker_redis_url_missing",
+      new Error(`${ROLE_URL[role]} is unset and REDIS_USERNAME is unset`)
+    );
+    process.exit(1);
+  }
+  process.env.REDIS_URL = dedicated;
+  delete process.env.REDIS_USERNAME;
+  delete process.env.REDIS_PASSWORD;
+}
+
+function assertWhatsAppCredentials(): void {
+  if (!process.env.WHATSAPP_ACCESS_TOKEN?.trim() || !process.env.WHATSAPP_PHONE_NUMBER_ID?.trim()) {
+    logError(
+      "whatsapp_worker_missing_credentials",
+      new Error("WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID must be set")
+    );
+    process.exit(1);
+  }
+}
+
+function leaseClient(): Redis {
+  const { url, username, password } = resolveRedisConnection();
+  return new Redis(url, {
+    username,
+    password,
+    maxRetriesPerRequest: 1,
+    enableOfflineQueue: false,
+    connectTimeout: 5_000,
+    retryStrategy: (times) => (times > 4 ? null : Math.min(times * 100, 500)),
+  });
+}
+
+function asLeaseRedis(client: Redis): LeaseRedis {
+  return {
+    set: (key, value, expiryMode, ttlMs, nx) => client.set(key, value, expiryMode, ttlMs, nx),
+    eval: (script, numKeys, ...args) => client.eval(script, numKeys, ...args),
+  };
+}
+
+interface RunningWorker {
+  label: string;
+  worker: Worker;
+}
+
+let shuttingDown = false;
+
+async function withTimeout<T>(task: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not finish within ${ms}ms.`)), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([task, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function closeQuietly(label: string, close: () => Promise<void>): Promise<boolean> {
+  try {
+    await withTimeout(close(), SHUTDOWN_TIMEOUT_MS, label);
+    logInfo("whatsapp_worker_shutdown_step", `${label} closed.`);
+    return true;
+  } catch (err) {
+    logError("whatsapp_worker_shutdown_step_failed", err, { step: label });
+    return false;
+  }
+}
+
+export async function startWorker(role: WorkerRole): Promise<void> {
+  assertWhatsAppCredentials();
+  applyRedisIdentity(role);
+
+  const redis = leaseClient();
+  let lostLease = false;
+  const lease = new WorkerLease(asLeaseRedis(redis), workerLeaseKey(role), (decision) => {
+    if (shuttingDown) return;
+    lostLease = true;
+    logError("worker_lease_lost", new Error(`worker_lease_${decision.reason}`), { role });
+    process.exit(1);
+  });
+
+  const held = await lease.acquire();
+  if (!held) {
+    logError("worker_lease_held", new Error("worker_lease_held"), { role });
+    redis.disconnect();
+    process.exit(1);
+  }
+  lease.startRefreshing();
+
+  const running: RunningWorker[] = [];
+  const closeQueues: { label: string; close: () => Promise<void> }[] = [];
+  let sweepTimer: NodeJS.Timeout | null = null;
+  let purgeTimer: NodeJS.Timeout | null = null;
+
+  try {
+    if (role === "chat") {
+      const whatsapp = await import("@/lib/domain/whatsapp/worker");
+      const memory = await import("@/lib/domain/chat/session/memoryWorker");
+      const documents = await import("@/lib/domain/ingestion/worker");
+      const inbox = await import("@/lib/domain/whatsapp/inbox");
+      const outbox = await import("@/lib/domain/whatsapp/outbox");
+      const sweep = await import("@/lib/domain/whatsapp/sweep");
+
+      running.push(
+        { label: "bullmq_worker_chat", worker: whatsapp.createWhatsAppIncomingWorker() },
+        { label: "bullmq_worker_memory", worker: memory.createMemorySummarizationWorker() }
+      );
+      closeQueues.push(
+        { label: "bullmq_queue_chat", close: whatsapp.closeWhatsAppIncomingQueue },
+        { label: "bullmq_queue_documents", close: documents.closeDocumentIngestionQueue },
+        { label: "bullmq_queue_memory", close: memory.closeMemorySummarizationQueue }
+      );
+
+      let sweepInFlight = false;
+      let purgeInFlight = false;
+
+      const sweepInbox = async (): Promise<void> => {
+        if (sweepInFlight) return;
+        sweepInFlight = true;
+        try {
+          await sweep.sweepOutbound();
+        } catch (err) {
+          logError("outbox_sweep_failed", err);
+        }
+        try {
+          const rows = await inbox.reclaimStaleInbox();
+          let enqueued = 0;
+          for (const row of rows) {
+            try {
+              if (row.kind === "document") await documents.enqueueDocumentInboxJob(row);
+              else await whatsapp.enqueueWhatsAppInboxJob(row);
+              enqueued += 1;
+            } catch (err) {
+              logError("inbox_sweep_enqueue_failed", err, { messageId: row.messageId, kind: row.kind });
+            }
+          }
+          if (enqueued > 0) {
+            logInfo("inbox_sweep_reenqueued", "Re-enqueued inbox rows that were not on a live worker.", {
+              count: enqueued,
+            });
+          }
+        } catch (err) {
+          logError("inbox_sweep_failed", err);
+        } finally {
+          sweepInFlight = false;
+        }
+      };
+
+      const purgeInbox = async (): Promise<void> => {
+        if (purgeInFlight) return;
+        purgeInFlight = true;
+        try {
+          const removed = await inbox.purgeWhatsAppInbox();
+          if (removed > 0) {
+            logInfo("inbox_purge_completed", "Purged expired inbox metadata.", { removed });
+          }
+        } catch (err) {
+          logError("inbox_purge_failed", err);
+        }
+        try {
+          const removed = await outbox.purgeWhatsAppOutbox();
+          if (removed > 0) {
+            logInfo("outbox_purge_completed", "Purged expired outbox rows.", { removed });
+          }
+        } catch (err) {
+          logError("outbox_purge_failed", err);
+        } finally {
+          purgeInFlight = false;
+        }
+      };
+
+      sweepTimer = setInterval(() => {
+        void sweepInbox();
+      }, INBOX_SWEEP_INTERVAL_MS);
+      sweepTimer.unref?.();
+      purgeTimer = setInterval(() => {
+        void purgeInbox();
+      }, INBOX_PURGE_INTERVAL_MS);
+      purgeTimer.unref?.();
+      void sweepInbox();
+    } else {
+      const documents = await import("@/lib/domain/ingestion/worker");
+      running.push({
+        label: "bullmq_worker_documents",
+        worker: documents.createDocumentIngestionWorker(),
+      });
+      closeQueues.push({
+        label: "bullmq_queue_documents",
+        close: documents.closeDocumentIngestionQueue,
+      });
+    }
+  } catch (err) {
+    lease.stopRefreshing();
+    await lease.release();
+    redis.disconnect();
+    logError("worker_start_failed", err, { role });
+    process.exit(1);
+  }
+
+  logInfo("whatsapp_worker_started", "Queue consumer is running.", {
+    role,
+    queues: running.map((item) => item.worker.name),
+    pid: process.pid,
+    shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS,
+    inboxSweepIntervalMs: role === "chat" ? INBOX_SWEEP_INTERVAL_MS : 0,
+    inboxPurgeIntervalMs: role === "chat" ? INBOX_PURGE_INTERVAL_MS : 0,
+  });
+
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) {
+      logWarn("whatsapp_worker_shutdown_repeat", `Ignoring ${signal}; shutdown already running.`);
+      return;
+    }
+    shuttingDown = true;
+    lease.stopRefreshing();
+    if (sweepTimer) clearInterval(sweepTimer);
+    if (purgeTimer) clearInterval(purgeTimer);
+
+    logInfo("whatsapp_worker_shutdown", `Received ${signal}, draining.`, {
+      role,
+      timeoutMs: SHUTDOWN_TIMEOUT_MS,
+    });
+
+    const forceExit = setTimeout(() => {
+      logError(
+        "whatsapp_worker_shutdown_forced",
+        new Error(`Graceful shutdown exceeded ${FORCE_EXIT_TIMEOUT_MS}ms; forcing exit.`)
+      );
+      process.exit(1);
+    }, FORCE_EXIT_TIMEOUT_MS);
+    forceExit.unref?.();
+
+    const drainedFlags = await Promise.all(
+      running.map((item) => closeQuietly(item.label, () => item.worker.close()))
+    );
+    const drained = drainedFlags.every(Boolean);
+    if (!drained) {
+      logWarn(
+        "whatsapp_worker_drain_incomplete",
+        "Active jobs did not finish in time; they will be retried after their lock expires.",
+        { role, drained: drainedFlags }
+      );
+    }
+
+    await closeQuietly("worker_lease", () => lease.release());
+    const results = [];
+    for (const queue of closeQueues) {
+      results.push(await closeQuietly(queue.label, queue.close));
+    }
+    results.push(await closeQuietly("lease_redis", async () => {
+      redis.disconnect();
+    }));
+    results.push(await closeQuietly("redis", closeRedisClient));
+    results.push(await closeQuietly("postgres", closePool));
+
+    clearTimeout(forceExit);
+    const clean = drained && results.every(Boolean) && !lostLease;
+    logInfo("whatsapp_worker_shutdown_complete", "Shutdown finished.", { role, clean });
+    process.exit(clean ? 0 : 1);
+  };
+
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("uncaughtException", (err) => {
+    logError("whatsapp_worker_uncaught_exception", err, { role });
+    process.exitCode = 1;
+    void shutdown("uncaughtException");
+  });
+  process.on("unhandledRejection", (reason) => {
+    logError("whatsapp_worker_unhandled_rejection", reason, { role });
+    process.exitCode = 1;
+    void shutdown("unhandledRejection");
+  });
+}
