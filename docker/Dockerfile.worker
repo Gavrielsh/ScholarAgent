@@ -14,11 +14,11 @@ COPY --chown=node:node package.json package-lock.json tsconfig.json ./
 COPY --chown=node:node lib ./lib
 COPY --chown=node:node scripts ./scripts
 
-# Run unprivileged. This process downloads and parses PDF/DOCX files sent over
-# WhatsApp — untrusted input handed to complex parsers — so a parser exploit
-# should land in an unprivileged user, not in root inside the container. The
-# `node` user ships with the base image (uid 1000). It is set before CMD, so
-# node is still PID 1 and still receives SIGTERM directly (see below).
+# Run unprivileged. The document command downloads PDF/DOCX files sent over
+# WhatsApp and parses them in a short-lived child (`parseChild.mjs`). A parser
+# exploit should land in that child, as the unprivileged `node` user, not as
+# root. The `node` user ships with the base image (uid 1000). It is set before
+# CMD, so node is still PID 1 and still receives SIGTERM directly (see below).
 USER node
 
 # Exec `node` directly instead of `npm run`.

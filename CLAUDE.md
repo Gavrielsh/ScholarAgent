@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 318 tests across 28 suites, no DB or network needed
+npm test                # jest — 329 tests across 29 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -119,6 +119,12 @@ Two placements are deliberate and have bitten before:
   `scripts/chat_worker.ts` and `scripts/doc_worker.ts` (`scripts/worker_main.ts`).
   Chat also runs the memory worker and is the only sweeper. The duplicate-consumer
   lease is `lib/core/workerLease.ts`.
+- **PDF and DOCX parsing** runs in `lib/domain/ingestion/parseChild.mjs`, spawned
+  by `parseIsolate.ts` with an allow-listed environment, a 256 MB V8 heap, a 30s
+  timeout, and a 20 MB / 2,000,000 character cap. Text formats stay in the parent.
+  The child is killed on timeout. A heap abort, a corrupt file, a zip-budget
+  failure, and an output overrun are user errors and are not retried. Only a
+  failure to start the child is retried.
 
 Imports use the `@/` alias (`tsconfig.json` paths, mirrored in
 `jest.config.js` `moduleNameMapper`). Use it rather than deep relative paths.
@@ -316,7 +322,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **318 tests, 28 suites, all passing**, in roughly
+`npm test` is the baseline: **329 tests, 29 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -327,7 +333,8 @@ lib/core/             db.identifier, db.lexical, db.parentChunks (incl. reconcil
                       logger (redaction), http/readBodyWithLimit
 lib/security/         auth, crypto, guardrails
 lib/domain/chat/      agent, knowledgeGaps, rag, rerank, session/memoryWorker
-lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan), worker
+lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
+                      parseIsolate, worker
 lib/domain/whatsapp/  webhook, worker, inbox, outbox, dispatch, sweep
 scripts/              grade_qrels, data/golden_dataset
 ```

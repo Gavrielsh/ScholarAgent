@@ -13,6 +13,8 @@ import { extractUserContext, UnauthenticatedError } from "@/lib/security/extract
 import {
   assertMimeMatchesContent,
   DocumentLimitError,
+  DocumentParseError,
+  EXTRACTION_FAILED_MESSAGE,
   extractTextFromUpload,
   ingestDocument,
 } from "@/lib/domain/ingestion/pipeline";
@@ -150,8 +152,22 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
   let text: string;
   try {
-    text = await extractTextFromUpload(bytes, file.type);
+    text = await extractTextFromUpload(bytes, file.type, request.signal);
   } catch (err) {
+    if (request.signal.aborted || isAbortError(err)) {
+      return jsonError(408, "הבקשה בוטלה לפני שהסתיימה קליטת המסמך.");
+    }
+    if (err instanceof DocumentParseError && err.code === "mismatch") {
+      return jsonError(422, err.message);
+    }
+    if (err instanceof DocumentParseError && err.retryable) {
+      logError("upload_extraction_failed", err, {
+        userId: user.userId,
+        mimeType: file.type,
+        sizeBytes: file.size,
+      });
+      return jsonError(502, "טעינת המסמך נכשלה. אפשר לנסות שוב בעוד מספר דקות.");
+    }
     // A parser's own message can carry library internals, so it goes to the log
     // and the client gets a fixed explanation.
     logError("upload_extraction_failed", err, {
@@ -159,7 +175,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       mimeType: file.type,
       sizeBytes: file.size,
     });
-    return jsonError(422, "חילוץ הטקסט מהקובץ נכשל. ודאו שהקובץ תקין ולא מוגן בסיסמה.");
+    return jsonError(422, EXTRACTION_FAILED_MESSAGE);
   }
 
   if (!text.trim()) {
