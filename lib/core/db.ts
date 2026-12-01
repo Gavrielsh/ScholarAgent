@@ -206,6 +206,33 @@ export async function withServiceClient<T>(fn: (client: PoolClient) => Promise<T
 }
 
 /**
+ * Service-role retrieval transaction. `set_config(..., true)` only lasts for
+ * the current transaction, and `withServiceClient` does not open one, so a
+ * bypass dense query would otherwise ignore iterative scan (or warn and
+ * leave the setting unset). Commit on success, roll back on failure. The
+ * setting does not survive onto the pooled connection.
+ */
+async function withServiceRetrievalTransaction<T>(
+  fn: (client: PoolClient) => Promise<T>
+): Promise<T> {
+  return withServiceClient(async (client) => {
+    try {
+      await client.query("BEGIN");
+      const result = await fn(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackErr) {
+        logError("postgres_service_retrieval_rollback_error", rollbackErr);
+      }
+      throw err;
+    }
+  });
+}
+
+/**
  * The unprivileged role RLS policies are evaluated against.
  *
  * 004 FORCEs row-level security, but a superuser or a role holding BYPASSRLS
@@ -825,12 +852,59 @@ type LexicalLegResult =
   | { ok: true; rows: SimilarDocument[] }
   | { ok: false; error: string };
 
+/**
+ * Transaction-local HNSW iterative scan. Session `SET` is never used: a pooled
+ * connection must not carry this into the next borrower's query.
+ *
+ * `strict_order` keeps cosine order. `max_scan_tuples` and
+ * `scan_mem_multiplier` are the pgvector 0.8.7 defaults, written here so a
+ * server-wide change cannot widen the scan.
+ */
+export const HNSW_ITERATIVE_SCAN = "strict_order";
+export const HNSW_MAX_SCAN_TUPLES = "20000";
+export const HNSW_SCAN_MEM_MULTIPLIER = "1";
+export const ITERATIVE_SCAN_SET_SQL = "SELECT set_config($1, $2, true)";
+
+export const ITERATIVE_SCAN_SETTINGS: ReadonlyArray<{ name: string; value: string }> = [
+  { name: "hnsw.iterative_scan", value: HNSW_ITERATIVE_SCAN },
+  { name: "hnsw.max_scan_tuples", value: HNSW_MAX_SCAN_TUPLES },
+  { name: "hnsw.scan_mem_multiplier", value: HNSW_SCAN_MEM_MULTIPLIER },
+];
+
+/** SQLSTATE 42704: the installed pgvector has no such GUC (older than 0.8.0). */
+export function isMissingHnswGuc(err: unknown): boolean {
+  return typeof err === "object" && err !== null && "code" in err && (err as { code?: string }).code === "42704";
+}
+
+/**
+ * Must run inside an open transaction. `is_local = true` ends at COMMIT.
+ * A missing GUC fails the dense leg rather than returning the short list an
+ * unfiltered HNSW scan would leave after RLS or the model predicate.
+ */
+async function applyIterativeScan(client: PoolClient): Promise<void> {
+  try {
+    for (const setting of ITERATIVE_SCAN_SETTINGS) {
+      await client.query(ITERATIVE_SCAN_SET_SQL, [setting.name, setting.value]);
+    }
+  } catch (err) {
+    if (isMissingHnswGuc(err)) {
+      throw new Error(
+        "Dense retrieval requires pgvector >= 0.8.0 (hnsw.iterative_scan). " +
+          "The installed extension does not provide that setting, so the dense leg was refused " +
+          "rather than returning a short post-filtered list."
+      );
+    }
+    throw err;
+  }
+}
+
 async function runDenseLeg(
   client: PoolClient,
   vectorLiteral: string,
   embeddingIdentity: string,
   limit: number
 ): Promise<SimilarDocument[]> {
+  await applyIterativeScan(client);
   const res = await client.query<RetrievedRow>(DENSE_SQL, [
     vectorLiteral,
     limit,
@@ -1041,7 +1115,7 @@ export async function querySimilarDocumentsByStrategyBypassRls(
   const opts = normalizeQueryOptions(options);
   const vectorLiteral = toVectorLiteral(queryEmbedding);
   const identity = assertEmbeddingIdentity(embeddingIdentity);
-  return withServiceClient((client) =>
+  return withServiceRetrievalTransaction((client) =>
     executeRetrieval(client, queryText, vectorLiteral, identity, opts, strategy)
   );
 }
@@ -1082,7 +1156,8 @@ export async function querySimilarDocumentsBypassRls(
   const opts = normalizeQueryOptions(options);
   const vectorLiteral = toVectorLiteral(queryEmbedding);
   const identity = assertEmbeddingIdentity(embeddingIdentity);
-  return withServiceClient((client) =>
+  // Same transaction as the strategy bypass: hybrid also runs the dense leg.
+  return withServiceRetrievalTransaction((client) =>
     executeHybridRetrieval(client, queryText, vectorLiteral, identity, opts)
   );
 }

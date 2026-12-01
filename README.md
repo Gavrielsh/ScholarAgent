@@ -399,7 +399,7 @@ The credentials above match the `docker-compose.yml` defaults
 (`POSTGRES_USER=user`, `POSTGRES_PASSWORD=password`, `POSTGRES_DB=scholaragent`).
 
 **2 — Start infrastructure.** The default profile brings up Postgres
-(`pgvector/pgvector:pg16`) and Redis only; the app and the two worker
+(`pgvector/pgvector:0.8.7-pg16`) and Redis only; the app and the two worker
 containers sit behind the `full` profile. Chat and documents are one image
 and two commands.
 
@@ -422,7 +422,7 @@ already has 001–005, are written up in [`docs/applying_006.md`](docs/applying_
 **4 — Verify.** No database, Redis or network needed:
 
 ```sh
-npm test            # 380 tests, 33 suites (no database)
+npm test            # 383 tests, 34 suites (no database)
 npm run test:rls    # live Postgres multi-table RLS matrix, including whatsapp_inbox
 npm run test:inbox  # live inbox failure windows (needs Postgres and compose Redis)
 npm run test:outbox # live outbox resume, apology, and sweeper (needs migrated Postgres)

@@ -93,10 +93,10 @@ jobs:
 
     services:
       # pgvector, not plain postgres: migration 001 does CREATE EXTENSION vector
-      # and knowledge_base.embedding is vector(768). pg16 matches the image in
-      # docker-compose.yml.
+      # and knowledge_base.embedding is vector(768). 0.8.7 matches the pinned
+      # image in docker-compose.yml (hnsw.iterative_scan needs >= 0.8.0).
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:0.8.7-pg16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -188,6 +188,9 @@ jobs:
 
       - name: Embedding identity
         run: npm run test:embeddings
+
+      - name: Iterative HNSW scan
+        run: npm run test:iterative-scan
 
       - name: Multi-table RLS Integration
         run: npm run test:rls

@@ -10,7 +10,7 @@ services:
   # Postgres refuses to start against a data directory from another major.
   # Check with: docker run --rm -v scholaragent_scholaragent-pgdata:/v alpine cat /v/PG_VERSION
   postgres:
-    image: ${POSTGRES_IMAGE:-pgvector/pgvector:pg16}
+    image: ${POSTGRES_IMAGE:-pgvector/pgvector:0.8.7-pg16}
     container_name: scholaragent-pg
     restart: unless-stopped
     ports:
