@@ -99,6 +99,9 @@ async function check(name: string, fn: () => Promise<void>): Promise<void> {
     record(name, true);
   } catch (err) {
     record(name, false, err instanceof Error ? err.message : String(err));
+    // A timed-out worker keeps the role lease until its job deadline.
+    await stopSpawned().catch(() => undefined);
+    spawned.length = 0;
   }
 }
 
@@ -152,6 +155,7 @@ function spawnWorker(
     logs += chunk.toString("utf8");
     if (logs.length > 80_000) logs = logs.slice(-40_000);
   };
+  child.on("error", () => undefined);
   child.stdout?.on("data", append);
   child.stderr?.on("data", append);
   const exited = new Promise<number | null>((resolve) => {
@@ -489,8 +493,13 @@ async function cleanup(): Promise<void> {
   resetGraph();
   await stopSpawned();
   if (graphServer) {
-    await new Promise<void>((resolve) => graphServer?.close(() => resolve()));
+    const server = graphServer;
     graphServer = null;
+    server.closeAllConnections?.();
+    await Promise.race([
+      new Promise<void>((resolve) => server.close(() => resolve())),
+      delay(2_000),
+    ]);
   }
   await withServiceClient(async (client) => {
     if (uploadIds.length > 0) {
@@ -620,7 +629,10 @@ async function main(): Promise<void> {
       });
 
       try {
-        await untilLocked;
+        await Promise.race([
+          untilLocked,
+          delay(20_000).then(() => Promise.reject(new Error("timed out waiting for the inbox lock"))),
+        ]);
         const worker = spawnWorker("chat", {});
         await waitForReady(worker);
         await delay(400);
