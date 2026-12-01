@@ -379,10 +379,9 @@ function buildMarkdown(
   L.push("   comparable because all are scored against the same pool.");
   L.push("2. **`ts_rank_cd` is not BM25.** PostgreSQL full-text search has no BM25; R1 uses");
   L.push("   coverage-density ranking. Do not describe it as BM25.");
-  L.push("3. **No Hebrew stemming.** `websearch_to_tsquery('simple', …)` does not stem, and");
-  L.push("   Hebrew attaches ו/ב/ל/ה/כ/מ/ש directly to words, so R1's recall is");
-  L.push("   structurally capped. This is a property of the language and the available");
-  L.push("   dictionaries, and is much of why fusion helps.");
+  L.push("3. **No plural or verb stemming.** Clitics, niqqud, and Hebrew punctuation are");
+  L.push("   folded before `simple` tokenizes, and a stripped clitic is weight D beside");
+  L.push("   the surface form at weight A. `ילדים` still does not match `ילד`.");
   L.push("4. **R4 is not a cross-encoder.** No local cross-encoder is available, so an LLM");
   L.push("   scores candidates pointwise. It is subject to self-preference bias when the");
   L.push("   same model generates answers elsewhere in the system, and to position bias,");

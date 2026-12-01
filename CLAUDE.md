@@ -16,13 +16,14 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 383 tests across 34 suites, no DB or network needed
+npm test                # jest — 392 tests across 35 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
 npm run test:migrations # advisory lock + checksums on a throwaway database
 npm run test:embeddings # dense retrieval never mixes embedding identities
 npm run test:iterative-scan # HNSW iterative scan fills LIMIT without crossing RLS
+npm run test:hebrew     # Hebrew clitics, niqqud, and punctuation stay inside RLS
 npm run test:rls        # multi-table RLS matrix against live Postgres (not part of npm test)
 npm run test:redis      # AOF restart survival + ACL denial against compose Redis
 npm run test:workers    # chat stays responsive while document consumption is blocked
@@ -334,13 +335,13 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **383 tests, 34 suites, all passing**, in roughly
+`npm test` is the baseline: **392 tests, 35 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
 
 ```
-lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterativeScan, db.parentChunks (incl. reconcile backfill),
+lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterativeScan, hebrewLexical, db.parentChunks (incl. reconcile backfill),
                       irMetrics, queue, workerLease, telemetry (incl. cost pricing + metadata-only traces),
                       logger (redaction), http/readBodyWithLimit
 lib/security/         auth, crypto, guardrails
@@ -356,10 +357,10 @@ scripts/              grade_qrels, data/golden_dataset
 Live Postgres is a separate command: `npm run test:rls` (`scripts/rls_integration.ts`).
 `npm run test:inbox`, `npm run test:outbox`, `npm run test:upload`,
 `npm run test:recovery`, `npm run test:migrations`, `npm run test:embeddings`, and
-`npm run test:iterative-scan` are the same kind of check. Recovery spawns the real
+`npm run test:iterative-scan`, and `npm run test:hebrew` are the same kind of check. Recovery spawns the real
 workers, so it needs Postgres, Redis, and the role leases free.
 CI `security-eval-gate` runs `test:redis` and `test:workers` before migrate, then
-`test:migrations`, `test:embeddings`, `test:iterative-scan`, then the Postgres checks,
+`test:migrations`, `test:embeddings`, `test:iterative-scan`, `test:hebrew`, then the Postgres checks,
 then `eval:seed`.
 Do not fold those checks into `npm test`.
 
@@ -389,6 +390,10 @@ module boundaries on purpose.
   `009` adds `embedding_model` and `embedding_dimensions` on `knowledge_base`.
   Rows that already had a vector are stamped `legacy:unversioned:768` and stay
   out of the dense leg until `npm run reconcile -- --reembed-stale`.
+  `010` rebuilds `content_tsv` through `hebrew_lexical_text`: niqqud and
+  cantillation come off, Hebrew punctuation folds, and one clitic (a second
+  only after ו) is stored at weight D beside the surface form at weight A.
+  The chunk text that generation reads is not rewritten. Plurals are not stemmed.
 - **Cost telemetry is metadata-only in Langfuse.** Adapters report provider token usage through
   `GenerateTextInput.onUsage`; `computeLlmCost` / `estimateLlmCostUsd` in
   `lib/core/telemetry.ts` price it from a per-model list-price table and return
