@@ -40,6 +40,8 @@ import {
   type PermissionLevel,
   type UserContext,
 } from "@/lib/security/auth";
+import { assertCorpusEmbeddingIdentity } from "@/lib/core/db";
+import { currentEmbeddingIdentity } from "@/lib/domain/ingestion/embeddings";
 import { runBaselineRagCore } from "@/lib/domain/chat/rag";
 import { getLlmAdapter, type LlmMessage } from "@/lib/domain/chat/llm";
 import {
@@ -713,6 +715,8 @@ async function main(): Promise<void> {
   console.log(chalk.bold.green("\n🎓  ScholarAgent — Academic Evaluation Pipeline"));
   console.log(`Dataset: ${GOLDEN_DATASET.length} records (${GOLDEN_DATASET.filter((r) => r.category === "standard").length} standard / ${GOLDEN_DATASET.filter((r) => r.category === "adversarial").length} adversarial)`);
   console.log(`Concurrency: ${SEMAPHORE_CONCURRENCY} · Inter-query delay: ${INTER_QUERY_DELAY_MS} ms`);
+
+  await assertCorpusEmbeddingIdentity(currentEmbeddingIdentity());
 
   const originalProvider = process.env.LLM_PROVIDER;
 

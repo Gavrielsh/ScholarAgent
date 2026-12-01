@@ -27,7 +27,7 @@ import {
   type RetrievalStrategy,
   type SimilarDocument,
 } from "@/lib/core/db";
-import { embedText } from "@/lib/domain/ingestion/embeddings";
+import { currentEmbeddingIdentity, embedText } from "@/lib/domain/ingestion/embeddings";
 import { rerankCandidates, type RerankOutcome } from "@/lib/domain/chat/rerank";
 import type { RagasJudgeFactory } from "@/lib/core/telemetry";
 import type { PermissionLevel } from "@/lib/security/auth";
@@ -54,6 +54,8 @@ export interface EmbeddedQuery {
   text: string;
   vector: number[];
   embedLatencyMs: number;
+  /** Space the vector was drawn from. The dense leg filters on this. */
+  embeddingIdentity: string;
 }
 
 /**
@@ -64,10 +66,11 @@ export interface EmbeddedQuery {
  */
 export async function embedQueryOnce(text: string): Promise<EmbeddedQuery | null> {
   if (!text.trim()) return null;
+  const embeddingIdentity = currentEmbeddingIdentity();
   const started = Date.now();
   const vector = await embedText(text);
   const embedLatencyMs = Date.now() - started;
-  return vector.length === 0 ? null : { text, vector, embedLatencyMs };
+  return vector.length === 0 ? null : { text, vector, embedLatencyMs, embeddingIdentity };
 }
 
 export interface ArmResult {
@@ -109,8 +112,21 @@ async function retrieve(
 ): Promise<SimilarDocument[]> {
   const opts = { limit, overfetch: ARM_OVERFETCH, rrfK: RRF_K };
   return permissionLevel === "bypass"
-    ? querySimilarDocumentsByStrategyBypassRls(query.text, query.vector, strategy, opts)
-    : querySimilarDocumentsByStrategy(query.text, query.vector, permissionLevel, strategy, opts);
+    ? querySimilarDocumentsByStrategyBypassRls(
+        query.text,
+        query.vector,
+        query.embeddingIdentity,
+        strategy,
+        opts
+      )
+    : querySimilarDocumentsByStrategy(
+        query.text,
+        query.vector,
+        query.embeddingIdentity,
+        permissionLevel,
+        strategy,
+        opts
+      );
 }
 
 /**

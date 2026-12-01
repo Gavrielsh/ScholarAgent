@@ -171,7 +171,7 @@ async function main(): Promise<void> {
     );
   }
 
-  await check("a fresh database applies 001-008 and a second run only skips", async () => {
+  await check("a fresh database applies 001-009 and a second run only skips", async () => {
     const { url } = await createDatabase(base);
     const first = await runMigrate(url, {});
     assert(first.code === 0, `first migrate exited ${first.code}\n${first.output}`);
@@ -181,7 +181,7 @@ async function main(): Promise<void> {
       );
       return result.rows;
     });
-    assert(applied.length === 8, `expected 8 rows, saw ${applied.length}`);
+    assert(applied.length === 9, `expected 9 rows, saw ${applied.length}`);
     assert(
       applied.every((row) => row.version.endsWith(".sql") === false && /^[0-9a-f]{64}$/.test(row.checksum ?? "")),
       "a fresh migrate left a checksum unset"

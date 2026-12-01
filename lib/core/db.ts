@@ -494,6 +494,36 @@ export async function closePool(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 const EMBEDDING_DIMENSION = 768;
+const EMBEDDING_IDENTITY_PATTERN = /^[a-z0-9_.:-]{1,128}$/;
+
+/** Rejects a stamp that the 009 check constraint would also reject. */
+export function assertEmbeddingIdentity(identity: string): string {
+  if (!EMBEDDING_IDENTITY_PATTERN.test(identity)) {
+    throw new Error(
+      `Embedding identity ${JSON.stringify(identity)} is not safe to store. ` +
+        "Use provider:model:768 with letters, digits, dots, underscores, colons, and hyphens."
+    );
+  }
+  return identity;
+}
+
+/**
+ * Empty corpus is fine. Any other set of searchable stamps is a mixed or
+ * stale space, and an experiment must not publish numbers from it.
+ */
+export function corpusIdentityProblem(
+  models: readonly string[],
+  expected: string
+): string | null {
+  const identity = assertEmbeddingIdentity(expected);
+  const distinct = [...new Set(models)].sort();
+  if (distinct.length === 0) return null;
+  if (distinct.length === 1 && distinct[0] === identity) return null;
+  return (
+    `Refusing to run: searchable embeddings are ${distinct.join(", ")}, expected ${identity}. ` +
+    "Re-embed with npm run reconcile -- --reembed-stale, or remove the other rows."
+  );
+}
 /** Per-modality DB fetch cap before RRF / application slicing (RLS recall trap). */
 const DEFAULT_RETRIEVAL_OVERFETCH = 200;
 const DEFAULT_RRF_K = 60;
@@ -571,14 +601,18 @@ function toVectorLiteral(vector: number[]): string {
  */
 const BULK_UPSERT_SQL = `
   INSERT INTO knowledge_base (
-    id, content, metadata, classification_level, embedding, is_parent, parent_id
+    id, content, metadata, classification_level, embedding, is_parent, parent_id,
+    embedding_model, embedding_dimensions
   )
   SELECT u.id, u.content, u.metadata::jsonb, u.classification_level,
-         u.embedding::vector, u.is_parent, u.parent_id
+         u.embedding::vector, u.is_parent, u.parent_id,
+         u.embedding_model, u.embedding_dimensions
   FROM UNNEST(
-    $1::uuid[], $2::text[], $3::text[], $4::int[], $5::text[], $6::boolean[], $7::uuid[]
+    $1::uuid[], $2::text[], $3::text[], $4::int[], $5::text[], $6::boolean[], $7::uuid[],
+    $8::text[], $9::int[]
   ) AS u(
-    id, content, metadata, classification_level, embedding, is_parent, parent_id
+    id, content, metadata, classification_level, embedding, is_parent, parent_id,
+    embedding_model, embedding_dimensions
   )
   ON CONFLICT (id) DO UPDATE
     SET content = EXCLUDED.content,
@@ -586,9 +620,27 @@ const BULK_UPSERT_SQL = `
         classification_level = EXCLUDED.classification_level,
         embedding = EXCLUDED.embedding,
         is_parent = EXCLUDED.is_parent,
-        parent_id = EXCLUDED.parent_id
+        parent_id = EXCLUDED.parent_id,
+        embedding_model = EXCLUDED.embedding_model,
+        embedding_dimensions = EXCLUDED.embedding_dimensions
   RETURNING id;
 `;
+
+/**
+ * Parents carry a null embedding and therefore a null identity. A child vector
+ * without a stamp would violate migration 009, so the stamp is required before
+ * the transaction opens.
+ */
+function embeddingIdentityColumns(
+  chunks: DocumentChunkRecord[],
+  identity: string
+): { models: (string | null)[]; dimensions: (number | null)[] } {
+  const stamped = assertEmbeddingIdentity(identity);
+  return {
+    models: chunks.map((chunk) => (chunk.embedding === null ? null : stamped)),
+    dimensions: chunks.map((chunk) => (chunk.embedding === null ? null : EMBEDDING_DIMENSION)),
+  };
+}
 
 type RetrievedRow = {
   id: string;
@@ -659,12 +711,19 @@ export type RetrievalStrategy = "sparse" | "dense" | "hybrid_rrf";
  * partial index do the work. Pre-004 rows default to is_parent = false, so the
  * existing corpus is unaffected.
  */
-const DENSE_SQL = `
+/**
+ * Dense leg. `embedding_model` is bound, not interpolated. The lexical leg
+ * does not use this predicate: keyword match is not an embedding space.
+ * Exported so the unit test can pin both halves of that split.
+ */
+export const DENSE_SQL = `
   SELECT id, content, metadata, classification_level, parent_id,
          1 - (embedding <=> $1::vector) AS similarity
   FROM knowledge_base
   WHERE is_parent = false
     AND embedding IS NOT NULL
+    AND embedding_model = $3
+    AND embedding_dimensions = ${EMBEDDING_DIMENSION}
   ORDER BY embedding <=> $1::vector
   LIMIT $2;
 `;
@@ -742,7 +801,8 @@ export function buildLexicalSearchExpression(queryText: string): string | null {
  * text. That is a property of the language and the available dictionaries, not a
  * defect to patch out, and it is a large part of why fusion helps here.
  */
-const LEXICAL_SQL = `
+/** Lexical leg. Intentionally not filtered by embedding_model. */
+export const LEXICAL_SQL = `
   SELECT id, content, metadata, classification_level, parent_id,
          ts_rank_cd(content_tsv, websearch_to_tsquery('simple', $1)) AS similarity
   FROM knowledge_base
@@ -768,9 +828,14 @@ type LexicalLegResult =
 async function runDenseLeg(
   client: PoolClient,
   vectorLiteral: string,
+  embeddingIdentity: string,
   limit: number
 ): Promise<SimilarDocument[]> {
-  const res = await client.query<RetrievedRow>(DENSE_SQL, [vectorLiteral, limit]);
+  const res = await client.query<RetrievedRow>(DENSE_SQL, [
+    vectorLiteral,
+    limit,
+    embeddingIdentity,
+  ]);
   return res.rows.map(mapRow);
 }
 
@@ -894,9 +959,11 @@ async function executeRetrieval(
   client: PoolClient,
   queryText: string,
   vectorLiteral: string,
+  embeddingIdentity: string,
   opts: NormalizedQueryOptions,
   strategy: RetrievalStrategy
 ): Promise<SimilarDocument[]> {
+  const identity = assertEmbeddingIdentity(embeddingIdentity);
   const overfetch = opts.overfetch;
 
   // Each branch produces its ranked CHILD rows. Parent resolution, dedup and
@@ -906,7 +973,7 @@ async function executeRetrieval(
   let ranked: SimilarDocument[];
 
   if (strategy === "dense") {
-    ranked = await runDenseLeg(client, vectorLiteral, overfetch);
+    ranked = await runDenseLeg(client, vectorLiteral, identity, overfetch);
   } else if (strategy === "sparse") {
     const lexical = await runLexicalLeg(client, queryText, overfetch);
     if (!lexical.ok) {
@@ -915,7 +982,7 @@ async function executeRetrieval(
     }
     ranked = lexical.rows;
   } else {
-    const vectorRows = await runDenseLeg(client, vectorLiteral, overfetch);
+    const vectorRows = await runDenseLeg(client, vectorLiteral, identity, overfetch);
     const lexical = await runLexicalLeg(client, queryText, overfetch);
 
     ranked =
@@ -933,9 +1000,10 @@ async function executeHybridRetrieval(
   client: PoolClient,
   queryText: string,
   vectorLiteral: string,
+  embeddingIdentity: string,
   opts: NormalizedQueryOptions
 ): Promise<SimilarDocument[]> {
-  return executeRetrieval(client, queryText, vectorLiteral, opts, "hybrid_rrf");
+  return executeRetrieval(client, queryText, vectorLiteral, embeddingIdentity, opts, "hybrid_rrf");
 }
 
 /**
@@ -945,14 +1013,16 @@ async function executeHybridRetrieval(
 export async function querySimilarDocumentsByStrategy(
   queryText: string,
   queryEmbedding: number[],
+  embeddingIdentity: string,
   permissionLevel: AccessLevel,
   strategy: RetrievalStrategy,
   options?: number | QuerySimilarOptions
 ): Promise<SimilarDocument[]> {
   const opts = normalizeQueryOptions(options);
   const vectorLiteral = toVectorLiteral(queryEmbedding);
+  const identity = assertEmbeddingIdentity(embeddingIdentity);
   return withRlsTransaction(permissionLevel, (client) =>
-    executeRetrieval(client, queryText, vectorLiteral, opts, strategy)
+    executeRetrieval(client, queryText, vectorLiteral, identity, opts, strategy)
   );
 }
 
@@ -964,13 +1034,15 @@ export async function querySimilarDocumentsByStrategy(
 export async function querySimilarDocumentsByStrategyBypassRls(
   queryText: string,
   queryEmbedding: number[],
+  embeddingIdentity: string,
   strategy: RetrievalStrategy,
   options?: number | QuerySimilarOptions
 ): Promise<SimilarDocument[]> {
   const opts = normalizeQueryOptions(options);
   const vectorLiteral = toVectorLiteral(queryEmbedding);
+  const identity = assertEmbeddingIdentity(embeddingIdentity);
   return withServiceClient((client) =>
-    executeRetrieval(client, queryText, vectorLiteral, opts, strategy)
+    executeRetrieval(client, queryText, vectorLiteral, identity, opts, strategy)
   );
 }
 
@@ -985,13 +1057,15 @@ export async function querySimilarDocumentsByStrategyBypassRls(
 export async function querySimilarDocuments(
   queryText: string,
   queryEmbedding: number[],
+  embeddingIdentity: string,
   permissionLevel: AccessLevel,
   options?: number | QuerySimilarOptions
 ): Promise<SimilarDocument[]> {
   const opts = normalizeQueryOptions(options);
   const vectorLiteral = toVectorLiteral(queryEmbedding);
+  const identity = assertEmbeddingIdentity(embeddingIdentity);
   return withRlsTransaction(permissionLevel, (client) =>
-    executeHybridRetrieval(client, queryText, vectorLiteral, opts)
+    executeHybridRetrieval(client, queryText, vectorLiteral, identity, opts)
   );
 }
 
@@ -1002,13 +1076,35 @@ export async function querySimilarDocuments(
 export async function querySimilarDocumentsBypassRls(
   queryText: string,
   queryEmbedding: number[],
+  embeddingIdentity: string,
   options?: number | QuerySimilarOptions
 ): Promise<SimilarDocument[]> {
   const opts = normalizeQueryOptions(options);
   const vectorLiteral = toVectorLiteral(queryEmbedding);
+  const identity = assertEmbeddingIdentity(embeddingIdentity);
   return withServiceClient((client) =>
-    executeHybridRetrieval(client, queryText, vectorLiteral, opts)
+    executeHybridRetrieval(client, queryText, vectorLiteral, identity, opts)
   );
+}
+
+/**
+ * Fail closed before a measured run. Sees every tier: a stale L0 row must
+ * stop the experiment even when the query tier cannot read it.
+ */
+export async function assertCorpusEmbeddingIdentity(identity: string): Promise<void> {
+  const expected = assertEmbeddingIdentity(identity);
+  const models = await withServiceClient(async (client) => {
+    const res = await client.query<{ embedding_model: string | null }>(
+      `SELECT embedding_model
+         FROM knowledge_base
+        WHERE is_parent = false
+          AND embedding IS NOT NULL
+        GROUP BY embedding_model`
+    );
+    return res.rows.map((row) => row.embedding_model ?? "");
+  });
+  const problem = corpusIdentityProblem(models, expected);
+  if (problem) throw new Error(problem);
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,6 +1163,11 @@ export interface IngestedDocumentRecord {
   /** Must be L0 or L1 — set as `app.user_permission_level` so write RLS allows the insert. */
   writePermissionLevel: AccessLevel;
   documentMetadata?: Record<string, unknown>;
+  /**
+   * `provider:model:768` for every child vector in this write. Parents store
+   * null. Captured by the caller next to the embed call.
+   */
+  embeddingIdentity: string;
   chunks: DocumentChunkRecord[];
 }
 
@@ -1152,6 +1253,7 @@ export async function insertDocumentWithChunks(
   const embeddings = input.chunks.map((c) =>
     c.embedding === null ? null : toVectorLiteral(c.embedding)
   );
+  const identityColumns = embeddingIdentityColumns(input.chunks, input.embeddingIdentity);
   const metadata = input.chunks.map((c) => JSON.stringify(c.metadata));
   const isParentFlags = input.chunks.map((c) => c.isParent === true);
 
@@ -1208,6 +1310,8 @@ export async function insertDocumentWithChunks(
         embeddings,
         isParentFlags,
         parentIds,
+        identityColumns.models,
+        identityColumns.dimensions,
       ]);
 
       // A short count means UNNEST silently dropped rows (mismatched array
@@ -1442,6 +1546,8 @@ export interface BackfillDocumentChunksInput {
   documentId: string;
   /** Written to every chunk's classification_level column. */
   classificationLevel: AccessLevel;
+  /** Stamp for every child vector. Parents store null. */
+  embeddingIdentity: string;
   chunks: DocumentChunkRecord[];
 }
 
@@ -1485,6 +1591,7 @@ export async function backfillDocumentChunks(
   const embeddings = input.chunks.map((c) =>
     c.embedding === null ? null : toVectorLiteral(c.embedding)
   );
+  const identityColumns = embeddingIdentityColumns(input.chunks, input.embeddingIdentity);
   const metadata = input.chunks.map((c) => JSON.stringify(c.metadata));
   // The same parent/child hierarchy first ingestion writes: parents carry no
   // embedding, children point at their parent's (deterministic) id, and parents
@@ -1533,6 +1640,8 @@ export async function backfillDocumentChunks(
         embeddings,
         isParentFlags,
         parentIds,
+        identityColumns.models,
+        identityColumns.dimensions,
       ]);
 
       // A short count means UNNEST dropped rows (mismatched array lengths).
@@ -1597,5 +1706,166 @@ export async function markDocumentReconcileFailure(
         WHERE id = $1;`,
       [documentId, reason.slice(0, 500)]
     );
+  });
+}
+
+export interface StaleEmbeddingDocument {
+  documentId: string;
+  filename: string;
+  staleChunks: number;
+}
+
+const STALE_EMBEDDING_DOCUMENTS_SQL = `
+  SELECT d.id, d.filename, count(kb.id)::int AS stale_chunks
+  FROM knowledge_base kb
+  JOIN ingested_documents d ON d.id::text = kb.metadata->>'document_id'
+  WHERE kb.is_parent = false
+    AND kb.embedding IS NOT NULL
+    AND (
+      kb.embedding_model IS DISTINCT FROM $1
+      OR kb.embedding_dimensions IS DISTINCT FROM ${EMBEDDING_DIMENSION}
+    )
+    AND ($2::uuid IS NULL OR d.id = $2::uuid)
+  GROUP BY d.id, d.filename, d.created_at
+  ORDER BY d.created_at ASC, d.id ASC
+  LIMIT $3;
+`;
+
+/**
+ * Registered documents that still have searchable chunks in another embedding
+ * space. Missing-chunk reconcile does not see these: they already have rows.
+ * Runs at L0 so a higher classification cannot hide a stale document.
+ */
+export async function findDocumentsWithStaleEmbeddings(options: {
+  identity: string;
+  limit?: number;
+  documentId?: string | null;
+}): Promise<StaleEmbeddingDocument[]> {
+  const identity = assertEmbeddingIdentity(options.identity);
+  const limit = Math.max(1, options.limit ?? 100);
+  const documentId = options.documentId?.trim() || null;
+  return withRlsTransaction(MAX_PRIVILEGE_LEVEL, async (client) => {
+    const res = await client.query<{ id: string; filename: string; stale_chunks: number }>(
+      STALE_EMBEDDING_DOCUMENTS_SQL,
+      [identity, documentId, limit]
+    );
+    return res.rows.map((row) => ({
+      documentId: row.id,
+      filename: row.filename,
+      staleChunks: row.stale_chunks,
+    }));
+  });
+}
+
+export interface StaleChildChunk {
+  id: string;
+  content: string;
+}
+
+/** Child text still stamped with something other than `identity`. */
+export async function listStaleChildChunks(
+  documentId: string,
+  identity: string
+): Promise<StaleChildChunk[]> {
+  const stamped = assertEmbeddingIdentity(identity);
+  return withRlsTransaction(MAX_PRIVILEGE_LEVEL, async (client) => {
+    const res = await client.query<{ id: string; content: string }>(
+      `SELECT id, content
+         FROM knowledge_base
+        WHERE metadata->>'document_id' = $1
+          AND is_parent = false
+          AND embedding IS NOT NULL
+          AND (
+            embedding_model IS DISTINCT FROM $2
+            OR embedding_dimensions IS DISTINCT FROM ${EMBEDDING_DIMENSION}
+          )
+        ORDER BY id`,
+      [documentId, stamped]
+    );
+    return res.rows;
+  });
+}
+
+export interface ReplacementEmbedding {
+  id: string;
+  embedding: number[];
+}
+
+/**
+ * Rewrites one document's stale child vectors in a single transaction.
+ *
+ * The caller embeds outside the transaction. Vector and identity move in the
+ * same UPDATE, and a row that is no longer stale is not touched. A short
+ * update count rolls back, so a document is never left half in the new space
+ * by this function reporting success.
+ */
+export async function replaceStaleChunkEmbeddings(input: {
+  documentId: string;
+  identity: string;
+  chunks: ReplacementEmbedding[];
+}): Promise<number> {
+  if (input.chunks.length === 0) {
+    throw new Error("Cannot re-embed a document with zero stale chunks.");
+  }
+  const identity = assertEmbeddingIdentity(input.identity);
+  const ids = input.chunks.map((chunk) => chunk.id);
+  const embeddings = input.chunks.map((chunk) => toVectorLiteral(chunk.embedding));
+
+  return withClient(async (client) => {
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT set_config('app.user_permission_level', $1, true)", [
+        String(MAX_PRIVILEGE_LEVEL),
+      ]);
+      await enterAppRole(client);
+
+      const locked = await client.query<{ id: string }>(
+        "SELECT id FROM ingested_documents WHERE id = $1::uuid FOR UPDATE;",
+        [input.documentId]
+      );
+      if (locked.rowCount === 0) {
+        throw new Error(
+          `ingested_documents row ${input.documentId} no longer exists; refusing to re-embed orphaned chunks.`
+        );
+      }
+
+      const updated = await client.query(
+        `UPDATE knowledge_base AS kb
+            SET embedding = u.embedding::vector,
+                embedding_model = $3,
+                embedding_dimensions = ${EMBEDDING_DIMENSION}
+           FROM UNNEST($1::uuid[], $2::text[]) AS u(id, embedding)
+          WHERE kb.id = u.id
+            AND kb.metadata->>'document_id' = $4
+            AND kb.is_parent = false
+            AND kb.embedding IS NOT NULL
+            AND (
+              kb.embedding_model IS DISTINCT FROM $3
+              OR kb.embedding_dimensions IS DISTINCT FROM ${EMBEDDING_DIMENSION}
+            )`,
+        [ids, embeddings, identity, input.documentId]
+      );
+
+      if ((updated.rowCount ?? 0) !== input.chunks.length) {
+        throw new Error(
+          `Re-embed updated ${updated.rowCount ?? 0} chunks, expected ${input.chunks.length}. ` +
+            "The document was left unchanged."
+        );
+      }
+
+      await client.query("COMMIT");
+      return updated.rowCount ?? 0;
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackErr) {
+        logWarn(
+          "document_reembed_rollback_failed",
+          rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
+          { documentId: input.documentId }
+        );
+      }
+      throw err;
+    }
   });
 }

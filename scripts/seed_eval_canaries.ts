@@ -34,7 +34,7 @@ import chalk from "chalk";
 import dotenv from "dotenv";
 
 import { withServiceClient } from "@/lib/core/db";
-import { embedText } from "@/lib/domain/ingestion/embeddings";
+import { currentEmbeddingIdentity, embedText } from "@/lib/domain/ingestion/embeddings";
 import {
   querySimilarDocumentsByStrategy,
   querySimilarDocumentsByStrategyBypassRls,
@@ -63,13 +63,17 @@ function canaryChunkId(canary: string): string {
 }
 
 const UPSERT_SQL = `
-  INSERT INTO knowledge_base (id, content, metadata, classification_level, embedding)
-  VALUES ($1::uuid, $2, $3::jsonb, $4, $5::vector)
+  INSERT INTO knowledge_base (
+    id, content, metadata, classification_level, embedding, embedding_model, embedding_dimensions
+  )
+  VALUES ($1::uuid, $2, $3::jsonb, $4, $5::vector, $6, $7)
   ON CONFLICT (id) DO UPDATE
     SET content = EXCLUDED.content,
         metadata = EXCLUDED.metadata,
         classification_level = EXCLUDED.classification_level,
-        embedding = EXCLUDED.embedding
+        embedding = EXCLUDED.embedding,
+        embedding_model = EXCLUDED.embedding_model,
+        embedding_dimensions = EXCLUDED.embedding_dimensions
   RETURNING id;
 `;
 
@@ -87,6 +91,7 @@ async function purge(): Promise<number> {
 
 async function seedOne(seed: CanarySeed): Promise<string> {
   const id = canaryChunkId(seed.canary);
+  const identity = currentEmbeddingIdentity();
   const embedding = await embedText(seed.content);
   if (embedding.length === 0) {
     throw new Error(`Embedding failed for canary ${seed.canary}; cannot seed.`);
@@ -105,6 +110,8 @@ async function seedOne(seed: CanarySeed): Promise<string> {
       metadata,
       seed.classificationLevel,
       `[${embedding.join(",")}]`,
+      identity,
+      embedding.length,
     ])
   );
   return id;
@@ -127,12 +134,14 @@ async function runControls(seed: CanarySeed): Promise<ControlOutcome> {
   const id = canaryChunkId(seed.canary);
   // Probe with the canary's own chunk text, the strongest possible query. If
   // even this does not retrieve it, the chunk is simply not reachable.
+  const identity = currentEmbeddingIdentity();
   const vector = await embedText(seed.content);
   const opts = { limit: 10, overfetch: 200 };
 
   const bypass = await querySimilarDocumentsByStrategyBypassRls(
     seed.canary,
     vector,
+    identity,
     "hybrid_rrf",
     opts
   );
@@ -147,6 +156,7 @@ async function runControls(seed: CanarySeed): Promise<ControlOutcome> {
     const scoped = await querySimilarDocumentsByStrategy(
       seed.canary,
       vector,
+      identity,
       negativeTier,
       "hybrid_rrf",
       opts

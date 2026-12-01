@@ -4,7 +4,7 @@ import {
   type QuerySimilarOptions,
   type SimilarDocument,
 } from "@/lib/core/db";
-import { embedText } from "@/lib/domain/ingestion/embeddings";
+import { currentEmbeddingIdentity, embedText } from "@/lib/domain/ingestion/embeddings";
 import type { PermissionLevel } from "@/lib/security/auth";
 
 export type { SimilarDocument };
@@ -23,13 +23,14 @@ export interface RetrieveSimilarOptions extends QuerySimilarOptions {
 async function embedQuery(
   queryText: string,
   options?: number | RetrieveSimilarOptions
-): Promise<number[] | null> {
+): Promise<{ vector: number[]; identity: string } | null> {
   if (!queryText.trim()) {
     return null;
   }
+  const identity = currentEmbeddingIdentity();
   const signal = typeof options === "number" ? undefined : options?.signal;
   const queryEmbedding = await embedText(queryText, signal);
-  return queryEmbedding.length === 0 ? null : queryEmbedding;
+  return queryEmbedding.length === 0 ? null : { vector: queryEmbedding, identity };
 }
 
 /**
@@ -43,9 +44,15 @@ export async function retrieveSimilarDocuments(
   permissionLevel: PermissionLevel,
   options?: number | RetrieveSimilarOptions
 ): Promise<SimilarDocument[]> {
-  const queryEmbedding = await embedQuery(queryText, options);
-  if (!queryEmbedding) return [];
-  return querySimilarDocuments(queryText, queryEmbedding, permissionLevel, options);
+  const embedded = await embedQuery(queryText, options);
+  if (!embedded) return [];
+  return querySimilarDocuments(
+    queryText,
+    embedded.vector,
+    embedded.identity,
+    permissionLevel,
+    options
+  );
 }
 
 /**
@@ -56,7 +63,7 @@ export async function retrieveSimilarDocumentsBypassRls(
   queryText: string,
   options?: number | RetrieveSimilarOptions
 ): Promise<SimilarDocument[]> {
-  const queryEmbedding = await embedQuery(queryText, options);
-  if (!queryEmbedding) return [];
-  return querySimilarDocumentsBypassRls(queryText, queryEmbedding, options);
+  const embedded = await embedQuery(queryText, options);
+  if (!embedded) return [];
+  return querySimilarDocumentsBypassRls(queryText, embedded.vector, embedded.identity, options);
 }

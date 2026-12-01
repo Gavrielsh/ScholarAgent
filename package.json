@@ -12,6 +12,7 @@
     "knip": "knip",
     "migrate": "node --env-file-if-exists=.env.local --import tsx migrations/run.ts",
     "test:migrations": "node --env-file-if-exists=.env.local --import tsx scripts/migration_locks.ts",
+    "test:embeddings": "node --env-file-if-exists=.env.local --import tsx scripts/embedding_versioning.ts",
     "worker:chat": "node --env-file-if-exists=.env.local --import tsx scripts/chat_worker.ts",
     "worker:doc": "node --env-file-if-exists=.env.local --import tsx scripts/doc_worker.ts",
     "evaluate": "node --env-file-if-exists=.env.local --import tsx scripts/evaluate_runner.ts",
