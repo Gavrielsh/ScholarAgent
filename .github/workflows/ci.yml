@@ -68,7 +68,8 @@ jobs:
   # without a database by design, so every RLS policy is unexercised there.
   #
   # This job is the only place the claim is actually tested. It stands up a real
-  # Postgres, applies the migrations, then:
+  # Postgres, applies the migrations, runs `test:migrations` on a throwaway
+  # database, then:
   #
   #   1. `test:rls` — multi-table RLS matrix (knowledge_base, ingested_documents,
   #      chat_history, user_memories, users, audit_logs, knowledge_gaps) as
@@ -176,6 +177,14 @@ jobs:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/scholaragent
           DATABASE_MIGRATOR_URL: postgres://postgres:postgres@localhost:5432/scholaragent
         run: npm run migrate
+
+      - name: Migration locks and checksums
+        env:
+          # Same bootstrap superuser as Apply Migrations. The test creates and
+          # drops its own database; scholaragent_runtime is NOCREATEDB.
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/scholaragent
+          DATABASE_MIGRATOR_URL: postgres://postgres:postgres@localhost:5432/scholaragent
+        run: npm run test:migrations
 
       - name: Multi-table RLS Integration
         run: npm run test:rls
