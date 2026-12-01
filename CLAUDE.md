@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 351 tests across 31 suites, no DB or network needed
+npm test                # jest — 358 tests across 31 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -122,9 +122,11 @@ Two placements are deliberate and have bitten before:
 - **PDF and DOCX parsing** runs in `lib/domain/ingestion/parseChild.mjs`, spawned
   by `parseIsolate.ts` with an allow-listed environment, a 256 MB V8 heap, a 30s
   timeout, and a 20 MB / 2,000,000 character cap. Text formats stay in the parent.
-  The child is killed on timeout. A heap abort, a corrupt file, a zip-budget
-  failure, and an output overrun are user errors and are not retried. Only a
-  failure to start the child is retried.
+  The child is killed on timeout and when the worker drain abort fires. A heap
+  abort, a corrupt file, a zip-budget failure, and an output overrun are user
+  errors and are not retried. Only a failure to start the child is retried.
+  `PARSE_CHILD_SCRIPT` is ignored when `NODE_ENV` is `production`; otherwise the
+  resolved path must stay inside `scripts/recovery/`.
 - **HTTP upload is asynchronous.** `POST /api/upload` checks auth, size, MIME,
   magic bytes, and the DOCX zip budget, inserts `upload_jobs` (bytes included),
   enqueues `{ source: "http", uploadJobId }` on `document-ingestion`, and
@@ -329,7 +331,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **351 tests, 31 suites, all passing**, in roughly
+`npm test` is the baseline: **358 tests, 31 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -348,7 +350,9 @@ scripts/              grade_qrels, data/golden_dataset
 ```
 
 Live Postgres is a separate command: `npm run test:rls` (`scripts/rls_integration.ts`).
-`npm run test:inbox`, `npm run test:outbox`, and `npm run test:upload` are the same kind of check.
+`npm run test:inbox`, `npm run test:outbox`, `npm run test:upload`, and
+`npm run test:recovery` are the same kind of check. Recovery spawns the real
+workers, so it needs Postgres, Redis, and the role leases free.
 CI `security-eval-gate` runs `test:redis` and `test:workers` before migrate, then
 the Postgres checks, then `eval:seed`. Do not fold those checks into `npm test`.
 

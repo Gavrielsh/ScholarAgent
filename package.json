@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "test": "jest",
+    "typecheck": "tsc --noEmit",
     "knip": "knip",
     "migrate": "node --env-file-if-exists=.env.local --import tsx migrations/run.ts",
     "worker:chat": "node --env-file-if-exists=.env.local --import tsx scripts/chat_worker.ts",
@@ -23,6 +24,7 @@
     "test:inbox": "node --env-file-if-exists=.env.local --import tsx scripts/inbox_reliability.ts",
     "test:outbox": "node --env-file-if-exists=.env.local --import tsx scripts/outbox_reliability.ts",
     "test:upload": "node --env-file-if-exists=.env.local --import tsx scripts/upload_job_reliability.ts",
+    "test:recovery": "node --env-file-if-exists=.env.local --import tsx scripts/recovery_reliability.ts",
     "ingest": "node --env-file-if-exists=.env.local --import tsx scripts/ingest_directory.ts",
     "reconcile": "node --env-file-if-exists=.env.local --import tsx scripts/reconcile_documents.ts"
   },

@@ -8,7 +8,11 @@
 
 import { withSenderTransaction } from "@/lib/core/db";
 import { logError } from "@/lib/core/logger";
-import { sendStoredChunk, whatsAppOutboxEnabled } from "@/lib/domain/whatsapp/dispatch";
+import {
+  persistUnstoredAssistant,
+  sendStoredChunk,
+  whatsAppOutboxEnabled,
+} from "@/lib/domain/whatsapp/dispatch";
 import { settleInboxByMessage } from "@/lib/domain/whatsapp/inbox";
 import {
   claimStuckNotices,
@@ -105,6 +109,7 @@ export async function sweepOutbound(options?: {
         kind: row.kind as OutboxKind,
         inboxMessageId: null,
         send: (chunk) => send(row.kind, row.senderId, chunk.body, null),
+        beforeMarkSent: () => persistUnstoredAssistant(row.senderId, row.baseKey),
       });
       await settleGroup(row.senderId, row.baseKey, row.kind, result);
     } catch (err) {
