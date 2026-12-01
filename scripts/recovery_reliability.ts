@@ -442,27 +442,61 @@ async function leaseGone(redis: Redis, role: "chat" | "doc", timeoutMs: number):
   throw new Error(`${role} lease key was still held`);
 }
 
+function inspectionClient(url: string): Redis {
+  return new Redis(url, {
+    maxRetriesPerRequest: 1,
+    connectTimeout: 5_000,
+    commandTimeout: 5_000,
+  });
+}
+
+function inspectionQueue(url: string, queueName: string): Queue {
+  // Finite retries. maxRetriesPerRequest: null is for live workers; here it
+  // makes getJobCounts and close() wait forever.
+  const queue = new Queue(queueName, {
+    connection: {
+      url,
+      maxRetriesPerRequest: 1,
+      connectTimeout: 5_000,
+      commandTimeout: 5_000,
+    },
+  });
+  queue.on("error", () => undefined);
+  return queue;
+}
+
+async function closeInspectionQueue(queue: Queue): Promise<void> {
+  await Promise.race([queue.close().catch(() => undefined), delay(5_000)]);
+  void queue.disconnect().catch(() => undefined);
+}
+
 async function assertQueueQuiet(url: string, queueName: string): Promise<void> {
-  const queue = new Queue(queueName, { connection: { url, maxRetriesPerRequest: null } });
+  const queue = inspectionQueue(url, queueName);
   try {
-    const counts = await queue.getJobCounts("wait", "active", "delayed", "paused");
+    const counts = await Promise.race([
+      queue.getJobCounts("wait", "active", "delayed", "paused"),
+      delay(10_000).then(() => Promise.reject(new Error(`${queueName} job counts timed out`))),
+    ]);
     const total = counts.wait + counts.active + counts.delayed + counts.paused;
     assert(total === 0, `${queueName} still has ${total} jobs. Stop the workers and let that queue drain first.`);
   } finally {
-    await queue.close();
+    await closeInspectionQueue(queue);
   }
 }
 
 async function removeQueueJob(url: string, queueName: string, jobId: string): Promise<void> {
-  const redis = new Redis(url, { maxRetriesPerRequest: 1 });
-  const queue = new Queue(queueName, { connection: { url, maxRetriesPerRequest: null } });
+  const redis = inspectionClient(url);
+  const queue = inspectionQueue(url, queueName);
   try {
     await redis.del(`bull:${queueName}:${jobId}:lock`);
-    const job = await queue.getJob(jobId);
+    const job = await Promise.race([
+      queue.getJob(jobId),
+      delay(10_000).then(() => Promise.reject(new Error(`getJob ${jobId} timed out`))),
+    ]);
     if (job) await job.remove().catch(() => undefined);
   } finally {
     redis.disconnect();
-    await queue.close();
+    await closeInspectionQueue(queue);
   }
 }
 
@@ -552,11 +586,31 @@ async function cleanup(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  // Referenced on purpose. unref() leaves the timer out of the libuv poll
+  // timeout, so a process blocked on Postgres, Redis, or a child never runs
+  // the callback. The outer scripts/recovery/run-with-watchdog.mjs is what
+  // SIGKILLs the process group when this loop cannot wake at all.
   const watchdog = setTimeout(() => {
     fs.writeSync(1, `\n  recovery exceeded 6 minutes during: ${activeCheck}\n`);
+    for (const running of spawned) {
+      if (running.child.exitCode === null && running.child.signalCode === null) {
+        try {
+          running.child.kill("SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    }
+    const parserPid = readPid();
+    if (parserPid > 0) {
+      try {
+        process.kill(parserPid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
     process.exit(1);
   }, 6 * 60 * 1000);
-  watchdog.unref();
   console.log(chalk.bold("\n  Graceful shutdown and recovery\n"));
   const chatUrl = required("REDIS_CHAT_WORKER_URL");
   const docUrl = required("REDIS_DOC_WORKER_URL");
@@ -566,8 +620,18 @@ async function main(): Promise<void> {
   const uploadInserted = await insertAdminManagedUser(UPLOAD_PHONE, "Recovery IT upload", 1);
   assert(chatInserted && uploadInserted, "could not insert fixture users");
   await startGraph();
-  const chatRedis = new Redis(chatUrl, { maxRetriesPerRequest: 1, lazyConnect: true });
-  const docRedis = new Redis(docUrl, { maxRetriesPerRequest: 1, lazyConnect: true });
+  const chatRedis = new Redis(chatUrl, {
+    maxRetriesPerRequest: 1,
+    connectTimeout: 5_000,
+    commandTimeout: 5_000,
+    lazyConnect: true,
+  });
+  const docRedis = new Redis(docUrl, {
+    maxRetriesPerRequest: 1,
+    connectTimeout: 5_000,
+    commandTimeout: 5_000,
+    lazyConnect: true,
+  });
   await chatRedis.connect();
   await docRedis.connect();
   await assertQueueQuiet(chatUrl, WHATSAPP_INCOMING_QUEUE_NAME);
@@ -773,6 +837,7 @@ async function main(): Promise<void> {
     await closePool().catch(() => undefined);
   }
 
+  clearTimeout(watchdog);
   const failed = checks.filter((item) => !item.ok);
   console.log();
   if (failed.length === 0) {

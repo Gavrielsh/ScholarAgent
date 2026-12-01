@@ -17,4 +17,15 @@ process.on("SIGTERM", () => {
   // The parent drain path must SIGKILL. Surviving SIGTERM is the point.
 });
 
+const parent = process.ppid;
+setInterval(() => {
+  try {
+    process.kill(parent, 0);
+  } catch {
+    // The worker is gone. Staying up would keep the Actions process group
+    // alive after the suite, because this process ignores SIGTERM.
+    process.exit(0);
+  }
+}, 500);
+
 setInterval(() => undefined, 60_000);

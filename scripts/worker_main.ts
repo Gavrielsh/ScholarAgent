@@ -120,8 +120,9 @@ let shuttingDown = false;
 async function withTimeout<T>(task: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
+    // Referenced on purpose. An unref'd timer does not wake a libuv poll, so a
+    // close blocked on Redis or Postgres would never hit this deadline.
     timer = setTimeout(() => reject(new Error(`${label} did not finish within ${ms}ms.`)), ms);
-    timer.unref?.();
   });
   try {
     return await Promise.race([task, timeout]);
@@ -365,10 +366,12 @@ export async function startWorker(role: WorkerRole): Promise<void> {
         process.exit(1);
       });
     }, FORCE_EXIT_TIMEOUT_MS);
-    forceExit.unref?.();
 
     // Abort in-flight work only after the drain budget. A job that finishes
-    // before this timer keeps running to completion.
+    // before this timer keeps running to completion. Both timers stay
+    // referenced: an unref'd timer does not wake a poll blocked on Redis,
+    // Postgres, or a child, so shutdown would never force-exit and the
+    // Actions runner would wait on this process after SIGTERM.
     const drainTimer = setTimeout(() => {
       timedOut = true;
       requestWorkerDrain();
@@ -378,7 +381,6 @@ export async function startWorker(role: WorkerRole): Promise<void> {
         { role }
       );
     }, SHUTDOWN_TIMEOUT_MS);
-    drainTimer.unref?.();
 
     const pendingSweep = sweepInFlight ?? Promise.resolve();
     const pendingPurge = purgeInFlight ?? Promise.resolve();
