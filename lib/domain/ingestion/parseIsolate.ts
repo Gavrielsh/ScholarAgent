@@ -3,10 +3,12 @@
  *
  * Text, Markdown, and CSV are decoded here. PDF and DOCX are handed to
  * parseChild.mjs, which receives no application secrets. The child is killed
- * if it exceeds the wall-clock cap. A heap abort stays inside that process.
+ * if it exceeds the wall-clock cap, or immediately when the caller's signal
+ * aborts (job deadline or worker drain). A heap abort stays inside that process.
  */
 
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 
 import { parsePositiveInt } from "@/lib/core/env";
@@ -168,6 +170,51 @@ export function assertDocxZipBudget(bytes: Uint8Array): void {
   }
 }
 
+const activeParseChildren = new Set<ChildProcess>();
+
+/** SIGKILL every parser child this process still has. Synchronous. */
+export function killActiveParseChildren(): void {
+  for (const child of activeParseChildren) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // The child has already exited.
+    }
+  }
+}
+
+const DEFAULT_PARSE_SCRIPT = path.join(
+  process.cwd(),
+  "lib",
+  "domain",
+  "ingestion",
+  "parseChild.mjs"
+);
+
+/**
+ * `scriptPath` is the unit-test override and is used as given.
+ * `PARSE_CHILD_SCRIPT` is ignored in production. Otherwise its real path must
+ * stay inside `scripts/recovery/`.
+ */
+export function resolveParseChildScript(explicit?: string): string {
+  if (explicit) return explicit;
+  const override = process.env.PARSE_CHILD_SCRIPT?.trim();
+  if (!override || process.env.NODE_ENV === "production") return DEFAULT_PARSE_SCRIPT;
+
+  const recoveryDir = fs.realpathSync(path.join(process.cwd(), "scripts", "recovery"));
+  let resolved: string;
+  try {
+    resolved = fs.realpathSync(override);
+  } catch {
+    throw new DocumentParseError("spawn", "PARSE_CHILD_SCRIPT does not resolve");
+  }
+  const relative = path.relative(recoveryDir, resolved);
+  if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new DocumentParseError("spawn", "PARSE_CHILD_SCRIPT is outside scripts/recovery");
+  }
+  return resolved;
+}
+
 export function parserChildEnv(): NodeJS.ProcessEnv {
   const names =
     process.platform === "win32"
@@ -243,8 +290,7 @@ export async function spawnParseChild(request: ParseChildRequest): Promise<strin
       cappedInt("PARSE_MAX_OLD_SPACE_MB", PARSE_MAX_OLD_SPACE_MB, PARSE_MAX_OLD_SPACE_MB),
     PARSE_MAX_OLD_SPACE_MB
   );
-  const scriptPath =
-    request.scriptPath ?? path.join(process.cwd(), "lib", "domain", "ingestion", "parseChild.mjs");
+  const scriptPath = resolveParseChildScript(request.scriptPath);
   const scriptArgs = request.scriptArgs ?? [
     "--mime",
     request.mimeType,
@@ -263,6 +309,11 @@ export async function spawnParseChild(request: ParseChildRequest): Promise<strin
       windowsHide: true,
     }
   ) as ChildProcessWithoutNullStreams;
+
+  activeParseChildren.add(child);
+  child.once("close", () => {
+    activeParseChildren.delete(child);
+  });
 
   let stderr = "";
   child.stderr.on("data", (chunk: Buffer) => {

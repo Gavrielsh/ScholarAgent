@@ -108,6 +108,29 @@ function probeId(): string {
   return `workers_${randomUUID()}`;
 }
 
+/**
+ * The blocked document probe is still locked when the worker is force-closed,
+ * so Job.remove() refuses it. Drop that lock, then remove the job. Otherwise
+ * it stays active and the recovery gate sees a dirty document-ingestion queue.
+ */
+async function removeLockedJob(queue: Queue, connection: RedisOptions, jobId: string): Promise<void> {
+  const redis = new Redis({
+    ...connection,
+    maxRetriesPerRequest: 1,
+    lazyConnect: true,
+    connectTimeout: 5_000,
+    commandTimeout: 5_000,
+  });
+  try {
+    await redis.connect();
+    await redis.del(`bull:${DOCUMENT_INGESTION_QUEUE_NAME}:${jobId}:lock`);
+    const leftover = await queue.getJob(jobId);
+    if (leftover) await leftover.remove();
+  } finally {
+    redis.disconnect();
+  }
+}
+
 async function waitForCompletion(
   worker: Worker,
   queue: Queue,
@@ -210,10 +233,12 @@ async function main(): Promise<void> {
     releaseDoc();
     await docWorker.close(true).catch(() => undefined);
     await chatWorker.close(true).catch(() => undefined);
-    const leftover = await docQueue.getJob(docJobId);
-    if (leftover) await leftover.remove().catch(() => undefined);
-    await docQueue.close().catch(() => undefined);
-    await chatQueue.close().catch(() => undefined);
+    try {
+      await removeLockedJob(docQueue, docBull, docJobId);
+    } finally {
+      await docQueue.close().catch(() => undefined);
+      await chatQueue.close().catch(() => undefined);
+    }
   }
 
   console.log(chalk.bold("\nSingleton lease"));

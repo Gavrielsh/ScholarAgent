@@ -3,7 +3,11 @@ import { UnrecoverableError } from "bullmq";
 import { parseNonNegativeInt, parsePositiveInt } from "@/lib/core/env";
 import {
   JobTimeoutError,
+  lockGraceMs,
+  requestWorkerDrain,
+  resetWorkerDrainForTests,
   runWithDeadline,
+  stalledIntervalMs,
   TerminalNotifyError,
   UserNotifiedFailureError,
 } from "@/lib/core/queue";
@@ -51,6 +55,48 @@ describe("terminal job errors", () => {
 });
 
 describe("runWithDeadline", () => {
+  afterEach(() => {
+    resetWorkerDrainForTests();
+    delete process.env.BULLMQ_LOCK_GRACE_MS;
+    delete process.env.BULLMQ_STALLED_INTERVAL_MS;
+  });
+
+  it("aborts the handler only after the drain budget is signalled", async () => {
+    let aborted = false;
+    const task = runWithDeadline("job-drain", 60_000, async (signal) => {
+      expect(signal.aborted).toBe(false);
+      await new Promise<void>((resolve) => {
+        signal.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+            resolve();
+          },
+          { once: true }
+        );
+      });
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(aborted).toBe(false);
+    requestWorkerDrain();
+    await task;
+    expect(aborted).toBe(true);
+  });
+
+  it("keeps the BullMQ lock timings at 30s unless the env value is a positive integer", () => {
+    expect(lockGraceMs()).toBe(30_000);
+    expect(stalledIntervalMs()).toBe(30_000);
+    process.env.BULLMQ_LOCK_GRACE_MS = "0";
+    process.env.BULLMQ_STALLED_INTERVAL_MS = "nope";
+    expect(lockGraceMs()).toBe(30_000);
+    expect(stalledIntervalMs()).toBe(30_000);
+    process.env.BULLMQ_LOCK_GRACE_MS = "1000";
+    process.env.BULLMQ_STALLED_INTERVAL_MS = "1000";
+    expect(lockGraceMs()).toBe(1_000);
+    expect(stalledIntervalMs()).toBe(1_000);
+  });
+
   it("does not leave an unhandled rejection when the handler outlives the deadline", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {

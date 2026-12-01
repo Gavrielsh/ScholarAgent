@@ -2,6 +2,7 @@ import {
   WorkerLease,
   decideLeaseRefresh,
   isTransientRedisError,
+  REFRESH_LEASE_LUA,
   workerLeaseKey,
   type LeaseRedis,
   type LeaseRefreshDecision,
@@ -145,6 +146,45 @@ describe("WorkerLease", () => {
     const decision = await lease.refresh();
     expect(decision).toEqual({ action: "exit", reason: "expired" });
     expect(lost).toEqual(["expired"]);
+  });
+
+  it("release waits for an in-flight refresh before deleting the key", async () => {
+    const order: string[] = [];
+    let releaseRefresh: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let markStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const redis: LeaseRedis = {
+      async set() {
+        return "OK";
+      },
+      async eval(script) {
+        if (script === REFRESH_LEASE_LUA) {
+          order.push("refresh-start");
+          markStarted();
+          await gate;
+          order.push("refresh-end");
+          return 1;
+        }
+        order.push("release");
+        return 1;
+      },
+    };
+    const lease = new WorkerLease(redis, workerLeaseKey("chat"), () => undefined);
+    await lease.acquire();
+    const refreshing = lease.refresh();
+    await started;
+    const released = lease.release();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(order).toEqual(["refresh-start"]);
+    releaseRefresh();
+    await refreshing;
+    await released;
+    expect(order).toEqual(["refresh-start", "refresh-end", "release"]);
   });
 
   it("treats a non-connection Redis error as fatal", async () => {

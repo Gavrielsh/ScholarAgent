@@ -15,6 +15,7 @@
 import { randomUUID } from "node:crypto";
 
 import { Queue } from "bullmq";
+import Redis from "ioredis";
 import chalk from "chalk";
 import dotenv from "dotenv";
 import { SignJWT } from "jose";
@@ -200,7 +201,36 @@ async function waitForStatus(
   throw new Error(`status stayed ${last}`);
 }
 
+async function removeOwnQueueJobs(): Promise<void> {
+  if (jobIds.length === 0) return;
+  // sa_web can enqueue, but Job.remove() on a waiting job runs LREM, which
+  // that user is denied. The swallowed error in assertQueued left both
+  // accepted uploads on document-ingestion. The doc worker owns that queue.
+  const url = process.env.REDIS_DOC_WORKER_URL?.trim();
+  if (!url) throw new Error("REDIS_DOC_WORKER_URL is unset");
+  const redis = new Redis(url, {
+    maxRetriesPerRequest: 1,
+    connectTimeout: 5_000,
+    commandTimeout: 5_000,
+  });
+  const queue = new Queue(DOCUMENT_INGESTION_QUEUE_NAME, {
+    connection: { url, maxRetriesPerRequest: 1, connectTimeout: 5_000, commandTimeout: 5_000 },
+  });
+  try {
+    for (const id of jobIds) {
+      const bullId = uploadJobBullId(id);
+      await redis.del(`bull:${DOCUMENT_INGESTION_QUEUE_NAME}:${bullId}:lock`);
+      const job = await queue.getJob(bullId);
+      if (job) await job.remove();
+    }
+  } finally {
+    await queue.close().catch(() => undefined);
+    redis.disconnect();
+  }
+}
+
 async function cleanup(): Promise<void> {
+  await removeOwnQueueJobs();
   await withServiceClient(async (client) => {
     if (jobIds.length > 0) {
       await client.query(`DELETE FROM knowledge_base WHERE metadata->>'document_id' = ANY($1::text[])`, [

@@ -11,6 +11,9 @@
  */
 
 import { withSenderTransaction } from "@/lib/core/db";
+import { logError } from "@/lib/core/logger";
+import { appendChatEntries, hasStoredMessage } from "@/lib/domain/chat/session/history";
+import { redactPhone } from "@/lib/security/auth";
 import { sendWhatsAppTextMessage } from "@/lib/domain/whatsapp/client";
 import {
   interactiveMenuBody,
@@ -123,5 +126,42 @@ export async function resumeAssistantIfPresent(
     inboxMessageId: messageId,
     finalAttempt,
     send: (chunk) => sendStoredChunk("assistant", senderId, chunk.body, signal),
+    beforeMarkSent: () => persistUnstoredAssistant(senderId, key),
   });
+}
+
+/**
+ * Stores the assistant turn when a crash resumed the send before the
+ * transcript write. The outbox still holds the chunk bodies until the chunk
+ * is marked sent, and that mark is what clears them. A turn that is already
+ * stored is left as it is, so the original full answer wins over a replay.
+ */
+export async function persistUnstoredAssistant(senderId: string, baseKey: string): Promise<void> {
+  if (!baseKey.endsWith(":assistant")) return;
+  try {
+    if (await hasStoredMessage(senderId, baseKey)) return;
+    const content = await withSenderTransaction(senderId, async (client) => {
+      const result = await client.query<{ body: string | null }>(
+        `SELECT body FROM whatsapp_outbox
+          WHERE base_key = $1 AND sender_id = $2 AND body IS NOT NULL
+          ORDER BY sequence`,
+        [baseKey, senderId]
+      );
+      return result.rows.map((row) => row.body ?? "").join("");
+    });
+    if (!content) return;
+    await appendChatEntries(senderId, [
+      {
+        role: "assistant",
+        content,
+        timestamp: new Date().toISOString(),
+        messageId: baseKey,
+      },
+    ]);
+  } catch (err) {
+    logError("chat_history_outbound_persist_failed", err, {
+      senderId: redactPhone(senderId),
+      messageId: baseKey,
+    });
+  }
 }

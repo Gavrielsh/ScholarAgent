@@ -187,6 +187,9 @@ jobs:
           EMBEDDING_PROVIDER: mock
         run: npm run test:upload
 
+      - name: Graceful shutdown and recovery
+        run: npm run test:recovery
+
       - name: Inbox reliability
         run: npm run test:inbox
 

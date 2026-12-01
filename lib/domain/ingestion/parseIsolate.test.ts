@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { crc32 } from "node:zlib";
 import path from "node:path";
 
@@ -8,6 +9,7 @@ import {
   DocumentParseError,
   DOCX_MAX_ENTRIES,
   extractTextFromUpload,
+  resolveParseChildScript,
   spawnParseChild,
 } from "@/lib/domain/ingestion/parseIsolate";
 
@@ -307,5 +309,50 @@ describe("isolated PDF and DOCX parsing", () => {
         else process.env[name] = value;
       }
     }
+  });
+});
+
+function setNodeEnv(value: string | undefined): void {
+  const env = process.env as Record<string, string | undefined>;
+  if (value === undefined) delete env.NODE_ENV;
+  else env.NODE_ENV = value;
+}
+
+describe("resolveParseChildScript", () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousScript = process.env.PARSE_CHILD_SCRIPT;
+  const hang = path.join(process.cwd(), "scripts", "recovery", "hang-parse.mjs");
+  const outside = path.join(process.cwd(), "lib", "domain", "ingestion", "parseChild.mjs");
+
+  afterEach(() => {
+    setNodeEnv(previousNodeEnv);
+    if (previousScript === undefined) delete process.env.PARSE_CHILD_SCRIPT;
+    else process.env.PARSE_CHILD_SCRIPT = previousScript;
+  });
+
+  it("ignores PARSE_CHILD_SCRIPT in production", () => {
+    setNodeEnv("production");
+    process.env.PARSE_CHILD_SCRIPT = hang;
+    expect(resolveParseChildScript()).toBe(
+      path.join(process.cwd(), "lib", "domain", "ingestion", "parseChild.mjs")
+    );
+  });
+
+  it("rejects a script whose real path is outside scripts/recovery", () => {
+    setNodeEnv("test");
+    process.env.PARSE_CHILD_SCRIPT = outside;
+    expect(() => resolveParseChildScript()).toThrow(DocumentParseError);
+  });
+
+  it("accepts a script that stays inside scripts/recovery", () => {
+    setNodeEnv("test");
+    process.env.PARSE_CHILD_SCRIPT = hang;
+    expect(resolveParseChildScript()).toBe(fs.realpathSync(hang));
+  });
+
+  it("uses an explicit script path unchanged", () => {
+    setNodeEnv("test");
+    process.env.PARSE_CHILD_SCRIPT = hang;
+    expect(resolveParseChildScript(outside)).toBe(outside);
   });
 });
