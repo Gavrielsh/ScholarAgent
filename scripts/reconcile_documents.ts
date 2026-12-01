@@ -64,7 +64,10 @@ import {
   backfillDocumentChunks,
   closePool,
   findDocumentsMissingChunks,
+  findDocumentsWithStaleEmbeddings,
+  listStaleChildChunks,
   markDocumentReconcileFailure,
+  replaceStaleChunkEmbeddings,
   type DocumentRegistryRow,
 } from "@/lib/core/db";
 import {
@@ -73,7 +76,11 @@ import {
   planParentChildChunks,
   type ParentChildPlan,
 } from "@/lib/domain/ingestion/pipeline";
-import { embedTextBatch } from "@/lib/domain/ingestion/embeddings";
+import {
+  assertReembedProvider,
+  currentEmbeddingIdentity,
+  embedTextBatch,
+} from "@/lib/domain/ingestion/embeddings";
 import { parseNonNegativeInt, parsePositiveInt } from "@/lib/core/env";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { downloadWhatsAppMedia } from "@/lib/domain/whatsapp/client";
@@ -137,6 +144,10 @@ interface Options {
   sourceDir: string;
   allowMediaDownload: boolean;
   verbose: boolean;
+  /** Rewrite child vectors whose embedding identity is not the current one. */
+  reembedStale: boolean;
+  /** Permit --reembed-stale while EMBEDDING_PROVIDER=mock. */
+  allowMock: boolean;
 }
 
 const USAGE = `
@@ -147,6 +158,8 @@ Usage: npx tsx scripts/reconcile_documents.ts [options]
   --document-id=<uuid>      Reconcile a single document.
   --source-dir=<path>       Where to look for original files (default local_data/documents).
   --allow-media-download    Permit re-download from the WhatsApp Graph API.
+  --reembed-stale           Re-embed child chunks whose model stamp is not current.
+  --allow-mock              Allow --reembed-stale when EMBEDDING_PROVIDER=mock.
   --verbose                 Log per-chunk and resolution detail.
   --help                    Show this message.
 `.trimStart();
@@ -161,6 +174,8 @@ function parseArgs(argv: string[]): Options {
       : DEFAULT_SOURCE_DIR,
     allowMediaDownload: false,
     verbose: false,
+    reembedStale: false,
+    allowMock: false,
   };
 
   for (const arg of argv) {
@@ -179,6 +194,12 @@ function parseArgs(argv: string[]): Options {
         break;
       case "--allow-media-download":
         options.allowMediaDownload = true;
+        break;
+      case "--reembed-stale":
+        options.reembedStale = true;
+        break;
+      case "--allow-mock":
+        options.allowMock = true;
         break;
       case "--limit": {
         const parsed = Number.parseInt(rawValue ?? "", 10);
@@ -506,6 +527,8 @@ interface Metrics {
   documentsSkipped: number;
   documentsAlreadyPresent: number;
   documentsFailed: number;
+  documentsReembedded: number;
+  chunksReembedded: number;
 }
 
 type Outcome = "reconciled" | "skipped" | "already_present" | "failed" | "dry_run";
@@ -587,6 +610,7 @@ async function reconcileDocument(
   const result = await backfillDocumentChunks({
     documentId: document.documentId,
     classificationLevel: document.classificationLevel,
+    embeddingIdentity: currentEmbeddingIdentity(),
     chunks: records,
   });
 
@@ -619,6 +643,61 @@ async function reconcileDocument(
   return "reconciled";
 }
 
+/**
+ * Re-embeds stored child text. Does not re-chunk and does not need the source
+ * file. One document per transaction: either every stale child moves to the
+ * current identity, or the document is left as it was.
+ */
+async function reembedStaleDocuments(options: Options, metrics: Metrics): Promise<void> {
+  if (!options.dryRun) {
+    assertReembedProvider(options.allowMock);
+  }
+  const identity = currentEmbeddingIdentity();
+  console.log(`\n🔁  Scanning for chunks outside ${identity}…`);
+  const documents = await findDocumentsWithStaleEmbeddings({
+    identity,
+    limit: options.limit,
+    documentId: options.documentId,
+  });
+  if (documents.length === 0) {
+    console.log("  Nothing to re-embed — searchable chunks match the current identity.");
+    return;
+  }
+
+  for (const document of documents) {
+    const label = `${document.filename} (${document.documentId})`;
+    console.log(`\n→ ${label}  ${document.staleChunks} stale chunk(s)`);
+    try {
+      const chunks = await listStaleChildChunks(document.documentId, identity);
+      if (chunks.length === 0) {
+        console.log("    NOOP  stale chunks disappeared before re-embed");
+        continue;
+      }
+      if (options.dryRun) {
+        console.log(`    DRY   would re-embed ${chunks.length} chunk(s) as ${identity}`);
+        continue;
+      }
+      const vectors = await embedChunksInSlices(
+        chunks.map((chunk) => chunk.content),
+        options
+      );
+      const updated = await replaceStaleChunkEmbeddings({
+        documentId: document.documentId,
+        identity,
+        chunks: chunks.map((chunk, index) => ({ id: chunk.id, embedding: vectors[index]! })),
+      });
+      console.log(`    OK    re-embedded ${updated} chunk(s) as ${identity}`);
+      metrics.documentsReembedded += 1;
+      metrics.chunksReembedded += updated;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      logError("reconcile_reembed_failed", err, { documentId: document.documentId });
+      console.log(`    FAIL  ${reason}`);
+      metrics.documentsFailed += 1;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -634,6 +713,8 @@ async function run(): Promise<void> {
     documentsSkipped: 0,
     documentsAlreadyPresent: 0,
     documentsFailed: 0,
+    documentsReembedded: 0,
+    chunksReembedded: 0,
   };
 
   // Ctrl-C finishes the document in flight and still prints the summary; killing
@@ -687,6 +768,10 @@ async function run(): Promise<void> {
         metrics.documentsFailed += 1;
       }
     }
+
+    if (options.reembedStale && !stopRequested) {
+      await reembedStaleDocuments(options, metrics);
+    }
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
@@ -701,6 +786,8 @@ async function run(): Promise<void> {
   console.log(`  chunks created      : ${metrics.chunksCreated}`);
   console.log(`  skipped (no source) : ${metrics.documentsSkipped}`);
   console.log(`  already populated   : ${metrics.documentsAlreadyPresent}`);
+  console.log(`  documents reembedded: ${metrics.documentsReembedded}`);
+  console.log(`  chunks reembedded   : ${metrics.chunksReembedded}`);
   console.log(`  failed              : ${metrics.documentsFailed}`);
   console.log(`  elapsed             : ${(elapsedMs / 1000).toFixed(1)}s`);
   console.log("───────────────────────────────────────────────\n");

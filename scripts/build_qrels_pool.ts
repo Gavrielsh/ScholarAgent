@@ -25,6 +25,8 @@ import { fileURLToPath } from "node:url";
 import chalk from "chalk";
 import dotenv from "dotenv";
 
+import { assertCorpusEmbeddingIdentity } from "@/lib/core/db";
+import { currentEmbeddingIdentity } from "@/lib/domain/ingestion/embeddings";
 import { embedQueryOnce, poolCandidates, ARM_IDS } from "@/lib/domain/ingestion/retrievalArms";
 import { chunkSourcePath, GOLDEN_DATASET } from "./data/golden_dataset";
 import type { QrelCandidate } from "./data/qrels";
@@ -74,6 +76,8 @@ async function main(): Promise<void> {
   if (!process.env.DATABASE_URL) {
     throw new Error("DATABASE_URL is not set. Put it in .env.local.");
   }
+
+  await assertCorpusEmbeddingIdentity(currentEmbeddingIdentity());
 
   const byTier = GOLDEN_DATASET.reduce<Record<string, number>>((acc, r) => {
     acc[r.golden.user_tier] = (acc[r.golden.user_tier] ?? 0) + 1;

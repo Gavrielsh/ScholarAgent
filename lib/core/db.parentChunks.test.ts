@@ -207,7 +207,18 @@ describe("insertDocumentWithChunks — parent/child shape validation", () => {
     classificationLevel: L2,
     writePermissionLevel: 1 as AccessLevel,
     documentMetadata: {},
+    embeddingIdentity: "gemini:gemini-embedding-001:768",
   };
+
+  it("rejects a child vector with no embedding identity before opening a transaction", async () => {
+    await expect(
+      insertDocumentWithChunks({
+        ...base,
+        embeddingIdentity: "",
+        chunks: [chunk()],
+      })
+    ).rejects.toThrow(/not safe to store/);
+  });
 
   it("rejects a child whose parent is inserted after it", async () => {
     await expect(
@@ -375,6 +386,7 @@ describe("backfillDocumentChunks — parent/child shape validation", () => {
       backfillDocumentChunks({
         documentId: DOC,
         classificationLevel: L2,
+        embeddingIdentity: "gemini:gemini-embedding-001:768",
         chunks: [child({ parentIndex: 1 }), parent()],
       })
     ).rejects.toThrow(/parents must precede/i);
@@ -385,6 +397,7 @@ describe("backfillDocumentChunks — parent/child shape validation", () => {
       backfillDocumentChunks({
         documentId: DOC,
         classificationLevel: L2,
+        embeddingIdentity: "gemini:gemini-embedding-001:768",
         chunks: [child({ parentIndex: undefined }), child()],
       })
     ).rejects.toThrow(/not a parent row/i);
@@ -392,7 +405,12 @@ describe("backfillDocumentChunks — parent/child shape validation", () => {
 
   it("refuses an empty chunk set", async () => {
     await expect(
-      backfillDocumentChunks({ documentId: DOC, classificationLevel: L2, chunks: [] })
+      backfillDocumentChunks({
+        documentId: DOC,
+        classificationLevel: L2,
+        embeddingIdentity: "gemini:gemini-embedding-001:768",
+        chunks: [],
+      })
     ).rejects.toThrow(/zero chunks/i);
   });
 });

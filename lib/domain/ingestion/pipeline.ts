@@ -27,7 +27,7 @@ import {
 import { parseNonNegativeInt, parsePositiveInt } from "@/lib/core/env";
 import { TerminalNotifyError, UserNotifiedFailureError } from "@/lib/core/queue";
 import { abortableSleep, isAbortError, isHttpTimeoutError } from "@/lib/core/http/fetchWithTimeout";
-import { embedTextBatch } from "@/lib/domain/ingestion/embeddings";
+import { currentEmbeddingIdentity, embedTextBatch } from "@/lib/domain/ingestion/embeddings";
 import {
   assertMimeMatchesContent,
   DocumentParseError,
@@ -676,6 +676,7 @@ export async function ingestDocument(input: UploadDocumentInput): Promise<Upload
     classificationLevel: input.classificationLevel,
     writePermissionLevel: input.uploadedByPermissionLevel,
     documentMetadata: input.extraMetadata ?? {},
+    embeddingIdentity: currentEmbeddingIdentity(),
     // Parents first (FK order); insertDocumentWithChunks asserts the ordering.
     chunks: buildParentChildRecords({
       parents,
@@ -1081,6 +1082,7 @@ async function handleDocumentIngestion(
       uploaded_via: "whatsapp",
       caption: event.caption,
     },
+    embeddingIdentity: currentEmbeddingIdentity(),
     chunks: records,
   });
 

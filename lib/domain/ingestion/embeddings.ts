@@ -20,9 +20,63 @@ interface GeminiBatchEmbeddingResponse {
   embeddings?: Array<{ values?: number[] }>;
 }
 
-const EMBEDDING_MODEL =
-  process.env.GEMINI_EMBEDDING_MODEL ?? "gemini-embedding-001";
-const EMBEDDING_DIMENSION = 768;
+export const EMBEDDING_DIMENSION = 768;
+const DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001";
+const EMBEDDING_IDENTITY_PATTERN = /^[a-z0-9_.:-]{1,128}$/;
+
+/**
+ * Model name read on each call. A blank `GEMINI_EMBEDDING_MODEL=` is the
+ * default: `??` would keep the empty string, and the request URL would be
+ * `models/:embedContent`.
+ */
+export function embeddingModelName(): string {
+  const raw = process.env.GEMINI_EMBEDDING_MODEL?.trim();
+  return raw ? raw : DEFAULT_EMBEDDING_MODEL;
+}
+
+/**
+ * Space stamp stored on a chunk and required by the dense leg.
+ * `provider:model:768`. Mock is `mock:mock:768` so it cannot share a label
+ * with a Gemini model of the same length.
+ */
+export function currentEmbeddingIdentity(): string {
+  const provider = embeddingProvider();
+  const model = provider === "mock" ? "mock" : embeddingModelName();
+  const identity = `${provider}:${model}:${EMBEDDING_DIMENSION}`;
+  if (!EMBEDDING_IDENTITY_PATTERN.test(identity)) {
+    throw new Error(
+      `Embedding identity ${JSON.stringify(identity)} is not safe to store. ` +
+        "Use letters, digits, dots, underscores, colons, and hyphens."
+    );
+  }
+  return identity;
+}
+
+/**
+ * A parent (no vector) is not stale. A stored vector is stale when its stamp
+ * is not the caller's current identity, including a missing stamp.
+ */
+export function embeddingIsStale(
+  row: {
+    hasEmbedding: boolean;
+    embeddingModel: string | null;
+    embeddingDimensions: number | null;
+  },
+  identity: string
+): boolean {
+  if (!row.hasEmbedding) return false;
+  return row.embeddingModel !== identity || row.embeddingDimensions !== EMBEDDING_DIMENSION;
+}
+
+/** Re-embed writes vectors. Mock must not overwrite a real corpus by accident. */
+export function assertReembedProvider(allowMock: boolean): void {
+  if (isMockEmbeddingProvider() && !allowMock) {
+    throw new Error(
+      "Refusing to re-embed with EMBEDDING_PROVIDER=mock. " +
+        "Pass --allow-mock to overwrite stored vectors with the mock space."
+    );
+  }
+}
 
 /** Never used in an error string — see `EMBEDDING_LABEL`. */
 const EMBEDDING_TIMEOUT_MS = parsePositiveInt(process.env.EMBEDDING_TIMEOUT_MS, 15_000);
@@ -31,7 +85,9 @@ const EMBEDDING_BATCH_TIMEOUT_MS = parsePositiveInt(
   process.env.EMBEDDING_BATCH_TIMEOUT_MS,
   45_000
 );
-const EMBEDDING_LABEL = `GeminiEmbeddings(${EMBEDDING_MODEL})`;
+function embeddingLabel(): string {
+  return `GeminiEmbeddings(${embeddingModelName()})`;
+}
 
 // Aggressive exponential backoff delays to prevent 429 Rate Limit crashes
 const RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 32000] as const;
@@ -45,7 +101,12 @@ const RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 32000] as const;
 const EMBEDDING_CACHE_MAX_ENTRIES = parsePositiveInt(process.env.EMBEDDING_CACHE_MAX, 5_000);
 const embeddingCache = new Map<string, number[]>();
 
-function cacheGet(key: string): number[] | undefined {
+function cacheKey(identity: string, text: string): string {
+  return `${identity}\u0000${text}`;
+}
+
+function cacheGet(identity: string, text: string): number[] | undefined {
+  const key = cacheKey(identity, text);
   const hit = embeddingCache.get(key);
   if (hit === undefined) return undefined;
   // Re-insert to mark as most-recently-used.
@@ -54,12 +115,27 @@ function cacheGet(key: string): number[] | undefined {
   return hit;
 }
 
-function cacheSet(key: string, value: number[]): void {
+/** Test seam. Production reads go through `embedText`. */
+export function cachedEmbedding(identity: string, text: string): number[] | undefined {
+  return cacheGet(identity, text.trim());
+}
+
+/** Test seam. A vector of the wrong length is not stored, matching `cacheSet`. */
+export function rememberEmbedding(identity: string, text: string, vector: number[]): void {
+  cacheSet(identity, text.trim(), vector);
+}
+
+export function clearEmbeddingCache(): void {
+  embeddingCache.clear();
+}
+
+function cacheSet(identity: string, text: string, value: number[]): void {
   // Never cache a degenerate vector: doing so permanently poisons this key for
   // the life of the process, and every later caller would throw on insert
   // because an empty vector cannot be serialised to a pgvector literal.
   if (value.length !== EMBEDDING_DIMENSION) return;
 
+  const key = cacheKey(identity, text);
   if (embeddingCache.has(key)) embeddingCache.delete(key);
   embeddingCache.set(key, value);
 
@@ -170,7 +246,7 @@ function endpoint(path: string): string {
   if (!apiKey) {
     throw new Error("Missing GEMINI_API_KEY environment variable.");
   }
-  return `https://generativelanguage.googleapis.com/v1beta/models/${EMBEDDING_MODEL}:${path}?key=${apiKey}`;
+  return `https://generativelanguage.googleapis.com/v1beta/models/${embeddingModelName()}:${path}?key=${apiKey}`;
 }
 
 export async function embedText(text: string, signal?: AbortSignal): Promise<number[]> {
@@ -182,9 +258,10 @@ export async function embedText(text: string, signal?: AbortSignal): Promise<num
 
   // Before the cache: deterministic, so there is nothing to amortise, and this
   // keeps the mock out of the cache the real provider shares.
+  const identity = currentEmbeddingIdentity();
   if (isMockEmbeddingProvider()) return mockEmbedding(trimmed);
 
-  const cached = cacheGet(trimmed);
+  const cached = cacheGet(identity, trimmed);
   if (cached) return cached;
 
   for (let attempt = 0; attempt < RETRY_DELAYS_MS.length + 1; attempt++) {
@@ -197,7 +274,7 @@ export async function embedText(text: string, signal?: AbortSignal): Promise<num
           outputDimensionality: EMBEDDING_DIMENSION,
         }),
         timeoutMs: EMBEDDING_TIMEOUT_MS,
-        label: EMBEDDING_LABEL,
+        label: embeddingLabel(),
         signal,
       });
 
@@ -208,7 +285,7 @@ export async function embedText(text: string, signal?: AbortSignal): Promise<num
         throw new Error(`Gemini embedding failed: ${response.status} ${response.body}`);
       }
 
-      const json = parseJsonBody<GeminiEmbeddingResponse>(response.body, EMBEDDING_LABEL);
+      const json = parseJsonBody<GeminiEmbeddingResponse>(response.body, embeddingLabel());
       const values = json.embedding?.values ?? [];
       if (values.length > 0 && values.length !== EMBEDDING_DIMENSION) {
         throw new Error(
@@ -216,7 +293,7 @@ export async function embedText(text: string, signal?: AbortSignal): Promise<num
         );
       }
 
-      cacheSet(trimmed, values);
+      cacheSet(identity, trimmed, values);
       return values;
     } catch (err: unknown) {
       if (attempt < RETRY_DELAYS_MS.length && isRetryable(err, signal)) {
@@ -267,11 +344,15 @@ export async function embedTextBatch(
 
   // After the blank check, so the mock enforces the same index-alignment
   // contract the real provider does rather than hiding a caller's bug in CI.
+  const identity = currentEmbeddingIdentity();
   if (isMockEmbeddingProvider()) return normalized.map((t) => mockEmbedding(t));
 
   // De-duplicate before hitting the API: repeated boilerplate (headers, footers)
-  // is common across chunks of the same document.
-  const missingTexts = [...new Set(normalized.filter((text) => !embeddingCache.has(text)))];
+  // is common across chunks of the same document. The key includes the model
+  // so a process that embeds under two identities cannot reuse the other space.
+  const missingTexts = [
+    ...new Set(normalized.filter((text) => !embeddingCache.has(cacheKey(identity, text)))),
+  ];
 
   if (missingTexts.length > 0) {
     let batchSuccess = false;
@@ -283,13 +364,13 @@ export async function embedTextBatch(
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             requests: missingTexts.map((text) => ({
-              model: `models/${EMBEDDING_MODEL}`,
+              model: `models/${embeddingModelName()}`,
               content: { parts: [{ text }] },
               outputDimensionality: EMBEDDING_DIMENSION,
             })),
           }),
           timeoutMs: EMBEDDING_BATCH_TIMEOUT_MS,
-          label: EMBEDDING_LABEL,
+          label: embeddingLabel(),
           signal,
         });
 
@@ -300,7 +381,7 @@ export async function embedTextBatch(
           throw new Error(`Batch embed HTTP ${response.status} ${response.body}`);
         }
 
-        const json = parseJsonBody<GeminiBatchEmbeddingResponse>(response.body, EMBEDDING_LABEL);
+        const json = parseJsonBody<GeminiBatchEmbeddingResponse>(response.body, embeddingLabel());
         const vectors = json.embeddings ?? [];
         if (vectors.length !== missingTexts.length) {
           throw new Error(
@@ -315,7 +396,7 @@ export async function embedTextBatch(
               `Gemini embedding dimension mismatch: got ${values.length}, expected ${EMBEDDING_DIMENSION}.`
             );
           }
-          cacheSet(missingTexts[idx], values);
+          cacheSet(identity, missingTexts[idx], values);
         });
 
         batchSuccess = true;
@@ -353,7 +434,7 @@ export async function embedTextBatch(
   // Reconstruct in the caller's order. `normalized` (not `missingTexts`) is the
   // ordered basis, so cache hits and misses interleave correctly.
   return normalized.map((text) => {
-    const vector = cacheGet(text);
+    const vector = cacheGet(identity, text);
     if (!vector) {
       // Reachable when the provider returned an empty vector for one input:
       // cacheSet refuses to store it, so fail loudly here rather than handing

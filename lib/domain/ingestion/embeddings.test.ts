@@ -1,4 +1,14 @@
-import { isMockEmbeddingProvider, mockEmbedding } from "@/lib/domain/ingestion/embeddings";
+import {
+  assertReembedProvider,
+  cachedEmbedding,
+  clearEmbeddingCache,
+  currentEmbeddingIdentity,
+  embeddingIsStale,
+  embeddingModelName,
+  isMockEmbeddingProvider,
+  mockEmbedding,
+  rememberEmbedding,
+} from "@/lib/domain/ingestion/embeddings";
 
 /**
  * The deterministic offline embedding provider that makes the CI
@@ -11,10 +21,14 @@ import { isMockEmbeddingProvider, mockEmbedding } from "@/lib/domain/ingestion/e
  */
 
 const ORIGINAL = process.env.EMBEDDING_PROVIDER;
+const ORIGINAL_MODEL = process.env.GEMINI_EMBEDDING_MODEL;
 
 afterEach(() => {
   if (ORIGINAL === undefined) delete process.env.EMBEDDING_PROVIDER;
   else process.env.EMBEDDING_PROVIDER = ORIGINAL;
+  if (ORIGINAL_MODEL === undefined) delete process.env.GEMINI_EMBEDDING_MODEL;
+  else process.env.GEMINI_EMBEDDING_MODEL = ORIGINAL_MODEL;
+  clearEmbeddingCache();
 });
 
 describe("isMockEmbeddingProvider", () => {
@@ -85,5 +99,86 @@ describe("mockEmbedding", () => {
     // every chunk would look identical to every query.
     const dot = a.reduce((acc, x, i) => acc + x * b[i]!, 0);
     expect(Math.abs(dot)).toBeLessThan(0.5);
+  });
+});
+
+describe("currentEmbeddingIdentity", () => {
+  it("reads the provider at call time and keeps mock out of the Gemini label", () => {
+    process.env.EMBEDDING_PROVIDER = "mock";
+    process.env.GEMINI_EMBEDDING_MODEL = "gemini-embedding-001";
+    expect(currentEmbeddingIdentity()).toBe("mock:mock:768");
+
+    process.env.EMBEDDING_PROVIDER = "gemini";
+    expect(currentEmbeddingIdentity()).toBe("gemini:gemini-embedding-001:768");
+  });
+
+  it("treats a blank model as the default", () => {
+    process.env.EMBEDDING_PROVIDER = "gemini";
+    process.env.GEMINI_EMBEDDING_MODEL = "   ";
+    expect(embeddingModelName()).toBe("gemini-embedding-001");
+    expect(currentEmbeddingIdentity()).toBe("gemini:gemini-embedding-001:768");
+  });
+
+  it("refuses a model name the database check would reject", () => {
+    process.env.EMBEDDING_PROVIDER = "gemini";
+    process.env.GEMINI_EMBEDDING_MODEL = "Gemini Embedding";
+    expect(() => currentEmbeddingIdentity()).toThrow(/not safe to store/);
+  });
+});
+
+describe("embeddingIsStale", () => {
+  const current = "gemini:gemini-embedding-001:768";
+
+  it("ignores a parent row and flags every other space, including a missing stamp", () => {
+    expect(
+      embeddingIsStale(
+        { hasEmbedding: false, embeddingModel: null, embeddingDimensions: null },
+        current
+      )
+    ).toBe(false);
+    expect(
+      embeddingIsStale(
+        { hasEmbedding: true, embeddingModel: current, embeddingDimensions: 768 },
+        current
+      )
+    ).toBe(false);
+    expect(
+      embeddingIsStale(
+        { hasEmbedding: true, embeddingModel: "legacy:unversioned:768", embeddingDimensions: 768 },
+        current
+      )
+    ).toBe(true);
+    expect(
+      embeddingIsStale(
+        { hasEmbedding: true, embeddingModel: null, embeddingDimensions: null },
+        current
+      )
+    ).toBe(true);
+    expect(
+      embeddingIsStale(
+        { hasEmbedding: true, embeddingModel: current, embeddingDimensions: 3072 },
+        current
+      )
+    ).toBe(true);
+  });
+});
+
+describe("embedding cache identity", () => {
+  it("does not return a vector stored under a different model", () => {
+    const vector = mockEmbedding("shared text");
+    rememberEmbedding("gemini:gemini-embedding-001:768", "shared text", vector);
+    expect(cachedEmbedding("mock:mock:768", "shared text")).toBeUndefined();
+    expect(cachedEmbedding("gemini:gemini-embedding-001:768", "shared text")).toEqual(vector);
+  });
+});
+
+describe("assertReembedProvider", () => {
+  it("refuses mock unless the caller opts in", () => {
+    process.env.EMBEDDING_PROVIDER = "mock";
+    expect(() => assertReembedProvider(false)).toThrow(/Pass --allow-mock/);
+    expect(() => assertReembedProvider(true)).not.toThrow();
+
+    process.env.EMBEDDING_PROVIDER = "gemini";
+    expect(() => assertReembedProvider(false)).not.toThrow();
   });
 });

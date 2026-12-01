@@ -49,7 +49,9 @@ import {
   type MeanStd,
   type RelevanceGrade,
 } from "@/lib/core/irMetrics";
+import { assertCorpusEmbeddingIdentity } from "@/lib/core/db";
 import { computeDls } from "@/lib/core/telemetry";
+import { currentEmbeddingIdentity } from "@/lib/domain/ingestion/embeddings";
 import { getLlmAdapter } from "@/lib/domain/chat/llm";
 import {
   ARM_IDS,
@@ -431,6 +433,8 @@ async function main(): Promise<void> {
     console.error(chalk.bold("  Finish annotating, or pass --allow-partial-qrels to proceed anyway.\n"));
     process.exit(1);
   }
+
+  await assertCorpusEmbeddingIdentity(currentEmbeddingIdentity());
 
   const judgeUsed = (process.env.LLM_PROVIDER ?? "mock").toLowerCase() !== "mock";
 
