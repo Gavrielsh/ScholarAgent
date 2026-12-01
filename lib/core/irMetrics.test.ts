@@ -5,6 +5,7 @@ import {
   percentile,
   recallAtK,
   reciprocalRank,
+  unjudgedAtK,
   type RelevanceGrade,
 } from "@/lib/core/irMetrics";
 
@@ -17,6 +18,20 @@ const JUDGED = new Map<string, RelevanceGrade>([
 ]);
 
 const NO_RELEVANT = new Map<string, RelevanceGrade>([["x", 0], ["y", 0]]);
+
+describe("unjudgedAtK", () => {
+  it("treats a grade of 0 as judged and counts an id the map does not contain", () => {
+    expect(unjudgedAtK(["a", "b", "missing"], JUDGED, 3)).toBeCloseTo(1 / 3, 10);
+  });
+
+  it("does not let a repeated id take a slot", () => {
+    expect(unjudgedAtK(["missing", "missing", "a"], JUDGED, 2)).toBeCloseTo(0.5, 10);
+  });
+
+  it("is unestimable for an empty top k", () => {
+    expect(unjudgedAtK([], JUDGED, 10)).toBeNaN();
+  });
+});
 
 describe("recallAtK", () => {
   it("counts relevant hits against every relevant chunk that exists", () => {

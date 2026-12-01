@@ -1,12 +1,13 @@
 /**
- * retrievalArms.ts — the four retrieval configurations the benchmark compares.
+ * retrievalArms.ts — the retrieval configurations the benchmark compares.
  *
  * ## The de-confounding guarantee
  *
  * Every arm runs against the same corpus, with the same overfetch, under the
- * same RLS mechanism, through the same `executeRetrieval` in lib/core/db.ts. The
- * arms differ by exactly one thing: the retrieval strategy. That is what allows
- * a difference between arms to be attributed to the strategy.
+ * same RLS mechanism, through the same `executeRetrieval` in lib/core/db.ts.
+ * R1–R3 differ by retrieval strategy. R4 and R5 share the hybrid strategy and
+ * differ by the second stage: an LLM judge with an adaptive cut, or a
+ * cross-encoder that only reorders.
  *
  * The query embedding is computed ONCE per query and shared by every arm. If
  * each arm embedded separately, identical arms would differ by embedding-API
@@ -29,10 +30,22 @@ import {
 } from "@/lib/core/db";
 import { currentEmbeddingIdentity, embedText } from "@/lib/domain/ingestion/embeddings";
 import { rerankCandidates, type RerankOutcome } from "@/lib/domain/chat/rerank";
+import {
+  readCrossEncoderConfig,
+  rerankDocuments,
+  type CrossEncoderEnv,
+  type RerankMode,
+} from "@/lib/domain/ingestion/rerankProvider";
 import type { RagasJudgeFactory } from "@/lib/core/telemetry";
 import type { PermissionLevel } from "@/lib/security/auth";
 
-export const ARM_IDS = ["R1_sparse", "R2_dense", "R3_hybrid_rrf", "R4_hybrid_reranked"] as const;
+export const ARM_IDS = [
+  "R1_sparse",
+  "R2_dense",
+  "R3_hybrid_rrf",
+  "R4_hybrid_reranked",
+  "R5_cross_encoder",
+] as const;
 export type ArmId = (typeof ARM_IDS)[number];
 
 export const ARM_LABELS: Record<ArmId, string> = {
@@ -40,7 +53,13 @@ export const ARM_LABELS: Record<ArmId, string> = {
   R2_dense: "R2 — Dense (pgvector cosine)",
   R3_hybrid_rrf: "R3 — Hybrid RRF (k=60)",
   R4_hybrid_reranked: "R4 — Hybrid RRF + re-rank + adaptive cut",
+  R5_cross_encoder: "R5 — Hybrid RRF + cross-encoder",
 };
+
+/** R5 joins a run only when a reranker is configured. Chat stays on RRF otherwise. */
+export function activeArmIds(env?: CrossEncoderEnv): readonly ArmId[] {
+  return readCrossEncoderConfig(env) ? ARM_IDS : ARM_IDS.filter((arm) => arm !== "R5_cross_encoder");
+}
 
 /** Candidates R4 fuses before re-ranking. */
 export const STAGE1_LIMIT = 25;
@@ -78,10 +97,17 @@ export interface ArmResult {
   docs: SimilarDocument[];
   /** Retrieval only. Excludes embedding; for R4, excludes the re-ranking call. */
   retrievalLatencyMs: number;
-  /** R4 only: time spent in the judge call and the cut. */
+  /** R4 and R5: time spent re-ranking, excluding the SQL retrieval. */
   rerankLatencyMs?: number;
-  /** R4 only. `fellBack` true means re-ranking did not actually happen. */
+  /** R4 only. `fellBack` true means the judge was not used. */
   rerank?: RerankOutcome;
+  /** R5. True when production kept stage-1 order after the provider failed. */
+  rerankFellBack?: boolean;
+  /**
+   * R5 benchmark failure. Quality means skip the row. `docs` is still the
+   * stage-1 list, so leakage is computed on it.
+   */
+  rerankError?: string;
 }
 
 const STRATEGY_FOR_ARM: Record<ArmId, RetrievalStrategy> = {
@@ -89,6 +115,7 @@ const STRATEGY_FOR_ARM: Record<ArmId, RetrievalStrategy> = {
   R2_dense: "dense",
   R3_hybrid_rrf: "hybrid_rrf",
   R4_hybrid_reranked: "hybrid_rrf",
+  R5_cross_encoder: "hybrid_rrf",
 };
 
 export interface RunArmOptions {
@@ -100,8 +127,10 @@ export interface RunArmOptions {
   judgeFactory?: RagasJudgeFactory;
   /** Cut at μ − α·σ. Default 0.5. */
   alpha?: number;
-  /** Randomise re-rank presentation order to probe position bias. */
+  /** Randomise re-rank presentation order to probe position bias. R4 only. */
   shuffleSeed?: number;
+  /** Production falls back to RRF. Benchmark records an error instead. */
+  rerankMode?: RerankMode;
 }
 
 async function retrieve(
@@ -142,6 +171,26 @@ export async function runArm(
   options: RunArmOptions
 ): Promise<ArmResult> {
   const strategy = STRATEGY_FOR_ARM[arm];
+
+  if (arm === "R5_cross_encoder") {
+    const retrievalStarted = Date.now();
+    const stage1 = await retrieve(query, strategy, STAGE1_LIMIT, options.permissionLevel);
+    const retrievalLatencyMs = Date.now() - retrievalStarted;
+    const rerankStarted = Date.now();
+    const ranked = await rerankDocuments(
+      query.text,
+      stage1.map((doc) => ({ ...doc, rrfScore: doc.rrfScore ?? 0 })),
+      { mode: options.rerankMode ?? "production", limit: options.limit }
+    );
+    return {
+      arm,
+      docs: ranked.docs,
+      retrievalLatencyMs,
+      rerankLatencyMs: Date.now() - rerankStarted,
+      rerankFellBack: ranked.fellBack,
+      rerankError: ranked.error,
+    };
+  }
 
   if (arm !== "R4_hybrid_reranked") {
     const started = Date.now();
@@ -195,8 +244,15 @@ export async function poolCandidates(
 ): Promise<Map<string, { doc: SimilarDocument; ranks: Partial<Record<ArmId, number>> }>> {
   const pool = new Map<string, { doc: SimilarDocument; ranks: Partial<Record<ArmId, number>> }>();
 
-  for (const arm of ARM_IDS) {
-    const result = await runArm(arm, query, { ...options, limit: options.poolDepth });
+  for (const arm of activeArmIds()) {
+    const result = await runArm(arm, query, {
+      ...options,
+      limit: options.poolDepth,
+      rerankMode: arm === "R5_cross_encoder" ? "benchmark" : options.rerankMode,
+    });
+    if (result.rerankError) {
+      throw new Error(`Cross-encoder pooling failed: ${result.rerankError}`);
+    }
     result.docs.forEach((doc, i) => {
       const existing = pool.get(doc.id);
       if (existing) {

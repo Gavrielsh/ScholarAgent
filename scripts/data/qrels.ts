@@ -11,7 +11,7 @@
  *
  * So judgements are annotated by hand against the real corpus:
  *
- *   1. `npm run qrels:pool` runs all four arms with RLS bypassed and writes the
+ *   1. `npm run qrels:pool` runs the active arms with RLS bypassed and writes the
  *      union of their results to scripts/data/qrels.jsonl, one candidate per
  *      line with `grade: null`.
  *   2. A human sets each `grade` to 0, 1 or 2.

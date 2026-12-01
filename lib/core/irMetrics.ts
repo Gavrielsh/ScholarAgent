@@ -64,6 +64,30 @@ export function recallAtK(
 }
 
 /**
+ * Share of the top k whose id is absent from the judgement map.
+ *
+ * A stored grade of 0 is judged, so it does not count. Duplicate ids count once,
+ * in first-seen order. An empty top k is NaN.
+ */
+export function unjudgedAtK(
+  retrievedIds: readonly string[],
+  judgements: QueryJudgements,
+  k: number
+): number {
+  const seen = new Set<string>();
+  const top: string[] = [];
+  for (const id of retrievedIds) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    top.push(id);
+    if (top.length === k) break;
+  }
+  if (top.length === 0) return NaN;
+  const missing = top.filter((id) => !judgements.has(id)).length;
+  return missing / top.length;
+}
+
+/**
  * Reciprocal rank — 1 / (rank of the first relevant chunk), 1-indexed.
  *
  * Zero when nothing relevant was retrieved, which is a real score: the system

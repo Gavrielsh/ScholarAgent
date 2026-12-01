@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 392 tests across 35 suites, no DB or network needed
+npm test                # jest — 410 tests across 36 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -97,10 +97,12 @@ lib/security/                Cross-cutting, enforced independently of any domain
 lib/domain/
   chat/     agent.ts (lexical intent routing + bounded admin handlers),
             rag.ts (baseline RAG), llm.ts (all four providers, token usage),
-            rerank.ts (benchmark arm R4 only — not on the live chat path),
+            rerank.ts (benchmark arm R4 only — the LLM pointwise judge),
             knowledgeGaps.ts, state.ts (ChatMessage leaf), session/
   ingestion/pipeline.ts (chunking, extraction, ingest), embeddings.ts,
-            retrieval.ts, retrievalArms.ts, worker.ts
+            retrieval.ts, retrievalArms.ts (R1–R5; R5 only when configured),
+            rerankProvider.ts (Cohere or self-hosted Jina; chat default off),
+            worker.ts
   whatsapp/ webhook.ts (parsing/safety), worker.ts (the real work), inbox.ts,
             outbox.ts, dispatch.ts (the live send switch), sweep.ts, client.ts, types.ts
   admin/    auditLogs.ts
@@ -335,7 +337,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **392 tests, 35 suites, all passing**, in roughly
+`npm test` is the baseline: **410 tests, 36 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -347,7 +349,7 @@ lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterat
 lib/security/         auth, crypto, guardrails
 lib/domain/chat/      agent, knowledgeGaps, rag, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
-                      parseIsolate, uploadJob, worker
+                      parseIsolate, uploadJob, worker, rerankProvider
 app/api/upload/       route (202 accept + job status)
 lib/domain/whatsapp/  webhook, worker, inbox, outbox, dispatch, sweep
 migrations/           checksum
@@ -416,11 +418,16 @@ module boundaries on purpose.
 - **WhatsApp user management is strictly hierarchical.** `canManagePermissionLevel`
   lets a tier act only on tiers below it; L1 cannot touch a peer L1, and L0
   accounts are not provisioned or removed over WhatsApp.
-- **Retrieval arms share one code path.** All four arms in
+- **Retrieval arms share one code path.** R1–R5 in
   `lib/domain/ingestion/retrievalArms.ts` go through the same `executeRetrieval`
-  in `lib/core/db.ts` and differ only by `strategy`; the query embedding is
+  in `lib/core/db.ts`. R1–R3 differ by `strategy`; R4 and R5 share hybrid
+  retrieval and differ only in the second stage. The query embedding is
   computed once and shared. That de-confounding is what makes the benchmark
   comparable — do not give an arm its own retrieval path or its own embedding.
+  R5 (`rerankProvider.ts`) is off unless `RERANK_PROVIDER` is set. It reorders
+  the 25 hybrid candidates and never widens the set RLS returned. Chat uses
+  the same provider only when that flag is on, after the DLS strip, with a
+  2s timeout and no retry.
 - **Re-rank filtering never uses the `similarity` column.** It holds
   `1 − cosine` for dense rows and `ts_rank_cd` for lexical rows, which share no
   scale. Filter on re-rank scores or `rrfScore` only
@@ -436,8 +443,9 @@ module boundaries on purpose.
   routes on regex/heuristics; the model never picks a tool or retrieves twice.
   The only LLM calls besides the single RAG generation are in the L0/L1 admin
   handlers (analytics classification, history Q&A, daily summary) and the
-  background memory summariser. Re-ranking (`rerank.ts`) exists only as
-  benchmark arm R4.
+  background memory summariser. The LLM pointwise judge (`rerank.ts`) is
+  benchmark arm R4. The cross-encoder (`rerankProvider.ts`) is arm R5 and is
+  off on the chat path unless `RERANK_PROVIDER` is set.
 - **Default models**: `claude-sonnet-4-6` (`DEFAULT_MODEL` in `llm.ts`) and
   `gemini-3.5-flash` (`GeminiAdapter`), overridable via `CLAUDE_MODEL` /
   `GEMINI_MODEL`; fast tiers `claude-haiku-4-5` and `gemini-3.5-flash`.
