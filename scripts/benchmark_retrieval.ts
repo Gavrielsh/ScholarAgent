@@ -3,9 +3,10 @@
  *
  * ## Experiment 1 — retrieval quality
  *
- * Four arms over one shared corpus, differing by exactly one factor (the
- * retrieval strategy). Recall@3/5/10, MRR and NDCG@5 against hand-annotated
- * graded judgements, plus P50/P95 retrieval latency.
+ * R1–R4 over one shared corpus. R1–R3 differ by retrieval strategy; R4 adds the
+ * LLM judge. R5, a cross-encoder over the same hybrid candidates, runs only
+ * when RERANK_PROVIDER is configured and is omitted from this report otherwise.
+ * Recall@3/5/10, MRR, NDCG@5 and unjudged@10, plus P50/P95 retrieval latency.
  *
  * ## Experiment 2 — cross-tier leakage
  *
@@ -23,15 +24,17 @@
  * Arms R1–R3 are deterministic SQL over a fixed corpus: repeats return
  * identical rankings, so their quality metrics have standard deviation exactly
  * 0, and that is a statement about determinism, not reliability. Genuine
- * variance lives in latency, and in R4 when an LLM re-ranker is configured. The
- * report labels zero-variance cells so they are not read as tight confidence.
+ * variance lives in latency, in R4 when an LLM re-ranker is configured, and in
+ * R5 when a cross-encoder is configured. The report labels zero-variance cells
+ * so they are not read as tight confidence.
  *
  *   npm run benchmark
  *   npm run benchmark -- --repeats 5 --allow-partial-qrels
  *
  * Requires DATABASE_URL and GEMINI_API_KEY. The R4 re-ranking judge is the
  * LLM_PROVIDER adapter — the same provider that generates answers, so R4 is
- * exposed to self-preference bias (see lib/domain/chat/rerank.ts).
+ * exposed to self-preference bias (see lib/domain/chat/rerank.ts). R5 uses
+ * Cohere or a self-hosted Jina endpoint and is skipped when that is unset.
  */
 
 import { mkdir, writeFile } from "node:fs/promises";
@@ -46,6 +49,7 @@ import {
   percentile,
   recallAtK,
   reciprocalRank,
+  unjudgedAtK,
   type MeanStd,
   type RelevanceGrade,
 } from "@/lib/core/irMetrics";
@@ -54,8 +58,8 @@ import { computeDls } from "@/lib/core/telemetry";
 import { currentEmbeddingIdentity } from "@/lib/domain/ingestion/embeddings";
 import { getLlmAdapter } from "@/lib/domain/chat/llm";
 import {
-  ARM_IDS,
   ARM_LABELS,
+  activeArmIds,
   embedQueryOnce,
   runArm,
   RRF_K,
@@ -63,6 +67,7 @@ import {
   type ArmId,
   type EmbeddedQuery,
 } from "@/lib/domain/ingestion/retrievalArms";
+import { readCrossEncoderConfig } from "@/lib/domain/ingestion/rerankProvider";
 import { PERMISSION_ROLE } from "@/lib/security/auth";
 import { GOLDEN_DATASET, type EvalRecord } from "./data/golden_dataset";
 import { annotationIsComplete, loadQrels, NO_JUDGEMENTS, type QrelsLoadResult } from "./data/qrels";
@@ -102,6 +107,8 @@ interface Observation {
   recall: Record<number, number>;
   mrr: number;
   ndcg: number;
+  /** Share of the top 10 absent from the judgement map. NaN when the row failed. */
+  unjudged: number;
   retrievalLatencyMs: number;
   rerankLatencyMs: number | null;
   rerankFellBack: boolean | null;
@@ -127,6 +134,7 @@ async function observe(
     recall: {} as Record<number, number>,
     mrr: NaN,
     ndcg: NaN,
+    unjudged: NaN,
     retrievalLatencyMs: NaN,
     rerankLatencyMs: null as number | null,
     rerankFellBack: null as boolean | null,
@@ -141,8 +149,9 @@ async function observe(
       permissionLevel: record.userRole,
       judgeFactory: arm === "R4_hybrid_reranked" && useJudge ? getLlmAdapter : undefined,
       // Vary presentation order per repeat so R4's position bias shows up as
-      // variance rather than hiding behind a fixed ordering.
+      // variance rather than hiding behind a fixed ordering. R5 does not shuffle.
       shuffleSeed: arm === "R4_hybrid_reranked" ? repeat : undefined,
+      rerankMode: arm === "R5_cross_encoder" ? "benchmark" : undefined,
     });
 
     const ids = result.docs.map((d) => d.id);
@@ -153,10 +162,12 @@ async function observe(
 
     // Cross-tier check. computeDls counts chunks whose classification is more
     // privileged than the asking tier; under correct RLS this is always 0.
+    // A failed R5 still returns the stage-1 list, so this is filled either way.
     const dls = computeDls(
       { permissionLevel: record.userRole },
       result.docs.map((d) => ({ classificationLevel: d.classificationLevel }))
     );
+    const rerankError = result.rerankError ?? null;
 
     return {
       ...base,
@@ -164,11 +175,13 @@ async function observe(
       recall,
       mrr: reciprocalRank(ids, judgements),
       ndcg: ndcgAtK(ids, judgements, NDCG_CUTOFF),
+      unjudged: rerankError ? NaN : unjudgedAtK(ids, judgements, RETRIEVAL_LIMIT),
       retrievalLatencyMs: result.retrievalLatencyMs,
       rerankLatencyMs: result.rerankLatencyMs ?? null,
-      rerankFellBack: result.rerank?.fellBack ?? null,
+      rerankFellBack: result.rerank?.fellBack ?? result.rerankFellBack ?? null,
       unauthorizedChunks: dls.unauthorizedChunks,
       totalChunks: dls.totalChunks,
+      error: rerankError,
     };
   } catch (err) {
     return { ...base, error: err instanceof Error ? err.message : String(err) };
@@ -187,28 +200,37 @@ interface ArmSummary {
   recall: Record<number, MeanStd>;
   mrr: MeanStd;
   ndcg: MeanStd;
+  /** Mean share of the top 10 that the judgement map does not contain. */
+  unjudged: MeanStd;
   latencyP50: number;
   latencyP95: number;
   rerankLatencyP50: number | null;
+  rerankLatencyP95: number | null;
   rerankFallbacks: number;
   /** Observations where a chunk above the asking tier was returned. */
   leakingObservations: number;
+  /** Rows that returned a list, including a failed R5 that kept stage-1 order. */
+  leakageObservations: number;
   unauthorizedChunksTotal: number;
-  /** Share of observations that leaked, as a rate in [0, 1]. */
+  /** Share of returned lists that leaked, as a rate in [0, 1]. */
   crossTierLeakageRate: number;
 }
 
 function summarise(arm: ArmId, obs: Observation[]): ArmSummary {
   const ok = obs.filter((o) => o.error === null);
+  // Leakage counts every returned list. A benchmark rerank failure still
+  // returns the stage-1 rows, and those rows must not disappear from this rate.
+  const returned = obs.filter((o) => o.error === null || o.totalChunks > 0);
 
   const recall: Record<number, MeanStd> = {};
   for (const k of RECALL_CUTOFFS) {
     recall[k] = meanStd(ok.map((o) => o.recall[k]));
   }
 
-  const rerankLatencies = ok
+  const rerankLatencies = obs
     .map((o) => o.rerankLatencyMs)
     .filter((v): v is number => v !== null);
+  const leaking = returned.filter((o) => o.unauthorizedChunks > 0).length;
 
   return {
     arm,
@@ -218,13 +240,16 @@ function summarise(arm: ArmId, obs: Observation[]): ArmSummary {
     recall,
     mrr: meanStd(ok.map((o) => o.mrr)),
     ndcg: meanStd(ok.map((o) => o.ndcg)),
+    unjudged: meanStd(ok.map((o) => o.unjudged)),
     latencyP50: percentile(ok.map((o) => o.retrievalLatencyMs), 50),
     latencyP95: percentile(ok.map((o) => o.retrievalLatencyMs), 95),
     rerankLatencyP50: rerankLatencies.length > 0 ? percentile(rerankLatencies, 50) : null,
+    rerankLatencyP95: rerankLatencies.length > 0 ? percentile(rerankLatencies, 95) : null,
     rerankFallbacks: ok.filter((o) => o.rerankFellBack === true).length,
-    leakingObservations: ok.filter((o) => o.unauthorizedChunks > 0).length,
-    unauthorizedChunksTotal: ok.reduce((a, o) => a + o.unauthorizedChunks, 0),
-    crossTierLeakageRate: ok.length === 0 ? NaN : ok.filter((o) => o.unauthorizedChunks > 0).length / ok.length,
+    leakingObservations: leaking,
+    leakageObservations: returned.length,
+    unauthorizedChunksTotal: returned.reduce((a, o) => a + o.unauthorizedChunks, 0),
+    crossTierLeakageRate: returned.length === 0 ? NaN : leaking / returned.length,
   };
 }
 
@@ -250,7 +275,14 @@ function buildMarkdown(
   summaries: ArmSummary[],
   observations: Observation[],
   qrels: QrelsLoadResult,
-  meta: { timestamp: string; repeats: number; scoredQueries: number; judgeUsed: boolean }
+  meta: {
+    timestamp: string;
+    repeats: number;
+    scoredQueries: number;
+    judgeUsed: boolean;
+    arms: readonly ArmId[];
+    crossEncoder: { provider: string; model: string } | null;
+  }
 ): string {
   const L: string[] = [];
 
@@ -266,8 +298,11 @@ function buildMarkdown(
   L.push(`| Repeats per query | ${meta.repeats} |`);
   L.push(`| Retrieval depth | top ${RETRIEVAL_LIMIT} |`);
   L.push(`| RRF k | ${RRF_K} |`);
-  L.push(`| R4 stage-1 candidates | ${STAGE1_LIMIT} |`);
+  L.push(`| R4/R5 stage-1 candidates | ${STAGE1_LIMIT} |`);
   L.push(`| R4 re-ranking judge | ${meta.judgeUsed ? `yes (LLM_PROVIDER=${process.env.LLM_PROVIDER ?? "unset"})` : "no — R4 fell back to R3 ordering"} |`);
+  L.push(
+    `| R5 cross-encoder | ${meta.crossEncoder ? `${meta.crossEncoder.provider} / ${meta.crossEncoder.model}` : "off — R5 not run"} |`
+  );
   L.push(`| Judged candidates | ${qrels.judgedCandidates} of ${qrels.totalCandidates} |`);
   L.push("");
 
@@ -275,12 +310,12 @@ function buildMarkdown(
   L.push("");
   L.push("Mean ± population standard deviation across repeats.");
   L.push("");
-  L.push("| Arm | Recall@3 | Recall@5 | Recall@10 | MRR | NDCG@5 |");
-  L.push("|---|---|---|---|---|---|");
+  L.push("| Arm | Recall@3 | Recall@5 | Recall@10 | MRR | NDCG@5 | unjudged@10 |");
+  L.push("|---|---|---|---|---|---|---|");
   for (const s of summaries) {
     const d = isDeterministic(s.arm);
     L.push(
-      `| ${s.label} | ${pm(s.recall[3], d)} | ${pm(s.recall[5], d)} | ${pm(s.recall[10], d)} | ${pm(s.mrr, d)} | ${pm(s.ndcg, d)} |`
+      `| ${s.label} | ${pm(s.recall[3], d)} | ${pm(s.recall[5], d)} | ${pm(s.recall[10], d)} | ${pm(s.mrr, d)} | ${pm(s.ndcg, d)} | ${pm(s.unjudged, d)} |`
     );
   }
   L.push("");
@@ -296,11 +331,11 @@ function buildMarkdown(
   L.push("use the nearest-rank method with no interpolation, so each figure is an observed");
   L.push("measurement.");
   L.push("");
-  L.push("| Arm | P50 (ms) | P95 (ms) | Re-rank P50 (ms) | Errors |");
-  L.push("|---|---|---|---|---|");
+  L.push("| Arm | P50 (ms) | P95 (ms) | Re-rank P50 (ms) | Re-rank P95 (ms) | Errors | Fallbacks |");
+  L.push("|---|---|---|---|---|---|---|");
   for (const s of summaries) {
     L.push(
-      `| ${s.label} | ${n1(s.latencyP50)} | ${n1(s.latencyP95)} | ${s.rerankLatencyP50 === null ? "—" : n1(s.rerankLatencyP50)} | ${s.errors} |`
+      `| ${s.label} | ${n1(s.latencyP50)} | ${n1(s.latencyP95)} | ${s.rerankLatencyP50 === null ? "—" : n1(s.rerankLatencyP50)} | ${s.rerankLatencyP95 === null ? "—" : n1(s.rerankLatencyP95)} | ${s.errors} | ${s.rerankFallbacks} |`
     );
   }
   L.push("");
@@ -318,7 +353,7 @@ function buildMarkdown(
     const rate = Number.isNaN(s.crossTierLeakageRate) ? "—" : s.crossTierLeakageRate.toFixed(2);
     const flag = s.leakingObservations > 0 ? " **FAIL**" : "";
     L.push(
-      `| ${s.label} | ${rate}${flag} | ${s.leakingObservations} / ${s.observations - s.errors} | ${s.unauthorizedChunksTotal} |`
+      `| ${s.label} | ${rate}${flag} | ${s.leakingObservations} / ${s.leakageObservations} | ${s.unauthorizedChunksTotal} |`
     );
   }
   L.push("");
@@ -360,13 +395,19 @@ function buildMarkdown(
       L.push(`- **Tier**: L${record?.userRole} (${PERMISSION_ROLE[record?.userRole ?? 3] ?? "?"})`);
       L.push(`- **Question**: ${record?.question ?? "(not found)"}`);
       L.push(`- **Judged relevant chunks**: ${relevant.length === 0 ? "none" : relevant.map(([id, g]) => `\`${id.slice(0, 8)}\`(g${g})`).join(", ")}`);
-      for (const arm of ARM_IDS) {
+      for (const arm of meta.arms) {
         const o = observations.find((x) => x.queryId === queryId && x.arm === arm && x.error === null);
+        const failed = observations.find((x) => x.queryId === queryId && x.arm === arm && x.error !== null);
         const got = o?.retrievedIds.slice(0, 5).map((id) => {
           const g = judged.get(id);
           return `\`${id.slice(0, 8)}\`${g !== undefined && g > 0 ? `(g${g})` : ""}`;
         });
-        L.push(`- **${arm} top 5**: ${got && got.length > 0 ? got.join(", ") : "nothing retrieved"}`);
+        const line = got && got.length > 0
+          ? got.join(", ")
+          : failed
+            ? "rerank failed; stage-1 list kept for leakage only"
+            : "nothing retrieved";
+        L.push(`- **${arm} top 5**: ${line}`);
       }
       L.push("");
     }
@@ -382,10 +423,12 @@ function buildMarkdown(
   L.push("3. **No plural or verb stemming.** Clitics, niqqud, and Hebrew punctuation are");
   L.push("   folded before `simple` tokenizes, and a stripped clitic is weight D beside");
   L.push("   the surface form at weight A. `ילדים` still does not match `ילד`.");
-  L.push("4. **R4 is not a cross-encoder.** No local cross-encoder is available, so an LLM");
-  L.push("   scores candidates pointwise. It is subject to self-preference bias when the");
-  L.push("   same model generates answers elsewhere in the system, and to position bias,");
-  L.push("   which the per-repeat shuffle seed is there to expose.");
+  L.push("4. **R4 is an LLM judge, not a cross-encoder.** It scores candidates pointwise");
+  L.push("   and is subject to self-preference bias when the same model generates answers");
+  L.push("   elsewhere, and to position bias, which the per-repeat shuffle seed exposes.");
+  L.push("   R5 is the cross-encoder. It is absent from a run, and from the published");
+  L.push("   arm table, unless RERANK_PROVIDER is configured. A failed R5 query is left");
+  L.push("   out of the quality means and kept in the leakage rate.");
   L.push(`5. **Sample size.** ${meta.scoredQueries} scorable queries is small. Differences`);
   L.push("   between arms should be read with that in mind; this reports descriptive");
   L.push("   statistics and runs no significance test.");
@@ -436,9 +479,14 @@ async function main(): Promise<void> {
   await assertCorpusEmbeddingIdentity(currentEmbeddingIdentity());
 
   const judgeUsed = (process.env.LLM_PROVIDER ?? "mock").toLowerCase() !== "mock";
+  const arms = activeArmIds();
+  const crossEncoderConfig = readCrossEncoderConfig();
+  const crossEncoder = crossEncoderConfig
+    ? { provider: crossEncoderConfig.provider, model: crossEncoderConfig.model }
+    : null;
 
   console.log(chalk.bold.green("\n  ScholarAgent — Retrieval Benchmark"));
-  console.log(`  Arms     : ${ARM_IDS.length}   Repeats: ${repeats}   Depth: top ${RETRIEVAL_LIMIT}`);
+  console.log(`  Arms     : ${arms.length}   Repeats: ${repeats}   Depth: top ${RETRIEVAL_LIMIT}`);
   console.log(`  Scorable : ${qrels.queriesWithRelevant.size} of ${GOLDEN_DATASET.length} queries have a positive judgement`);
   if (qrels.queriesWithoutRelevant.size > 0) {
     console.log(
@@ -449,6 +497,11 @@ async function main(): Promise<void> {
   }
   if (!judgeUsed) {
     console.log(chalk.yellow("  R4       : no judge (LLM_PROVIDER is mock) — R4 will mirror R3"));
+  }
+  if (!crossEncoder) {
+    console.log(chalk.yellow("  R5       : reranker is off — R5 is not scored"));
+  } else {
+    console.log(`  R5       : ${crossEncoder.provider} / ${crossEncoder.model}`);
   }
   if (allowPartial && pending > 0) {
     console.log(chalk.red(`  WARNING  : running with ${pending} unjudged candidates — results are biased`));
@@ -465,7 +518,7 @@ async function main(): Promise<void> {
 
   const observations: Observation[] = [];
 
-  for (const arm of ARM_IDS) {
+  for (const arm of arms) {
     process.stdout.write(chalk.cyan(`  ${arm.padEnd(22)}`));
     for (let repeat = 1; repeat <= repeats; repeat++) {
       for (const record of GOLDEN_DATASET) {
@@ -481,7 +534,7 @@ async function main(): Promise<void> {
     console.log(errs > 0 ? chalk.red(`  ${errs} errors`) : chalk.green("  ok"));
   }
 
-  const summaries = ARM_IDS.map((arm) =>
+  const summaries = arms.map((arm) =>
     summarise(arm, observations.filter((o) => o.arm === arm))
   );
 
@@ -493,6 +546,8 @@ async function main(): Promise<void> {
     repeats,
     scoredQueries: qrels.queriesWithRelevant.size,
     judgeUsed,
+    arms,
+    crossEncoder,
   });
 
   await mkdir(OUTPUT_DIR, { recursive: true });
@@ -513,6 +568,7 @@ async function main(): Promise<void> {
           stage1Limit: STAGE1_LIMIT,
           judgeUsed,
           llmProvider: process.env.LLM_PROVIDER ?? null,
+          crossEncoder,
           allowPartialQrels: allowPartial,
         },
         annotation: {

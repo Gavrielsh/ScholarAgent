@@ -323,6 +323,8 @@ isolation claim rests on the deterministic retrieval-stage metric.
 
 ### Experiment 1 — retrieval arms (mean ± population SD over 3 repeats)
 
+R5, a dedicated cross-encoder over the same hybrid candidates, is not in this table. It runs only when `RERANK_PROVIDER` is configured, and chat leaves it off.
+
 | Arm | Recall@3 | Recall@5 | Recall@10 | MRR | NDCG@5 | P50 latency |
 |---|---|---|---|---|---|---|
 | `R1_sparse` | 0.000 † | 0.000 † | 0.000 † | 0.000 † | 0.000 † | 2 ms |
@@ -424,7 +426,7 @@ already has 001–005, are written up in [`docs/applying_006.md`](docs/applying_
 **4 — Verify.** No database, Redis or network needed:
 
 ```sh
-npm test            # 392 tests, 35 suites (no database)
+npm test            # 410 tests, 36 suites (no database)
 npm run test:rls    # live Postgres multi-table RLS matrix, including whatsapp_inbox
 npm run test:inbox  # live inbox failure windows (needs Postgres and compose Redis)
 npm run test:outbox # live outbox resume, apology, and sweeper (needs migrated Postgres)

@@ -1,9 +1,10 @@
 /**
  * build_qrels_pool.ts — build the annotation pool for the retrieval benchmark.
  *
- * Runs all four retrieval arms over every golden-dataset query with RLS
+ * Runs the active retrieval arms over every golden-dataset query with RLS
  * BYPASSED, takes the union of what they return, and writes one candidate per
  * line to scripts/data/qrels.jsonl with `grade: null` for a human to fill in.
+ * R5 is included only when a cross-encoder is configured.
  *
  * RLS is bypassed deliberately. Pooling under a tier would truncate the relevant
  * set to what that tier can see, and recall would then be measured against a
@@ -27,7 +28,7 @@ import dotenv from "dotenv";
 
 import { assertCorpusEmbeddingIdentity } from "@/lib/core/db";
 import { currentEmbeddingIdentity } from "@/lib/domain/ingestion/embeddings";
-import { embedQueryOnce, poolCandidates, ARM_IDS } from "@/lib/domain/ingestion/retrievalArms";
+import { activeArmIds, embedQueryOnce, poolCandidates } from "@/lib/domain/ingestion/retrievalArms";
 import { chunkSourcePath, GOLDEN_DATASET } from "./data/golden_dataset";
 import type { QrelCandidate } from "./data/qrels";
 
@@ -86,7 +87,8 @@ async function main(): Promise<void> {
 
   console.log(chalk.bold.green("\n  Building qrels annotation pool"));
   console.log(`  Queries    : ${GOLDEN_DATASET.length}  (${Object.entries(byTier).sort().map(([t, n]) => `${t}:${n}`).join("  ")})`);
-  console.log(`  Arms       : ${ARM_IDS.join(", ")}`);
+  const arms = activeArmIds();
+  console.log(`  Arms       : ${arms.join(", ")}`);
   console.log(`  Pool depth : ${depth} per arm (union, RLS bypassed)\n`);
 
   const existing = await loadExistingGrades();
@@ -114,7 +116,8 @@ async function main(): Promise<void> {
     // R4's judge is intentionally omitted here: the pool only needs the
     // candidate set, and calling an LLM per query would make pooling cost money
     // and vary between runs. Without a judge R4 falls back to R3's ordering,
-    // which contributes the same candidate ids.
+    // which contributes the same candidate ids. R5 is pooled only when
+    // configured, and a provider error throws before this file is rewritten.
     const pool = await poolCandidates(embedded, {
       limit: depth,
       poolDepth: depth,

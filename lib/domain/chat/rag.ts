@@ -1,5 +1,7 @@
 // Baseline RAG — control configuration for comparative evaluation (proposal §6.2).
-// Single DB-ranked retrieval -> single LLM call. No in-memory re-rank stage.
+// Single DB-ranked retrieval -> single LLM call. A cross-encoder reorders that
+// list only when RERANK_PROVIDER is configured; the default is off, so this
+// path does not call out and evaluate_runner stays on the RLS-ranked list.
 //
 // Kept separate from lib/domain/chat/agent.ts: the orchestrator calls into this
 // module, and scripts/evaluate_runner.ts calls `runBaselineRagCore` directly
@@ -29,6 +31,7 @@ import { logError, logInfo } from "@/lib/core/logger";
 import { formatWhatsAppMarkdown } from "@/lib/domain/whatsapp/client";
 import { MAX_HISTORY_TURNS } from "@/lib/domain/chat/session/context";
 import { readUserMemory } from "@/lib/domain/chat/session/memoryWorker";
+import { readCrossEncoderConfig, rerankDocuments } from "@/lib/domain/ingestion/rerankProvider";
 
 /**
  * Per-leg (vector / BM25) DB fetch depth, expressed as a multiple of the final
@@ -251,7 +254,8 @@ export async function runBaselineRagCore(input: BaselineRagInput): Promise<Basel
   // user-facing code path — only the evaluation pipeline may use it for DLS baselining.
   //
   // `limit` is pushed down to the DB so RRF ordering and truncation both happen at the
-  // query layer. Nothing is re-sorted or sliced in application memory afterwards.
+  // query layer. With the reranker off, nothing is re-sorted afterwards. When it is
+  // on, only this already-authorized list is reordered, after the DLS strip.
   const docs = await retrieveSimilarDocuments(query, userContext.permissionLevel, {
     limit: retrievalLimit,
     overfetch: Math.max(retrievalLimit * FUSION_DEPTH_MULTIPLIER, MIN_FUSION_DEPTH),
@@ -285,6 +289,15 @@ export async function runBaselineRagCore(input: BaselineRagInput): Promise<Basel
     retrievedChunks = retrievedChunks.filter(
       (c) => userContext.permissionLevel <= c.classificationLevel
     );
+  }
+
+  // The provider sees only chunks RLS already returned. A failure keeps RRF order.
+  if (readCrossEncoderConfig() && retrievedChunks.length > 1) {
+    const ranked = await rerankDocuments(query, retrievedChunks, {
+      mode: "production",
+      limit: retrievedChunks.length,
+    });
+    retrievedChunks = ranked.docs;
   }
 
   const rawContext = retrievedChunks

@@ -1051,7 +1051,7 @@ async function executeRetrieval(
   const overfetch = opts.overfetch;
 
   // Each branch produces its ranked CHILD rows. Parent resolution, dedup and
-  // the final truncation happen once, below, so all four arms stay on the one
+  // the final truncation happen once, below, so every arm stays on the one
   // code path that makes the benchmark comparable (see CLAUDE.md) and so the
   // limit counts distinct parents rather than pre-dedup children.
   let ranked: SimilarDocument[];
