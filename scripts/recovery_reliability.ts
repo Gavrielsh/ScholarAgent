@@ -93,7 +93,11 @@ function record(name: string, ok: boolean, detail?: string): void {
   console.log(`  ${mark} ${name}${extra}`);
 }
 
+let activeCheck = "startup";
+
 async function check(name: string, fn: () => Promise<void>): Promise<void> {
+  activeCheck = name;
+  fs.writeSync(1, `  → ${name}\n`);
   try {
     await fn();
     record(name, true);
@@ -548,6 +552,11 @@ async function cleanup(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  const watchdog = setTimeout(() => {
+    fs.writeSync(1, `\n  recovery exceeded 6 minutes during: ${activeCheck}\n`);
+    process.exit(1);
+  }, 6 * 60 * 1000);
+  watchdog.unref();
   console.log(chalk.bold("\n  Graceful shutdown and recovery\n"));
   const chatUrl = required("REDIS_CHAT_WORKER_URL");
   const docUrl = required("REDIS_DOC_WORKER_URL");
@@ -617,6 +626,7 @@ async function main(): Promise<void> {
       const holding = withServiceClient(async (client) => {
         try {
           await client.query("BEGIN");
+          await client.query("SET LOCAL statement_timeout = '20s'");
           await client.query("LOCK TABLE whatsapp_inbox IN ACCESS EXCLUSIVE MODE");
           markLocked();
           await untilRelease;
