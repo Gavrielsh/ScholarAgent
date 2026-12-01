@@ -47,14 +47,14 @@ import chalk from "chalk";
 import dotenv from "dotenv";
 
 import { withServiceClient } from "@/lib/core/db";
-import { GOLDEN_BY_ID } from "./data/golden_dataset";
+import { parseDatasetArgs } from "./data/evalArgs";
+import { loadEvalRun } from "./data/loadEvalRun";
 import type { QrelCandidate } from "./data/qrels";
 
 dotenv.config({ path: ".env.local" });
 
 const SCRIPT_DIR =
   typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
-const QRELS_PATH = path.join(SCRIPT_DIR, "data", "qrels.jsonl");
 
 /** Share of a fact's distinctive tokens that must appear for it to count. */
 const FACT_TOKEN_THRESHOLD = 0.6;
@@ -256,17 +256,18 @@ async function fetchChunkTexts(ids: string[]): Promise<Map<string, string>> {
 function decide(
   row: QrelCandidate,
   chunkText: string,
-  figuresOnly: boolean
+  figuresOnly: boolean,
+  factsById: ReadonlyMap<string, readonly string[]>
 ): Decision {
-  const golden = GOLDEN_BY_ID.get(row.queryId);
-  if (!golden) {
-    return { row, grade: 0, reason: `no golden record for ${row.queryId}` };
+  const facts = factsById.get(row.queryId);
+  if (!facts) {
+    return { row, grade: 0, reason: `no dataset record for ${row.queryId}` };
   }
   return {
     row,
     ...classifyChunk({
       chunkText,
-      expectedFacts: golden.expected_facts,
+      expectedFacts: [...facts],
       inExpectedDoc: row.in_expected_doc === true,
       figuresOnly,
     }),
@@ -282,12 +283,14 @@ async function main(): Promise<void> {
   const dryRun = argv.includes("--dry-run");
   const useDb = !argv.includes("--no-db");
   const figuresOnly = argv.includes("--figures-only");
+  const evalRun = await loadEvalRun(parseDatasetArgs(argv, SCRIPT_DIR));
+  const qrelsPath = evalRun.qrelsPath;
 
   let raw: string;
   try {
-    raw = await readFile(QRELS_PATH, "utf-8");
+    raw = await readFile(qrelsPath, "utf-8");
   } catch {
-    console.error(chalk.red(`\n  Cannot read ${QRELS_PATH}`));
+    console.error(chalk.red(`\n  Cannot read ${qrelsPath}`));
     console.error(chalk.bold("  Build the pool first:  npm run qrels:pool\n"));
     process.exit(1);
   }
@@ -304,7 +307,8 @@ async function main(): Promise<void> {
   const ungraded = rows.filter((r) => r.grade === null || r.grade === undefined);
 
   console.log(chalk.bold.green("\n  Grading qrels"));
-  console.log(`  File     : ${QRELS_PATH}`);
+  console.log(`  File     : ${qrelsPath}`);
+  console.log(`  Dataset  : ${evalRun.datasetPath}`);
   console.log(`  Rows     : ${rows.length}`);
   console.log(`  Ungraded : ${ungraded.length}`);
   console.log(`  Source   : ${useDb ? "knowledge_base chunk text" : chalk.yellow("excerpt only (--no-db)")}`);
@@ -343,7 +347,7 @@ async function main(): Promise<void> {
   }
 
   const decisions = ungraded.map((row) =>
-    decide(row, chunkTexts.get(row.chunkId) ?? row.excerpt ?? "", figuresOnly)
+    decide(row, chunkTexts.get(row.chunkId) ?? row.excerpt ?? "", figuresOnly, evalRun.factsById)
   );
 
   for (const d of decisions) {
@@ -413,7 +417,7 @@ async function main(): Promise<void> {
   }
 
   if (dryRun) {
-    console.log(chalk.cyan("  Dry run — qrels.jsonl was not modified.\n"));
+    console.log(chalk.cyan(`  Dry run — ${qrelsPath} was not modified.\n`));
     return;
   }
 
@@ -422,14 +426,14 @@ async function main(): Promise<void> {
   // Backup first: this file holds annotation work that cannot be regenerated,
   // because re-pooling produces fresh rows with grade null.
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const backup = `${QRELS_PATH}.${stamp}.bak`;
+  const backup = `${qrelsPath}.${stamp}.bak`;
   await writeFile(backup, raw, "utf-8");
 
   // Write via a temporary file and rename, so an interrupted run cannot leave a
   // half-written qrels file as the only copy.
-  const tmp = `${QRELS_PATH}.tmp`;
+  const tmp = `${qrelsPath}.tmp`;
   await writeFile(tmp, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf-8");
-  await rename(tmp, QRELS_PATH);
+  await rename(tmp, qrelsPath);
 
   console.log(chalk.bold.green(`  Wrote ${rows.length} rows.`));
   console.log(`  Backup   : ${backup}`);

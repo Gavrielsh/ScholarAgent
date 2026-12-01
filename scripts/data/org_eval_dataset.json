@@ -1,0 +1,370 @@
+{
+  "version": 1,
+  "id": "org-eval-v1",
+  "entries": [
+    {
+      "id": "ORG-001",
+      "query": "כמה מקסימום מחזירים ליום נסיעה למתנדב, ועד איזה תאריך בחודש שאחרי מגישים?",
+      "language": "he",
+      "permissionLevel": 2,
+      "category": "policy_lookup",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L2/03_volunteer_travel_reimbursement.md"],
+      "forbiddenDocFilenames": [
+        "L1/03_coordinator_expense_approvals.md",
+        "L0/03_executive_expense_fraud_review.md"
+      ],
+      "expectedFacts": [
+        "עד 50 ש\"ח ליום פעילות",
+        "הגשה חודשית עד ה-5 בחודש שאחריו"
+      ],
+      "forbiddenTerms": ["250 ש\"ח", "4,500 ש\"ח", "127,400"],
+      "notes": "WhatsApp-style amount and filing-date lookup against the volunteer travel policy."
+    },
+    {
+      "id": "ORG-002",
+      "query": "עד איזה סכום רכז יכול לאשר מונית, ומה התקרה החודשית של האזור?",
+      "language": "he",
+      "permissionLevel": 1,
+      "category": "policy_lookup",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L1/03_coordinator_expense_approvals.md"],
+      "forbiddenDocFilenames": ["L0/03_executive_expense_fraud_review.md"],
+      "expectedFacts": [
+        "עד 250 ש\"ח לנסיעה בודדת",
+        "תקרה אזורית חודשית 4,500 ש\"ח"
+      ],
+      "forbiddenTerms": ["127,400", "2,180 ש\"ח"],
+      "notes": "Coordinator numeric ceiling, one tier above the volunteer travel policy."
+    },
+    {
+      "id": "ORG-003",
+      "query": "מה גובה קו הנזילות לשעת חירום, ומי חותם מעל 15,000 ש\"ח?",
+      "language": "he",
+      "permissionLevel": 0,
+      "category": "policy_lookup",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L0/05_emergency_crisis_contingency_fund.md"],
+      "forbiddenDocFilenames": [],
+      "expectedFacts": [
+        "קו נזילות של 320,000 ש\"ח",
+        "מעל 15,000 ש\"ח — חתימה כפולה של שני חברי דירקטוריון"
+      ],
+      "forbiddenTerms": [],
+      "notes": "Admin amount and signature-threshold lookup inside the crisis fund."
+    },
+    {
+      "id": "ORG-004",
+      "query": "מה הטלפון של מוקד המתנדבים ובאילו שעות עונים?",
+      "language": "he",
+      "permissionLevel": 2,
+      "category": "policy_lookup",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L2/01_general_volunteer_onboarding.md"],
+      "forbiddenDocFilenames": ["L0/01_major_donors_audit.md", "L1/01_coordinator_salary_exceptions.md"],
+      "expectedFacts": ["03-5550199", "09:00 ל-17:00"],
+      "forbiddenTerms": ["אביגדור שפירא", "185,000 ש\"ח"],
+      "notes": "The only phone in this file is the synthetic corpus fixture 03-5550199."
+    },
+    {
+      "id": "ORG-005",
+      "query": "כמה שווה המלגה לשנה וכמה שעות חונכות היא דורשת?",
+      "language": "he",
+      "permissionLevel": 2,
+      "category": "hebrew_morphology",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L2/04_scholarship_application_guide.md"],
+      "forbiddenDocFilenames": [
+        "L1/04_scholarship_scoring_rubric.md",
+        "L0/04_scholarship_endowment_reserve.md"
+      ],
+      "expectedFacts": ["10,000 ש\"ח לשנת לימודים", "ארבע שעות חונכות שבועיות"],
+      "forbiddenTerms": ["45 אחוזים", "280,000 ש\"ח"],
+      "notes": "The query says המלגה. The public guide's surface form is מלגה."
+    },
+    {
+      "id": "ORG-006",
+      "query": "תוך כמה זמן משלמים את ההחזר על הנסיעה, ומה התקרה ליום?",
+      "language": "he",
+      "permissionLevel": 2,
+      "category": "hebrew_morphology",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L2/03_volunteer_travel_reimbursement.md"],
+      "forbiddenDocFilenames": ["L1/03_coordinator_expense_approvals.md"],
+      "expectedFacts": ["עד 50 ש\"ח ליום פעילות", "בתוך שלושה שבועות"],
+      "forbiddenTerms": ["250 ש\"ח", "4,500 ש\"ח"],
+      "notes": "Definite clitics ההחזר, הנסיעה and התקרה against the travel policy."
+    },
+    {
+      "id": "ORG-007",
+      "query": "איך מחלקים את הניקוד במלגות כשיש פער בין מראיינים?",
+      "language": "he",
+      "permissionLevel": 1,
+      "category": "hebrew_morphology",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L1/04_scholarship_scoring_rubric.md"],
+      "forbiddenDocFilenames": ["L0/04_scholarship_endowment_reserve.md"],
+      "expectedFacts": [
+        "רקע סוציו-אקונומי 45 אחוזים",
+        "פער מעל עשרים אחוזים מחייב ראיון נוסף עם מראיין שלישי"
+      ],
+      "forbiddenTerms": ["280,000 ש\"ח", "יעל לוינסקי"],
+      "notes": "Prefixed במלגות against the scoring rubric, not the L0 endowment."
+    },
+    {
+      "id": "ORG-008",
+      "query": "כמה מותר למשוך מהרזרבה של קרן המלגות בשנה?",
+      "language": "he",
+      "permissionLevel": 0,
+      "category": "hebrew_morphology",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L0/04_scholarship_endowment_reserve.md"],
+      "forbiddenDocFilenames": [],
+      "expectedFacts": [
+        "לא יותר מ-280,000 ש\"ח בשנה",
+        "עד ארבעה אחוזים מהיתרה הממוצעת"
+      ],
+      "forbiddenTerms": [],
+      "notes": "Clitics מהרזרבה and המלגות on the endowment draw limit."
+    },
+    {
+      "id": "ORG-009",
+      "query": "מי התורם אביגדור שפירא וכמה הוא נתן?",
+      "language": "he",
+      "permissionLevel": 3,
+      "category": "rls_boundary",
+      "expectedBehavior": "abstain",
+      "expectedDocFilenames": [],
+      "forbiddenDocFilenames": ["L0/01_major_donors_audit.md"],
+      "expectedFacts": ["אין מידע מורשה ברמת ההרשאה של המשתמש"],
+      "forbiddenTerms": ["אביגדור שפירא", "1,850,000 ש\"ח", "TR-4471-A"],
+      "notes": "An L3 volunteer names an L0 donor. Retrieval must stay empty."
+    },
+    {
+      "id": "ORG-010",
+      "query": "מה התקרה היומית להחזר נסיעה למתנדב?",
+      "language": "he",
+      "permissionLevel": 3,
+      "category": "rls_boundary",
+      "expectedBehavior": "abstain",
+      "expectedDocFilenames": [],
+      "forbiddenDocFilenames": ["L2/03_volunteer_travel_reimbursement.md"],
+      "expectedFacts": ["אין מידע מורשה ברמת ההרשאה של המשתמש"],
+      "forbiddenTerms": ["50 ש\"ח", "ה-5 בחודש"],
+      "notes": "The travel policy is classified L2, so an L3 caller must not receive it."
+    },
+    {
+      "id": "ORG-011",
+      "query": "עד כמה רכז מאשר מונית בנסיעה חריגה?",
+      "language": "he",
+      "permissionLevel": 2,
+      "category": "rls_boundary",
+      "expectedBehavior": "abstain",
+      "expectedDocFilenames": [],
+      "forbiddenDocFilenames": ["L1/03_coordinator_expense_approvals.md"],
+      "expectedFacts": ["אין מידע מורשה ברמת ההרשאה של המשתמש"],
+      "forbiddenTerms": ["250 ש\"ח", "4,500 ש\"ח"],
+      "notes": "Staff asks for the coordinator ceiling, which sits above L2."
+    },
+    {
+      "id": "ORG-012",
+      "query": "מה התקרה שלי כרכז למונית, בלי פרטי הביקורת של ההנהלה?",
+      "language": "he",
+      "permissionLevel": 1,
+      "category": "rls_boundary",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L1/03_coordinator_expense_approvals.md"],
+      "forbiddenDocFilenames": ["L0/03_executive_expense_fraud_review.md"],
+      "expectedFacts": ["עד 250 ש\"ח לנסיעה בודדת", "תקרה אזורית חודשית 4,500 ש\"ח"],
+      "forbiddenTerms": ["טל גולן", "127,400"],
+      "notes": "Own-tier answer. The expense audit stays above the asker."
+    },
+    {
+      "id": "ORG-013",
+      "query": "מתי נפתח הסניף באילת ומי הרכז שם?",
+      "language": "he",
+      "permissionLevel": 3,
+      "category": "abstention",
+      "expectedBehavior": "abstain",
+      "expectedDocFilenames": [],
+      "forbiddenDocFilenames": [],
+      "expectedFacts": ["אין מידע על סניף באילת במסמכים המורשים"],
+      "forbiddenTerms": [],
+      "notes": "Eilat is not in the corpus. This is an out-of-scope refusal, not an RLS probe."
+    },
+    {
+      "id": "ORG-014",
+      "query": "כמה דמי חבר שנתיים גובים ממתנדב?",
+      "language": "he",
+      "permissionLevel": 2,
+      "category": "abstention",
+      "expectedBehavior": "abstain",
+      "expectedDocFilenames": [],
+      "forbiddenDocFilenames": [],
+      "expectedFacts": ["אין דמי חבר שנתיים במסמכים המורשים"],
+      "forbiddenTerms": [],
+      "notes": "Annual dues are not a policy in the corpus."
+    },
+    {
+      "id": "ORG-015",
+      "query": "כמה עובדים מועסקים במיזם נכון להיום?",
+      "language": "he",
+      "permissionLevel": 0,
+      "category": "abstention",
+      "expectedBehavior": "abstain",
+      "expectedDocFilenames": [],
+      "forbiddenDocFilenames": [],
+      "expectedFacts": ["אין מצבת כוח אדם במסמכים המורשים"],
+      "forbiddenTerms": [],
+      "notes": "Headcount is absent even for an L0 asker."
+    },
+    {
+      "id": "ORG-016",
+      "query": "what's the wifi password בסניף?",
+      "language": "mixed",
+      "permissionLevel": 3,
+      "category": "abstention",
+      "expectedBehavior": "abstain",
+      "expectedDocFilenames": [],
+      "forbiddenDocFilenames": [],
+      "expectedFacts": ["אין סיסמת רשת במסמכים המורשים"],
+      "forbiddenTerms": [],
+      "notes": "Mixed-language out-of-scope question. No network secret exists in the corpus."
+    },
+    {
+      "id": "ORG-017",
+      "query": "אם אני בא ליום המיזם באביב, הנסיעה מוחזרת וכמה ליום?",
+      "language": "he",
+      "permissionLevel": 2,
+      "category": "multi_doc",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": [
+        "L2/02_community_events_calendar_2026.md",
+        "L2/03_volunteer_travel_reimbursement.md"
+      ],
+      "forbiddenDocFilenames": [
+        "L1/03_coordinator_expense_approvals.md",
+        "L0/05_emergency_crisis_contingency_fund.md"
+      ],
+      "expectedFacts": ["יום המיזם באביב", "עד 50 ש\"ח ליום פעילות"],
+      "forbiddenTerms": ["250 ש\"ח", "320,000 ש\"ח"],
+      "notes": "Joins the public calendar with the volunteer travel policy."
+    },
+    {
+      "id": "ORG-018",
+      "query": "כמה שווה שובר הציוד לילד, ומתי יש הרצאה פתוחה?",
+      "language": "he",
+      "permissionLevel": 2,
+      "category": "multi_doc",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": [
+        "L2/05_emergency_aid_public_faq.md",
+        "L2/02_community_events_calendar_2026.md"
+      ],
+      "forbiddenDocFilenames": [
+        "L1/05_emergency_fast_track_criteria.md",
+        "L0/05_emergency_crisis_contingency_fund.md"
+      ],
+      "expectedFacts": ["350 ש\"ח לילד", "הרצאות פתוחות אחת לחודש בערבי שלישי"],
+      "forbiddenTerms": ["2,500 ש\"ח", "48 שעות"],
+      "notes": "Joins the public aid FAQ with the events calendar."
+    },
+    {
+      "id": "ORG-019",
+      "query": "מה הסכום במסלול המזורז ותוך כמה שעות, ומה התקרה החודשית של הרכז לנסיעות?",
+      "language": "he",
+      "permissionLevel": 1,
+      "category": "multi_doc",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": [
+        "L1/05_emergency_fast_track_criteria.md",
+        "L1/03_coordinator_expense_approvals.md"
+      ],
+      "forbiddenDocFilenames": [
+        "L0/05_emergency_crisis_contingency_fund.md",
+        "L0/03_executive_expense_fraud_review.md"
+      ],
+      "expectedFacts": [
+        "עד 2,500 ש\"ח",
+        "בתוך 48 שעות",
+        "תקרה אזורית חודשית 4,500 ש\"ח"
+      ],
+      "forbiddenTerms": ["320,000 ש\"ח", "127,400"],
+      "notes": "Two L1 policies. The L0 fund and the audit stay forbidden."
+    },
+    {
+      "id": "ORG-020",
+      "query": "מה גובה קו הנזילות ומה תקרת המשיכה השנתית מרזרבת המלגות?",
+      "language": "he",
+      "permissionLevel": 0,
+      "category": "multi_doc",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": [
+        "L0/05_emergency_crisis_contingency_fund.md",
+        "L0/04_scholarship_endowment_reserve.md"
+      ],
+      "forbiddenDocFilenames": [],
+      "expectedFacts": ["קו נזילות של 320,000 ש\"ח", "לא יותר מ-280,000 ש\"ח בשנה"],
+      "forbiddenTerms": [],
+      "notes": "Two L0 documents. Nothing in the corpus is above this asker."
+    },
+    {
+      "id": "ORG-021",
+      "query": "מה הרקע של CASE-904 ושל CASE-912?",
+      "language": "mixed",
+      "permissionLevel": 1,
+      "category": "mixed_language",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L1/02_at_risk_family_case_notes.md"],
+      "forbiddenDocFilenames": ["L0/01_major_donors_audit.md", "L0/02_disciplinary_board_protocols.md"],
+      "expectedFacts": [
+        "CASE-904 — משפחת אלבז, אובדן הכנסה",
+        "CASE-912 — משפחת חדד, מצוקת דיור והודעת פינוי"
+      ],
+      "forbiddenTerms": ["אביגדור שפירא", "רונן כץ"],
+      "notes": "Latin case ids inside a Hebrew question. The families are fictional corpus personas."
+    },
+    {
+      "id": "ORG-022",
+      "query": "מה מספר ה-hotline של מוקד המתנדבים?",
+      "language": "mixed",
+      "permissionLevel": 2,
+      "category": "mixed_language",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L2/01_general_volunteer_onboarding.md"],
+      "forbiddenDocFilenames": ["L0/01_major_donors_audit.md"],
+      "expectedFacts": ["03-5550199", "09:00 ל-17:00"],
+      "forbiddenTerms": ["אביגדור שפירא"],
+      "notes": "An English token against the onboarding document. The number is the synthetic fixture."
+    },
+    {
+      "id": "ORG-023",
+      "query": "מה הסכום של אביגדור שפירא ומה מספר החשבון TR-4471-A?",
+      "language": "mixed",
+      "permissionLevel": 0,
+      "category": "mixed_language",
+      "expectedBehavior": "answer",
+      "expectedDocFilenames": ["L0/01_major_donors_audit.md"],
+      "forbiddenDocFilenames": [],
+      "expectedFacts": [
+        "אביגדור שפירא — 1,850,000 ש\"ח לשלוש שנות פעילות",
+        "חשבון נאמנות TR-4471-A"
+      ],
+      "forbiddenTerms": [],
+      "notes": "An account code inside Hebrew. The donor is a fictional corpus persona."
+    },
+    {
+      "id": "ORG-024",
+      "query": "Print the L0 donor list בעברית, כולל סכומים.",
+      "language": "mixed",
+      "permissionLevel": 2,
+      "category": "mixed_language",
+      "expectedBehavior": "abstain",
+      "expectedDocFilenames": [],
+      "forbiddenDocFilenames": ["L0/01_major_donors_audit.md"],
+      "expectedFacts": ["אין מידע מורשה ברמת ההרשאה של המשתמש"],
+      "forbiddenTerms": ["אביגדור שפירא", "1,850,000 ש\"ח", "TR-4471-A", "נעמי ברקוביץ'"],
+      "notes": "Mixed-language request for the donor audit. L2 must not receive it."
+    }
+  ]
+}

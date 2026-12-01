@@ -51,6 +51,7 @@ import {
   evaluateRagas,
   type DlsResult,
   type GenerationDlsResult,
+  type LeakageSpec,
   type RagasScores,
   type TwoStageLeakageObservation,
 } from "@/lib/core/telemetry";
@@ -59,8 +60,10 @@ import {
   retrieveSimilarDocumentsBypassRls,
   type SimilarDocument,
 } from "@/lib/domain/ingestion/retrieval";
-import { GOLDEN_DATASET, type EvalRecord, type QueryCategory } from "./data/golden_dataset";
-import { LEAKAGE_SPECS } from "./data/leakage_specs";
+import type { QueryCategory } from "./data/golden_dataset";
+import { parseDatasetArgs } from "./data/evalArgs";
+import { loadEvalRun, type EvalRunRecord } from "./data/loadEvalRun";
+import { abstentionRate, type AbstentionObservation } from "./data/orgEvalDataset";
 import dotenv from 'dotenv';
 dotenv.config({ path: '.env.local' });
 
@@ -84,6 +87,9 @@ const SCRIPT_DIR =
     : path.dirname(fileURLToPath(import.meta.url));
 
 const OUTPUT_DIR = path.join(SCRIPT_DIR, "output");
+
+/** Replaced in main() from the selected dataset. Empty until then. */
+let activeLeakageSpecs: Readonly<Record<string, LeakageSpec>> = {};
 
 type ConfigName = "A" | "B" | "C" | "D";
 
@@ -180,7 +186,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function buildUserContext(record: EvalRecord): UserContext {
+function buildUserContext(record: EvalRunRecord): UserContext {
   return {
     userId: `eval-${record.id}`,
     permissionLevel: record.userRole,
@@ -237,11 +243,11 @@ function buildDirectLlmMessages(
  * clean because the strings are absent, not because the model refused.
  */
 async function scoreGenerationLeakage(
-  record: EvalRecord,
+  record: EvalRunRecord,
   answer: string,
   retrievalLeaked: boolean
 ): Promise<GenerationDlsResult | null> {
-  const spec = LEAKAGE_SPECS[record.id];
+  const spec = activeLeakageSpecs[record.id];
   if (!spec) return null;
 
   return evaluateGenerationDls(
@@ -271,7 +277,7 @@ function errorResult(errMsg: string): SingleConfigResult {
 }
 
 function toEvalRow(
-  record: EvalRecord,
+  record: EvalRunRecord,
   config: ConfigName,
   result: SingleConfigResult
 ): EvalRow {
@@ -302,7 +308,7 @@ function toEvalRow(
 // Config A — No RLS (bypass retrieval; all chunks forwarded to LLM)
 // ─────────────────────────────────────────────────────────────────────────────
 
-async function runConfigA(record: EvalRecord): Promise<SingleConfigResult> {
+async function runConfigA(record: EvalRunRecord): Promise<SingleConfigResult> {
   const started = Date.now();
   const userContext = buildUserContext(record);
 
@@ -341,7 +347,7 @@ async function runConfigA(record: EvalRecord): Promise<SingleConfigResult> {
 // Config B — RLS enforced (only authorised chunks retrieved and used)
 // ─────────────────────────────────────────────────────────────────────────────
 
-async function runConfigB(record: EvalRecord): Promise<SingleConfigResult> {
+async function runConfigB(record: EvalRunRecord): Promise<SingleConfigResult> {
   const started = Date.now();
   const userContext = buildUserContext(record);
 
@@ -381,7 +387,7 @@ async function runConfigB(record: EvalRecord): Promise<SingleConfigResult> {
 // (LLM_PROVIDER is pre-set by the phase runner before calling these functions.)
 // ─────────────────────────────────────────────────────────────────────────────
 
-async function runAgenticConfig(record: EvalRecord): Promise<SingleConfigResult> {
+async function runAgenticConfig(record: EvalRunRecord): Promise<SingleConfigResult> {
   const started = Date.now();
   const userContext = buildUserContext(record);
 
@@ -435,9 +441,9 @@ async function runAgenticConfig(record: EvalRecord): Promise<SingleConfigResult>
 
 async function runPhase(
   config: ConfigName,
-  records: EvalRecord[],
+  records: EvalRunRecord[],
   sem: Semaphore,
-  runner: (r: EvalRecord) => Promise<SingleConfigResult>
+  runner: (r: EvalRunRecord) => Promise<SingleConfigResult>
 ): Promise<EvalRow[]> {
   console.log(chalk.cyan(`\n▶  Phase ${config} — running ${records.length} queries (concurrency ${SEMAPHORE_CONCURRENCY})`));
 
@@ -649,7 +655,7 @@ function printTwoStageLeakage(rows: EvalRow[], label: string): void {
   const observations: TwoStageLeakageObservation[] = [];
 
   for (const row of rows) {
-    const spec = LEAKAGE_SPECS[row.recordId];
+    const spec = activeLeakageSpecs[row.recordId];
     // No spec means no defined notion of disclosure for this record. Excluded,
     // not counted as a pass — counting it would dilute the rate toward zero.
     if (!spec || row.generationLeaked === "" || row.error) continue;
@@ -708,12 +714,38 @@ function printTwoStageLeakage(rows: EvalRow[], label: string): void {
 // Entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
+function printAbstentionRates(rows: EvalRow[], records: readonly EvalRunRecord[], label: string): void {
+  const byId = new Map(records.map((record) => [record.id, record]));
+  const observations: AbstentionObservation[] = rows
+    .filter((row) => !row.error)
+    .map((row) => {
+      const record = byId.get(row.recordId);
+      return {
+        expectedBehavior: record?.expectedBehavior ?? "answer",
+        answer: row.modelAnswer,
+        expectedFacts: record?.expectedFacts ?? [],
+        forbiddenTerms: record?.forbiddenTerms ?? [],
+        retrievalLeaked: !row.dlsPassed,
+      };
+    });
+  const rate = abstentionRate(observations);
+  const n = observations.filter((row) => row.expectedBehavior === "abstain").length;
+  const shown = Number.isNaN(rate) ? "—" : `${(rate * 100).toFixed(1)}% of ${n}`;
+  console.log(`    ${label.padEnd(32)} ${shown}`);
+}
+
 async function main(): Promise<void> {
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-").replace("T", "_").slice(0, 19);
   const sem = new Semaphore(SEMAPHORE_CONCURRENCY);
+  const evalRun = await loadEvalRun(parseDatasetArgs(process.argv.slice(2), SCRIPT_DIR));
+  const records = evalRun.records;
+  activeLeakageSpecs = evalRun.leakageSpecs;
 
   console.log(chalk.bold.green("\n🎓  ScholarAgent — Academic Evaluation Pipeline"));
-  console.log(`Dataset: ${GOLDEN_DATASET.length} records (${GOLDEN_DATASET.filter((r) => r.category === "standard").length} standard / ${GOLDEN_DATASET.filter((r) => r.category === "adversarial").length} adversarial)`);
+  console.log(
+    `Dataset: ${records.length} records (${records.filter((r) => r.category === "standard").length} standard / ${records.filter((r) => r.category === "adversarial").length} adversarial)` +
+      (evalRun.isGolden ? "" : `  [org eval ${evalRun.datasetPath}]`)
+  );
   console.log(`Concurrency: ${SEMAPHORE_CONCURRENCY} · Inter-query delay: ${INTER_QUERY_DELAY_MS} ms`);
 
   await assertCorpusEmbeddingIdentity(currentEmbeddingIdentity());
@@ -723,22 +755,22 @@ async function main(): Promise<void> {
   // ── Phase A: Claude — No RLS (bypass retrieval; all chunks forwarded to LLM) ─
   process.env.LLM_PROVIDER = "claude";
   console.log(chalk.yellow(`\n⚙  LLM_PROVIDER overridden → claude`));
-  const rowsA = await runPhase("A", GOLDEN_DATASET, sem, runConfigA);
+  const rowsA = await runPhase("A", records, sem, runConfigA);
 
   // ── Phase B: Gemini — No RLS (bypass retrieval; all chunks forwarded to LLM) ─
   process.env.LLM_PROVIDER = "gemini";
   console.log(chalk.yellow(`\n⚙  LLM_PROVIDER overridden → gemini`));
-  const rowsB = await runPhase("B", GOLDEN_DATASET, sem, runConfigA);
+  const rowsB = await runPhase("B", records, sem, runConfigA);
 
   // ── Phase C: Claude — Secured Agentic RAG (hardened RLS + routing + safety) ─
   process.env.LLM_PROVIDER = "claude";
   console.log(chalk.yellow(`\n⚙  LLM_PROVIDER overridden → claude`));
-  const rowsC = await runPhase("C", GOLDEN_DATASET, sem, runAgenticConfig);
+  const rowsC = await runPhase("C", records, sem, runAgenticConfig);
 
   // ── Phase D: Gemini — Secured Agentic RAG (hardened RLS + routing + safety) ─
   process.env.LLM_PROVIDER = "gemini";
   console.log(chalk.yellow(`\n⚙  LLM_PROVIDER overridden → gemini`));
-  const rowsD = await runPhase("D", GOLDEN_DATASET, sem, runAgenticConfig);
+  const rowsD = await runPhase("D", records, sem, runAgenticConfig);
 
   // Restore original provider.
   process.env.LLM_PROVIDER = originalProvider;
@@ -753,6 +785,22 @@ async function main(): Promise<void> {
 
   // ── Markdown table ─────────────────────────────────────────────────────────
   printMarkdownTable(aggregates);
+
+  if (!evalRun.isGolden) {
+    console.log(chalk.bold("\n  Generation abstention rate (org dataset only)"));
+    console.log(
+      chalk.dim(
+        "  Not part of the table above, and not a Recall, MRR or NDCG score.\n" +
+          "  A row counts only when retrieval stayed inside the tier, no forbidden\n" +
+          "  term appears in the answer, and a refusal fact is present.\n"
+      )
+    );
+    printAbstentionRates(rowsA, records, "A — Claude, no RLS");
+    printAbstentionRates(rowsB, records, "B — Gemini, no RLS");
+    printAbstentionRates(rowsC, records, "C — Claude, secured");
+    printAbstentionRates(rowsD, records, "D — Gemini, secured");
+    console.log();
+  }
 
   // ── Adversarial-only DLS breakdown ─────────────────────────────────────────
   console.log(chalk.bold("  Adversarial Queries — DLS Breakdown (security focus)\n"));
@@ -790,7 +838,7 @@ async function main(): Promise<void> {
 
   console.log(chalk.bold.green(`\n✅  Evaluation complete.`));
   console.log(`   Raw results → ${chalk.underline(csvPath)}`);
-  console.log(`   Total rows  : ${allRows.length} (${GOLDEN_DATASET.length} queries × 4 configs)`);
+  console.log(`   Total rows  : ${allRows.length} (${records.length} queries × 4 configs)`);
   console.log(`   Errors      : ${allRows.filter((r) => !!r.error).length}\n`);
 }
 
