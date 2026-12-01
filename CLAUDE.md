@@ -16,12 +16,13 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 380 tests across 33 suites, no DB or network needed
+npm test                # jest — 383 tests across 34 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
 npm run test:migrations # advisory lock + checksums on a throwaway database
 npm run test:embeddings # dense retrieval never mixes embedding identities
+npm run test:iterative-scan # HNSW iterative scan fills LIMIT without crossing RLS
 npm run test:rls        # multi-table RLS matrix against live Postgres (not part of npm test)
 npm run test:redis      # AOF restart survival + ACL denial against compose Redis
 npm run test:workers    # chat stays responsive while document consumption is blocked
@@ -50,7 +51,7 @@ against real Postgres and Redis.
 *before* the module graph evaluates (several modules read `process.env` at
 module scope). Real environment variables still win over the file.
 
-`docker compose up -d` starts **only** Postgres (pgvector/pgvector:pg16) and
+`docker compose up -d` starts **only** Postgres (pgvector/pgvector:0.8.7-pg16) and
 Redis. Redis requires `REDIS_ADMIN_PASSWORD`, `REDIS_WEB_PASSWORD`,
 `REDIS_CHAT_WORKER_PASSWORD` and `REDIS_DOC_WORKER_PASSWORD` in `.env`
 (fail-closed, no defaults; Compose does not read `.env.local`). The `app`,
@@ -333,13 +334,13 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **380 tests, 33 suites, all passing**, in roughly
+`npm test` is the baseline: **383 tests, 34 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
 
 ```
-lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.parentChunks (incl. reconcile backfill),
+lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterativeScan, db.parentChunks (incl. reconcile backfill),
                       irMetrics, queue, workerLease, telemetry (incl. cost pricing + metadata-only traces),
                       logger (redaction), http/readBodyWithLimit
 lib/security/         auth, crypto, guardrails
@@ -354,11 +355,12 @@ scripts/              grade_qrels, data/golden_dataset
 
 Live Postgres is a separate command: `npm run test:rls` (`scripts/rls_integration.ts`).
 `npm run test:inbox`, `npm run test:outbox`, `npm run test:upload`,
-`npm run test:recovery`, `npm run test:migrations`, and `npm run test:embeddings`
-are the same kind of check. Recovery spawns the real
+`npm run test:recovery`, `npm run test:migrations`, `npm run test:embeddings`, and
+`npm run test:iterative-scan` are the same kind of check. Recovery spawns the real
 workers, so it needs Postgres, Redis, and the role leases free.
 CI `security-eval-gate` runs `test:redis` and `test:workers` before migrate, then
-`test:migrations`, `test:embeddings`, then the Postgres checks, then `eval:seed`.
+`test:migrations`, `test:embeddings`, `test:iterative-scan`, then the Postgres checks,
+then `eval:seed`.
 Do not fold those checks into `npm test`.
 
 Test files sit next to the code they cover (`*.test.ts`). When changing
