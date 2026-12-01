@@ -7,6 +7,7 @@
 
 import { UnrecoverableError, type ConnectionOptions } from "bullmq";
 
+import { parsePositiveInt } from "@/lib/core/env";
 import { logWarn } from "@/lib/core/logger";
 import { resolveRedisConnection } from "@/lib/core/redis";
 
@@ -128,6 +129,23 @@ export function maxAttempts(job: { opts: { attempts?: number } }): number {
 // ---------------------------------------------------------------------------
 
 /**
+ * Fired only when the worker's drain budget expires.
+ *
+ * SIGTERM itself must not abort this signal: a job that finishes inside the
+ * budget completes normally. `requestWorkerDrain` is that later moment.
+ */
+let drainController = new AbortController();
+
+export function requestWorkerDrain(): void {
+  if (!drainController.signal.aborted) drainController.abort();
+}
+
+/** Jest-only. Production exits after a drain, so the controller is one-shot. */
+export function resetWorkerDrainForTests(): void {
+  drainController = new AbortController();
+}
+
+/**
  * Races a handler against a wall-clock deadline.
  *
  * BullMQ v5 removed the per-job `opts.timeout` that v3 had, so a deadline has to
@@ -145,6 +163,9 @@ export async function runWithDeadline(
 ): Promise<void> {
   const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
+  const onDrain = () => controller.abort();
+  if (drainController.signal.aborted) onDrain();
+  else drainController.signal.addEventListener("abort", onDrain, { once: true });
 
   const deadline = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
@@ -159,6 +180,7 @@ export async function runWithDeadline(
   try {
     await Promise.race([work, deadline]);
   } finally {
+    drainController.signal.removeEventListener("abort", onDrain);
     // Always clear the timer and abort: on the success path this releases the
     // handle immediately instead of leaving it pending for the full timeout,
     // and on the failure path it cancels any still-in-flight fetch.
@@ -185,3 +207,13 @@ export async function runWithDeadline(
  * *stalled* and duplicated onto another worker instead of failing cleanly here.
  */
 export const LOCK_GRACE_MS = 30_000;
+
+/** Positive integer, or 30000 when the env value is blank, zero, or not a number. */
+export function lockGraceMs(): number {
+  return parsePositiveInt(process.env.BULLMQ_LOCK_GRACE_MS, LOCK_GRACE_MS);
+}
+
+/** Positive integer, or 30000 when the env value is blank, zero, or not a number. */
+export function stalledIntervalMs(): number {
+  return parsePositiveInt(process.env.BULLMQ_STALLED_INTERVAL_MS, LOCK_GRACE_MS);
+}

@@ -107,6 +107,9 @@ export class WorkerLease {
   private lastSuccessAt = 0;
   private stopped = false;
   private timer: ReturnType<typeof setInterval> | null = null;
+  /** Settles after every refresh that has already been queued. */
+  private refreshTail: Promise<void> = Promise.resolve();
+  private releasing: Promise<void> | null = null;
 
   constructor(
     private readonly redis: LeaseRedis,
@@ -126,7 +129,9 @@ export class WorkerLease {
 
   startRefreshing(intervalMs = WORKER_LEASE_REFRESH_MS): void {
     if (this.timer) return;
+    this.stopped = false;
     this.timer = setInterval(() => {
+      if (this.stopped) return;
       void this.refresh();
     }, intervalMs);
     this.timer.unref?.();
@@ -140,10 +145,37 @@ export class WorkerLease {
     }
   }
 
+  /**
+   * Stop the timer and wait until a refresh that already started has finished
+   * its Redis call. `release()` does this again so a late PEXPIRE cannot land
+   * after the delete.
+   */
+  async drainRefresh(): Promise<void> {
+    this.stopRefreshing();
+    await this.refreshTail;
+  }
+
   async refresh(): Promise<LeaseRefreshDecision> {
     if (this.stopped) {
       return { action: "continue", consecutiveFailures: this.consecutiveFailures };
     }
+    let decision: LeaseRefreshDecision = {
+      action: "continue",
+      consecutiveFailures: this.consecutiveFailures,
+    };
+    const run = this.refreshTail.then(async () => {
+      if (this.stopped) return;
+      decision = await this.performRefresh();
+    });
+    this.refreshTail = run.then(
+      () => undefined,
+      () => undefined
+    );
+    await run;
+    return decision;
+  }
+
+  private async performRefresh(): Promise<LeaseRefreshDecision> {
     let outcome: LeaseRefreshOutcome;
     try {
       const result = await this.redis.eval(
@@ -175,7 +207,13 @@ export class WorkerLease {
   }
 
   async release(): Promise<void> {
-    this.stopRefreshing();
+    if (this.releasing) return this.releasing;
+    this.releasing = this.releaseBody();
+    return this.releasing;
+  }
+
+  private async releaseBody(): Promise<void> {
+    await this.drainRefresh();
     try {
       await this.redis.eval(RELEASE_LEASE_LUA, 1, this.key, this.token);
     } catch {

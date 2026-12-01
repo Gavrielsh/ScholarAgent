@@ -34,7 +34,7 @@
 import { Queue, Worker } from "bullmq";
 
 import { withSenderTransaction } from "@/lib/core/db";
-import { getQueueConnection, LOCK_GRACE_MS, runWithDeadline } from "@/lib/core/queue";
+import { getQueueConnection, lockGraceMs, runWithDeadline, stalledIntervalMs } from "@/lib/core/queue";
 import { parsePositiveInt } from "@/lib/core/env";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { redactPhone } from "@/lib/security/auth";
@@ -370,8 +370,9 @@ export function createMemorySummarizationWorker(): Worker<MemorySummarizationJob
     {
       connection: getQueueConnection(),
       concurrency,
-      // See LOCK_GRACE_MS: the lock must outlive the job deadline.
-      lockDuration: jobTimeoutMs + LOCK_GRACE_MS,
+      // The lock must outlive the job deadline. Defaults stay at 30s.
+      lockDuration: jobTimeoutMs + lockGraceMs(),
+      stalledInterval: stalledIntervalMs(),
     }
   );
 

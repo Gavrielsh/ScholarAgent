@@ -17,7 +17,8 @@ import {
   currentAttempt,
   getQueueConnection,
   JobTimeoutError,
-  LOCK_GRACE_MS,
+  lockGraceMs,
+  stalledIntervalMs,
   maxAttempts,
   runWithDeadline,
   UploadJobTerminalError,
@@ -306,8 +307,10 @@ export function createDocumentIngestionWorker(): Worker<DocumentQueueJob> {
       connection: getQueueConnection(),
       concurrency,
       limiter: { max: rateLimitMax, duration: rateLimitDurationMs },
-      // See LOCK_GRACE_MS: the lock must outlive the job deadline.
-      lockDuration: jobTimeoutMs + LOCK_GRACE_MS,
+      // The lock must outlive the job deadline. Defaults stay at 30s; tests
+      // may shorten both so a killed process's lock expires quickly.
+      lockDuration: jobTimeoutMs + lockGraceMs(),
+      stalledInterval: stalledIntervalMs(),
     }
   );
 
@@ -356,7 +359,7 @@ export function createDocumentIngestionWorker(): Worker<DocumentQueueJob> {
     rateLimitMax,
     rateLimitDurationMs,
     jobTimeoutMs,
-    lockDurationMs: jobTimeoutMs + LOCK_GRACE_MS,
+    lockDurationMs: jobTimeoutMs + lockGraceMs(),
   });
 
   return worker;
