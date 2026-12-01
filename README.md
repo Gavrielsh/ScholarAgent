@@ -225,10 +225,12 @@ $$RRF(d) = \sum_{r} \frac{1}{k + \mathrm{rank}_r(d)}, \qquad k = 60$$
 
 Worth stating plainly for reviewers: `ts_rank_cd` is **not** Okapi BM25.
 PostgreSQL has no built-in BM25; this is coverage-density ranking, and the arm
-should not be described as BM25. The `'simple'` text-search configuration does no
-stemming, so Hebrew prefixes (ה/ו/ב/ל…) are not stripped. The lexical query
-**OR-joins** its terms (`buildLexicalSearchExpression`, at most 24 terms); the
-experiment below ran before that fix, when the leg AND-joined every term.
+should not be described as BM25. The `'simple'` configuration does no plural or
+verb stemming. Migration 010 folds Hebrew clitics, niqqud, and punctuation into
+`content_tsv` (surface weight A, stripped clitic weight D) without rewriting the
+stored chunk. The lexical query **OR-joins** its terms (`prepareLexicalQuery`, at
+most 24 terms); the experiment below ran before that fix, when the leg AND-joined
+every term.
 
 **Small-to-big chunks.** Documents are stored as parent chunks (~1,400 characters,
 `embedding NULL`, read by the LLM) and child chunks (~400 characters, overlap 60,
@@ -422,7 +424,7 @@ already has 001–005, are written up in [`docs/applying_006.md`](docs/applying_
 **4 — Verify.** No database, Redis or network needed:
 
 ```sh
-npm test            # 383 tests, 34 suites (no database)
+npm test            # 392 tests, 35 suites (no database)
 npm run test:rls    # live Postgres multi-table RLS matrix, including whatsapp_inbox
 npm run test:inbox  # live inbox failure windows (needs Postgres and compose Redis)
 npm run test:outbox # live outbox resume, apology, and sweeper (needs migrated Postgres)

@@ -9,6 +9,7 @@ import {
 } from "@/lib/core/db/accessLevel";
 import { logError, logWarn } from "@/lib/core/logger";
 import { parseNonNegativeInt, parsePositiveInt } from "@/lib/core/env";
+import { normalizeHebrewLexical } from "@/lib/core/hebrewLexical";
 
 // ---------------------------------------------------------------------------
 // Connection pools
@@ -817,16 +818,25 @@ export function buildLexicalSearchExpression(queryText: string): string | null {
 }
 
 /**
+ * Lexical query text. Hebrew normalization runs before the term splitter so
+ * clitics, niqqud, and punctuation participate in the OR expression. The
+ * splitter itself is unchanged, which is what the English and figure tests pin.
+ */
+export function prepareLexicalQuery(queryText: string): string | null {
+  return buildLexicalSearchExpression(normalizeHebrewLexical(queryText));
+}
+
+/**
  * Lexical leg — PostgreSQL full-text search.
  *
  * `ts_rank_cd` is coverage-density ranking, NOT Okapi BM25; PostgreSQL FTS has
  * no BM25 implementation. Do not describe this arm as BM25.
  *
- * The 'simple' configuration performs no stemming, and Hebrew attaches the
- * prefixes ו/ב/ל/ה/כ/מ/ש directly to the word, so "בפרוטוקול" does not match the
- * lexeme "פרוטוקול". This structurally caps the lexical arm's recall on Hebrew
- * text. That is a property of the language and the available dictionaries, not a
- * defect to patch out, and it is a large part of why fusion helps here.
+ * The 'simple' configuration performs no stemming. Hebrew clitics, niqqud, and
+ * punctuation are folded by hebrew_lexical_text on the index and by
+ * prepareLexicalQuery on the question, before this expression runs. Plural and
+ * verb forms stay distinct. Surface lexemes are weight A and stripped clitics
+ * are weight D, so an exact token outranks a stripped one.
  */
 /** Lexical leg. Intentionally not filtered by embedding_model. */
 export const LEXICAL_SQL = `
@@ -918,7 +928,7 @@ async function runLexicalLeg(
   queryText: string,
   limit: number
 ): Promise<LexicalLegResult> {
-  const expression = buildLexicalSearchExpression(queryText);
+  const expression = prepareLexicalQuery(queryText);
   if (expression === null) {
     // Nothing searchable in the query. Not a failure: an empty result is the
     // correct answer, and the hybrid path will use the dense leg alone.

@@ -192,6 +192,9 @@ jobs:
       - name: Iterative HNSW scan
         run: npm run test:iterative-scan
 
+      - name: Hebrew lexical retrieval
+        run: npm run test:hebrew
+
       - name: Multi-table RLS Integration
         run: npm run test:rls
 

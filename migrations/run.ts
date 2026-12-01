@@ -11,6 +11,7 @@
 //   007_whatsapp_outbox        per-chunk outbound rows, FORCE RLS, attempt-budget reclaim
 //   008_upload_jobs            HTTP upload jobs, FORCE RLS, claim/scrub/purge
 //   009_embedding_identity     knowledge_base model stamp; legacy rows fail closed
+//   010_hebrew_lexical         content_tsv folds Hebrew clitics, niqqud, punctuation
 //
 // The whole run holds one session advisory lock on a single connection:
 //   pg_advisory_lock(1095973203, 1296648807)

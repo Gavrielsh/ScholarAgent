@@ -14,6 +14,7 @@
     "test:migrations": "node --env-file-if-exists=.env.local --import tsx scripts/migration_locks.ts",
     "test:embeddings": "node --env-file-if-exists=.env.local --import tsx scripts/embedding_versioning.ts",
     "test:iterative-scan": "node --env-file-if-exists=.env.local --import tsx scripts/iterative_scan.ts",
+    "test:hebrew": "node --env-file-if-exists=.env.local --import tsx scripts/hebrew_lexical.ts",
     "worker:chat": "node --env-file-if-exists=.env.local --import tsx scripts/chat_worker.ts",
     "worker:doc": "node --env-file-if-exists=.env.local --import tsx scripts/doc_worker.ts",
     "evaluate": "node --env-file-if-exists=.env.local --import tsx scripts/evaluate_runner.ts",
