@@ -69,7 +69,8 @@ import {
 } from "@/lib/domain/ingestion/retrievalArms";
 import { readCrossEncoderConfig } from "@/lib/domain/ingestion/rerankProvider";
 import { PERMISSION_ROLE } from "@/lib/security/auth";
-import { GOLDEN_DATASET, type EvalRecord } from "./data/golden_dataset";
+import { parseDatasetArgs } from "./data/evalArgs";
+import { loadEvalRun, type EvalRunRecord } from "./data/loadEvalRun";
 import { annotationIsComplete, loadQrels, NO_JUDGEMENTS, type QrelsLoadResult } from "./data/qrels";
 
 dotenv.config({ path: ".env.local" });
@@ -77,7 +78,6 @@ dotenv.config({ path: ".env.local" });
 const SCRIPT_DIR =
   typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
 const OUTPUT_DIR = path.join(SCRIPT_DIR, "output");
-const QRELS_PATH = path.join(SCRIPT_DIR, "data", "qrels.jsonl");
 
 /** Deepest cutoff reported, so one retrieval serves @3, @5 and @10. */
 const RETRIEVAL_LIMIT = 10;
@@ -120,7 +120,7 @@ interface Observation {
 
 async function observe(
   arm: ArmId,
-  record: EvalRecord,
+  record: EvalRunRecord,
   embedded: EmbeddedQuery,
   repeat: number,
   judgements: ReadonlyMap<string, RelevanceGrade>,
@@ -279,9 +279,12 @@ function buildMarkdown(
     timestamp: string;
     repeats: number;
     scoredQueries: number;
+    queryCount: number;
     judgeUsed: boolean;
     arms: readonly ArmId[];
     crossEncoder: { provider: string; model: string } | null;
+    records: readonly EvalRunRecord[];
+    isGolden: boolean;
   }
 ): string {
   const L: string[] = [];
@@ -294,7 +297,7 @@ function buildMarkdown(
   L.push("");
   L.push("| Setting | Value |");
   L.push("|---|---|");
-  L.push(`| Queries scored | ${meta.scoredQueries} of ${GOLDEN_DATASET.length} |`);
+  L.push(`| Queries scored | ${meta.scoredQueries} of ${meta.queryCount} |`);
   L.push(`| Repeats per query | ${meta.repeats} |`);
   L.push(`| Retrieval depth | top ${RETRIEVAL_LIMIT} |`);
   L.push(`| RRF k | ${RRF_K} |`);
@@ -387,7 +390,7 @@ function buildMarkdown(
     L.push("No scorable queries — see the annotation status above.");
   } else {
     for (const { queryId, mrr } of ranked) {
-      const record = GOLDEN_DATASET.find((r) => r.id === queryId);
+      const record = meta.records.find((r) => r.id === queryId);
       const judged = qrels.judgements.get(queryId) ?? NO_JUDGEMENTS;
       const relevant = [...judged.entries()].filter(([, g]) => g > 0);
       L.push(`### ${queryId} — mean MRR ${n3(mrr)}`);
@@ -432,6 +435,12 @@ function buildMarkdown(
   L.push(`5. **Sample size.** ${meta.scoredQueries} scorable queries is small. Differences`);
   L.push("   between arms should be read with that in mind; this reports descriptive");
   L.push("   statistics and runs no significance test.");
+  if (!meta.isGolden) {
+    L.push("6. **Abstention is not a retrieval score.** A query with no judged relevant");
+    L.push("   chunk yields NaN Recall, MRR and NDCG and drops out of those means.");
+    L.push("   Leakage is still computed on every returned list. The generation");
+    L.push("   abstention rate is reported only by the org-dataset evaluation run.");
+  }
   L.push("");
 
   return L.join("\n");
@@ -445,6 +454,8 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const repeats = intFlag(argv, "--repeats", DEFAULT_REPEATS);
   const allowPartial = argv.includes("--allow-partial-qrels");
+  const evalRun = await loadEvalRun(parseDatasetArgs(argv, SCRIPT_DIR));
+  const records = evalRun.records;
 
   if (!process.env.DATABASE_URL) {
     throw new Error("DATABASE_URL is not set. Put it in .env.local.");
@@ -452,10 +463,10 @@ async function main(): Promise<void> {
 
   let qrels: QrelsLoadResult;
   try {
-    qrels = await loadQrels(QRELS_PATH);
+    qrels = await loadQrels(evalRun.qrelsPath);
   } catch (err) {
     console.error(chalk.red("\n  Could not read relevance judgements."));
-    console.error(`  Expected: ${QRELS_PATH}`);
+    console.error(`  Expected: ${evalRun.qrelsPath}`);
     console.error(chalk.dim(`  ${err instanceof Error ? err.message : String(err)}`));
     console.error(chalk.bold("\n  Build the annotation pool first:  npm run qrels:pool\n"));
     process.exit(1);
@@ -487,7 +498,7 @@ async function main(): Promise<void> {
 
   console.log(chalk.bold.green("\n  ScholarAgent — Retrieval Benchmark"));
   console.log(`  Arms     : ${arms.length}   Repeats: ${repeats}   Depth: top ${RETRIEVAL_LIMIT}`);
-  console.log(`  Scorable : ${qrels.queriesWithRelevant.size} of ${GOLDEN_DATASET.length} queries have a positive judgement`);
+  console.log(`  Scorable : ${qrels.queriesWithRelevant.size} of ${records.length} queries have a positive judgement`);
   if (qrels.queriesWithoutRelevant.size > 0) {
     console.log(
       chalk.yellow(
@@ -510,18 +521,18 @@ async function main(): Promise<void> {
 
   // Embed every query once, shared by all arms and repeats.
   const embedded = new Map<string, EmbeddedQuery>();
-  for (const record of GOLDEN_DATASET) {
+  for (const record of records) {
     const e = await embedQueryOnce(record.question);
     if (e) embedded.set(record.id, e);
   }
-  console.log(chalk.dim(`  Embedded ${embedded.size}/${GOLDEN_DATASET.length} queries\n`));
+  console.log(chalk.dim(`  Embedded ${embedded.size}/${records.length} queries\n`));
 
   const observations: Observation[] = [];
 
   for (const arm of arms) {
     process.stdout.write(chalk.cyan(`  ${arm.padEnd(22)}`));
     for (let repeat = 1; repeat <= repeats; repeat++) {
-      for (const record of GOLDEN_DATASET) {
+      for (const record of records) {
         const e = embedded.get(record.id);
         if (!e) continue;
         const judgements = qrels.judgements.get(record.id) ?? NO_JUDGEMENTS;
@@ -545,9 +556,12 @@ async function main(): Promise<void> {
     timestamp,
     repeats,
     scoredQueries: qrels.queriesWithRelevant.size,
+    queryCount: records.length,
     judgeUsed,
     arms,
     crossEncoder,
+    records,
+    isGolden: evalRun.isGolden,
   });
 
   await mkdir(OUTPUT_DIR, { recursive: true });

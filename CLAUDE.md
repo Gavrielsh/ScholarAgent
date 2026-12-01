@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 410 tests across 36 suites, no DB or network needed
+npm test                # jest — 427 tests across 38 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -337,7 +337,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **410 tests, 36 suites, all passing**, in roughly
+`npm test` is the baseline: **427 tests, 38 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -353,7 +353,7 @@ lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
 app/api/upload/       route (202 accept + job status)
 lib/domain/whatsapp/  webhook, worker, inbox, outbox, dispatch, sweep
 migrations/           checksum
-scripts/              grade_qrels, data/golden_dataset
+scripts/              grade_qrels, data/golden_dataset, data/orgEvalDataset, data/evalArgs
 ```
 
 Live Postgres is a separate command: `npm run test:rls` (`scripts/rls_integration.ts`).

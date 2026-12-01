@@ -29,7 +29,9 @@ import dotenv from "dotenv";
 import { assertCorpusEmbeddingIdentity } from "@/lib/core/db";
 import { currentEmbeddingIdentity } from "@/lib/domain/ingestion/embeddings";
 import { activeArmIds, embedQueryOnce, poolCandidates } from "@/lib/domain/ingestion/retrievalArms";
-import { chunkSourcePath, GOLDEN_DATASET } from "./data/golden_dataset";
+import { chunkSourcePath } from "./data/golden_dataset";
+import { parseDatasetArgs } from "./data/evalArgs";
+import { loadEvalRun } from "./data/loadEvalRun";
 import type { QrelCandidate } from "./data/qrels";
 
 dotenv.config({ path: ".env.local" });
@@ -39,7 +41,6 @@ dotenv.config({ path: ".env.local" });
 const SCRIPT_DIR =
   typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
 
-const QRELS_PATH = path.join(SCRIPT_DIR, "data", "qrels.jsonl");
 const DEFAULT_POOL_DEPTH = 20;
 const EXCERPT_CHARS = 400;
 
@@ -54,11 +55,11 @@ function parseDepth(argv: string[]): number {
 }
 
 /** Existing grades, keyed "queryId\u0000chunkId", so a re-run cannot lose them. */
-async function loadExistingGrades(): Promise<Map<string, QrelCandidate>> {
+async function loadExistingGrades(qrelsPath: string): Promise<Map<string, QrelCandidate>> {
   const existing = new Map<string, QrelCandidate>();
   let raw: string;
   try {
-    raw = await readFile(QRELS_PATH, "utf-8");
+    raw = await readFile(qrelsPath, "utf-8");
   } catch {
     return existing;
   }
@@ -72,7 +73,10 @@ async function loadExistingGrades(): Promise<Map<string, QrelCandidate>> {
 }
 
 async function main(): Promise<void> {
-  const depth = parseDepth(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const depth = parseDepth(argv);
+  const evalRun = await loadEvalRun(parseDatasetArgs(argv, SCRIPT_DIR));
+  const records = evalRun.records;
 
   if (!process.env.DATABASE_URL) {
     throw new Error("DATABASE_URL is not set. Put it in .env.local.");
@@ -80,18 +84,20 @@ async function main(): Promise<void> {
 
   await assertCorpusEmbeddingIdentity(currentEmbeddingIdentity());
 
-  const byTier = GOLDEN_DATASET.reduce<Record<string, number>>((acc, r) => {
-    acc[r.golden.user_tier] = (acc[r.golden.user_tier] ?? 0) + 1;
+  const byTier = records.reduce<Record<string, number>>((acc, r) => {
+    acc[r.tierLabel] = (acc[r.tierLabel] ?? 0) + 1;
     return acc;
   }, {});
 
   console.log(chalk.bold.green("\n  Building qrels annotation pool"));
-  console.log(`  Queries    : ${GOLDEN_DATASET.length}  (${Object.entries(byTier).sort().map(([t, n]) => `${t}:${n}`).join("  ")})`);
+  console.log(`  Dataset    : ${evalRun.datasetPath}`);
+  console.log(`  Qrels      : ${evalRun.qrelsPath}`);
+  console.log(`  Queries    : ${records.length}  (${Object.entries(byTier).sort().map(([t, n]) => `${t}:${n}`).join("  ")})`);
   const arms = activeArmIds();
   console.log(`  Arms       : ${arms.join(", ")}`);
   console.log(`  Pool depth : ${depth} per arm (union, RLS bypassed)\n`);
 
-  const existing = await loadExistingGrades();
+  const existing = await loadExistingGrades(evalRun.qrelsPath);
   if (existing.size > 0) {
     const judged = [...existing.values()].filter((c) => c.grade !== null).length;
     console.log(chalk.cyan(`  Merging with existing pool: ${existing.size} rows, ${judged} already judged\n`));
@@ -101,9 +107,9 @@ async function main(): Promise<void> {
   let newCandidates = 0;
   let unretrievable = 0;
 
-  for (const [idx, record] of GOLDEN_DATASET.entries()) {
+  for (const [idx, record] of records.entries()) {
     process.stdout.write(
-      chalk.gray(`  [${String(idx + 1).padStart(2)}/${GOLDEN_DATASET.length}] ${record.id} … `)
+      chalk.gray(`  [${String(idx + 1).padStart(2)}/${records.length}] ${record.id} … `)
     );
 
     const embedded = await embedQueryOnce(record.question);
@@ -124,7 +130,7 @@ async function main(): Promise<void> {
       permissionLevel: "bypass",
     });
 
-    const expected = new Set(record.golden.expected_doc_filenames);
+    const expected = new Set(record.expectedDocFilenames);
 
     for (const [chunkId, { doc, ranks }] of pool) {
       const key = `${record.id}\u0000${chunkId}`;
@@ -141,7 +147,7 @@ async function main(): Promise<void> {
         arms: ranks,
         excerpt: doc.text.slice(0, EXCERPT_CHARS).replace(/\s+/g, " ").trim(),
         source_path: sourcePath,
-        query_tier: record.golden.user_tier,
+        query_tier: record.tierLabel,
         in_expected_doc: sourcePath !== null && expected.has(sourcePath),
       });
       if (!prior) newCandidates++;
@@ -150,14 +156,14 @@ async function main(): Promise<void> {
     console.log(chalk.green(`${pool.size} candidates`));
   }
 
-  await mkdir(path.dirname(QRELS_PATH), { recursive: true });
-  await writeFile(QRELS_PATH, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf-8");
+  await mkdir(path.dirname(evalRun.qrelsPath), { recursive: true });
+  await writeFile(evalRun.qrelsPath, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf-8");
 
   const judged = rows.filter((r) => r.grade !== null).length;
   const pending = rows.length - judged;
 
   console.log(chalk.bold.green("\n  Pool written."));
-  console.log(`  File            : ${QRELS_PATH}`);
+  console.log(`  File            : ${evalRun.qrelsPath}`);
   console.log(`  Total rows      : ${rows.length}`);
   console.log(`  New this run    : ${newCandidates}`);
   console.log(`  Already judged  : ${judged}`);
