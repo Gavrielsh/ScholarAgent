@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 516 tests across 42 suites, no DB or network needed
+npm test                # jest — 530 tests across 43 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -97,6 +97,7 @@ lib/security/                Cross-cutting, enforced independently of any domain
 
 lib/domain/
   agent/    toolRegistry.ts (typed registry; not imported by the chat path),
+            policyEngine.ts (argument rules; pure, no database),
             organizationalTools.ts (six stub tools)
   chat/     agent.ts (lexical intent routing + bounded admin handlers),
             rag.ts (baseline RAG), llm.ts (all four providers, token usage),
@@ -340,7 +341,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **516 tests, 42 suites, all passing**, in roughly
+`npm test` is the baseline: **530 tests, 43 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -350,7 +351,7 @@ lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterat
                       irMetrics, queue, workerLease, telemetry (incl. cost pricing + metadata-only traces),
                       logger (redaction), http/readBodyWithLimit
 lib/security/         auth, crypto, guardrails
-lib/domain/agent/     toolRegistry
+lib/domain/agent/     toolRegistry, policyEngine
 lib/domain/chat/      agent, knowledgeGaps, rag, groundedness, promptFence, generationLeakage, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
                       parseIsolate, uploadJob, worker, rerankProvider

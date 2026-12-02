@@ -5,10 +5,18 @@
 // both pass a raw `<=` comparison in JavaScript, so that check has to happen
 // before any comparison.
 //
-// `requiresApproval` is stored and returned. It is not enforced here.
+// `requiresApproval` is stored and returned. `invoke` does not read it.
+// Argument rules run through `evaluatePolicy` after Zod and before `execute`.
 
 import { z } from "zod";
 
+import {
+  applyPrecedence,
+  readPolicyDecision,
+  evaluatePolicy,
+  type PolicyDecisionKind,
+  type PolicyReasonCode,
+} from "@/lib/domain/agent/policyEngine";
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
 import { logInfo } from "@/lib/core/logger";
 
@@ -61,7 +69,10 @@ export type ToolErrorCode =
   | "ABORTED"
   | "INVALID_INPUT"
   | "INVALID_OUTPUT"
-  | "HANDLER_FAILED";
+  | "HANDLER_FAILED"
+  | "POLICY_DENIED"
+  | "POLICY_ERROR"
+  | "APPROVAL_REQUIRED";
 
 export interface FieldIssue {
   path: string;
@@ -70,7 +81,13 @@ export interface FieldIssue {
 
 export type ToolResult =
   | { ok: true; data: unknown }
-  | { ok: false; code: ToolErrorCode; issues?: readonly FieldIssue[] };
+  | {
+      ok: false;
+      code: ToolErrorCode;
+      issues?: readonly FieldIssue[];
+      policyId?: string;
+      reasonCode?: PolicyReasonCode;
+    };
 
 export interface ToolContext {
   userId: string;
@@ -106,6 +123,15 @@ interface RegisteredTool {
   inputSchema: z.ZodType<unknown>;
   outputSchema: z.ZodType<unknown>;
   execute(input: unknown, ctx: ToolContext): Promise<unknown>;
+}
+
+export interface PolicyEvaluator {
+  (toolMeta: ToolMetadata, parsedInput: unknown, ctx: ToolContext): unknown;
+}
+
+export interface ToolRegistryOptions {
+  /** Test seam. `createOrganizationalRegistry` does not accept one. */
+  evaluate?: PolicyEvaluator;
 }
 
 export interface ToolRegistry {
@@ -231,8 +257,9 @@ function parseContext(ctx: unknown): ContextParse {
   return { ok: true, ctx: toolContext };
 }
 
-export function createToolRegistry(): ToolRegistry {
+export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry {
   const tools = new Map<ToolName, RegisteredTool>();
+  const evaluate = options?.evaluate ?? ((toolMeta, parsedInput, ctx) => evaluatePolicy(toolMeta.name, toolMeta, parsedInput, ctx));
 
   return {
     register<TInput, TOutput>(tool: ToolRegistration<TInput, TOutput>) {
@@ -263,6 +290,9 @@ export function createToolRegistry(): ToolRegistry {
       let outcome = "HANDLER_FAILED";
       let permissionLevel: AccessLevel | null = null;
       let requestId: string | null = null;
+      let policyId: string | null = null;
+      let decision: PolicyDecisionKind | null = null;
+      let reasonCode: PolicyReasonCode | null = null;
 
       const finish = (result: ToolResult): ToolResult => {
         outcome = result.ok ? "ok" : result.code;
@@ -290,6 +320,38 @@ export function createToolRegistry(): ToolRegistry {
           return finish(failure("INVALID_INPUT", sanitizeIssues(parsedInput.error)));
         }
 
+        let policy;
+        try {
+          // The flag is not read. Deny still wins inside `applyPrecedence`.
+          policy = applyPrecedence(
+            readPolicyDecision(evaluate(registered.metadata, parsedInput.data, parsedCtx.ctx)),
+            false
+          );
+        } catch {
+          decision = "deny";
+          reasonCode = "policy_fault";
+          return finish({ ok: false, code: "POLICY_ERROR" });
+        }
+        policyId = policy.policyId;
+        decision = policy.decision;
+        reasonCode = policy.reasonCode;
+        if (policy.decision === "deny") {
+          return finish({
+            ok: false,
+            code: "POLICY_DENIED",
+            policyId: policy.policyId,
+            reasonCode: policy.reasonCode,
+          });
+        }
+        if (policy.decision === "require_approval") {
+          return finish({
+            ok: false,
+            code: "APPROVAL_REQUIRED",
+            policyId: policy.policyId,
+            reasonCode: policy.reasonCode,
+          });
+        }
+
         let output: unknown;
         try {
           output = await registered.execute(parsedInput.data, parsedCtx.ctx);
@@ -313,6 +375,9 @@ export function createToolRegistry(): ToolRegistry {
           outcome,
           latencyMs: Date.now() - started,
           requestId,
+          policyId,
+          decision,
+          reasonCode,
         });
       }
     },

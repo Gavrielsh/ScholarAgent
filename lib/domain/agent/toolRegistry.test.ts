@@ -47,12 +47,21 @@ function caller(level: AccessLevel, signal?: AbortSignal): ToolContext {
     : { userId: USER_ID, permissionLevel: level, requestId: REQUEST_ID };
 }
 
+const PROBE_INPUT: Record<ToolName, unknown> = {
+  search_knowledge: { query: "q" },
+  get_staff_summary: { date: "today" },
+  get_user_history: { displayName: "Ada" },
+  ingest_document: { uploadJobId: "job-1", classificationLevel: 3 },
+  manage_user: { action: "list" },
+  escalate_crisis: { reason: "distress" },
+};
+
 function probeTool(
   name: ToolName,
   max: AccessLevel,
-  execute: ToolRegistration<Record<string, never>, { ok: true }>["execute"],
+  execute: ToolRegistration<unknown, { ok: true }>["execute"],
   requiresApproval = false
-): ToolRegistration<Record<string, never>, { ok: true }> {
+): ToolRegistration<unknown, { ok: true }> {
   return {
     name,
     description: `${name} probe`,
@@ -60,7 +69,7 @@ function probeTool(
     maxPermissionLevel: max,
     allowedRoles: rolesForMaxPermission(max),
     requiresApproval,
-    inputSchema: z.strictObject({}),
+    inputSchema: z.unknown(),
     outputSchema: z.strictObject({ ok: z.literal(true) }),
     execute,
   };
@@ -194,7 +203,7 @@ describe("tool registry", () => {
         })
       );
 
-      const result = await registry.invoke(name, {}, caller(level));
+      const result = await registry.invoke(name, PROBE_INPUT[name], caller(level));
       if (level <= MAX_BY_TOOL[name]) {
         expect(result).toEqual({ ok: true, data: { ok: true } });
         expect(calls).toBe(1);
@@ -272,6 +281,9 @@ describe("tool registry", () => {
     expect(calls).toBe(0);
     expect(lastMeta().requestId).toBeNull();
     expect(lastMeta().permissionLevel).toBeNull();
+    expect(lastMeta().policyId).toBeNull();
+    expect(lastMeta().decision).toBeNull();
+    expect(lastMeta().reasonCode).toBeNull();
   });
 
   it("rejects a non-object context and a fake signal", async () => {
@@ -397,6 +409,9 @@ describe("tool registry", () => {
       caller(3)
     );
     expect(result).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(lastMeta().policyId).toBeNull();
+    expect(lastMeta().decision).toBeNull();
+    expect(lastMeta().reasonCode).toBeNull();
     expect(logText()).not.toContain(SECRET_NAME);
     expect(logText()).not.toContain(SECRET_PHONE);
   });
@@ -502,9 +517,12 @@ describe("tool registry", () => {
     expect(line.event).toBe("tool_registry_invoke");
     expect(line.message).toBe("Tool invocation finished.");
     expect(Object.keys(line.meta).sort()).toEqual([
+      "decision",
       "latencyMs",
       "outcome",
       "permissionLevel",
+      "policyId",
+      "reasonCode",
       "requestId",
       "sideEffect",
       "tool",
@@ -515,6 +533,9 @@ describe("tool registry", () => {
       sideEffect: "read",
       outcome: "ok",
       requestId: REQUEST_ID,
+      policyId: "search_knowledge.allow",
+      decision: "allow",
+      reasonCode: "allow",
     });
     expect(typeof line.meta.latencyMs).toBe("number");
     expect(logText()).not.toContain(USER_ID);
@@ -591,5 +612,197 @@ describe("tool registry", () => {
     expect(ingestDocumentTool.sideEffect).toBe("write");
     expect(manageUserTool.sideEffect).toBe("write");
     expect(escalateCrisisTool.sideEffect).toBe("escalate");
+  });
+
+  it("denies an L1 document classified above the caller and does not execute", async () => {
+    const registry = createToolRegistry();
+    let calls = 0;
+    registry.register({
+      ...ingestDocumentTool,
+      execute: async () => {
+        calls += 1;
+        return { accepted: true };
+      },
+    });
+
+    const denied = await registry.invoke(
+      "ingest_document",
+      { uploadJobId: "job-1", classificationLevel: 0 },
+      caller(1)
+    );
+    const allowed = await registry.invoke(
+      "ingest_document",
+      { uploadJobId: "job-1", classificationLevel: 1 },
+      caller(1)
+    );
+
+    expect(denied).toEqual({
+      ok: false,
+      code: "POLICY_DENIED",
+      policyId: "ingest_document.classification",
+      reasonCode: "classification_above_caller",
+    });
+    expect(allowed).toEqual({ ok: true, data: { accepted: true } });
+    expect(calls).toBe(1);
+    expect(logText()).not.toContain(USER_ID);
+  });
+
+  it("enforces manage_user outranking and leaves delete to the handler", async () => {
+    const registry = createToolRegistry();
+    let calls = 0;
+    registry.register({
+      ...manageUserTool,
+      execute: async () => {
+        calls += 1;
+        return { outcome: "accepted" as const };
+      },
+    });
+
+    const peer = await registry.invoke(
+      "manage_user",
+      { action: "add", displayName: SECRET_NAME, phone: SECRET_PHONE, targetLevel: 1 },
+      caller(1)
+    );
+    const staff = await registry.invoke(
+      "manage_user",
+      { action: "add", displayName: "Ada", phone: "1".repeat(8), targetLevel: 2 },
+      caller(1)
+    );
+    const adminAddsManager = await registry.invoke(
+      "manage_user",
+      { action: "add", displayName: "Ada", phone: "1".repeat(8), targetLevel: 1 },
+      caller(0)
+    );
+    const deletion = await registry.invoke(
+      "manage_user",
+      { action: "delete", phone: SECRET_PHONE },
+      caller(1)
+    );
+
+    expect(peer).toEqual({
+      ok: false,
+      code: "POLICY_DENIED",
+      policyId: "manage_user.add",
+      reasonCode: "target_not_outranked",
+    });
+    expect(staff).toEqual({ ok: true, data: { outcome: "accepted" } });
+    expect(adminAddsManager).toEqual({ ok: true, data: { outcome: "accepted" } });
+    expect(deletion).toEqual({ ok: true, data: { outcome: "accepted" } });
+    expect(calls).toBe(3);
+    expect(lastMeta()).toMatchObject({
+      policyId: "manage_user.delete",
+      decision: "allow",
+      reasonCode: "delete_caller_only",
+    });
+    expect(JSON.stringify(peer)).not.toContain(SECRET_NAME);
+    expect(JSON.stringify(deletion)).not.toContain(SECRET_PHONE);
+    expect(logText()).not.toContain(SECRET_NAME);
+    expect(logText()).not.toContain(SECRET_PHONE);
+  });
+
+  it("returns POLICY_ERROR when the evaluator throws and does not execute", async () => {
+    const registry = createToolRegistry({
+      evaluate() {
+        throw new Error(`policy exploded ${SECRET_PHONE} ${SECRET_NAME}`);
+      },
+    });
+    let calls = 0;
+    registry.register({
+      ...searchKnowledgeTool,
+      execute: async () => {
+        calls += 1;
+        return { matchCount: 1 };
+      },
+    });
+
+    const result = await registry.invoke("search_knowledge", { query: SECRET_QUERY }, caller(0));
+    expect(result).toEqual({ ok: false, code: "POLICY_ERROR" });
+    expect(calls).toBe(0);
+    expect(lastMeta()).toMatchObject({ decision: "deny", policyId: null, reasonCode: "policy_fault" });
+    expect(logText()).not.toContain(SECRET_PHONE);
+    expect(logText()).not.toContain(SECRET_NAME);
+    expect(logText()).not.toContain(SECRET_QUERY);
+    expect(logText()).not.toContain("policy exploded");
+  });
+
+  it("returns APPROVAL_REQUIRED only from the policy decision, and deny wins", async () => {
+    let calls = 0;
+    const approving = createToolRegistry({
+      evaluate: () => ({
+        decision: "require_approval",
+        policyId: "search_knowledge.allow",
+        reasonCode: "approval_required",
+      }),
+    });
+    approving.register({
+      ...searchKnowledgeTool,
+      requiresApproval: false,
+      execute: async () => {
+        calls += 1;
+        return { matchCount: 1 };
+      },
+    });
+    const held = await approving.invoke("search_knowledge", { query: "hello" }, caller(3));
+
+    const denying = createToolRegistry({
+      evaluate: () => ({
+        decision: "deny",
+        policyId: "search_knowledge.allow",
+        reasonCode: "role_ceiling",
+      }),
+    });
+    denying.register({
+      ...searchKnowledgeTool,
+      requiresApproval: true,
+      execute: async () => {
+        calls += 1;
+        return { matchCount: 1 };
+      },
+    });
+    const denied = await denying.invoke("search_knowledge", { query: "hello" }, caller(3));
+
+    expect(held).toEqual({
+      ok: false,
+      code: "APPROVAL_REQUIRED",
+      policyId: "search_knowledge.allow",
+      reasonCode: "approval_required",
+    });
+    expect(denied).toEqual({
+      ok: false,
+      code: "POLICY_DENIED",
+      policyId: "search_knowledge.allow",
+      reasonCode: "role_ceiling",
+    });
+    expect(calls).toBe(0);
+  });
+
+  it("does not let requiresApproval block escalate_crisis", async () => {
+    const registry = createToolRegistry();
+    let calls = 0;
+    registry.register({
+      ...escalateCrisisTool,
+      requiresApproval: true,
+      execute: async () => {
+        calls += 1;
+        return { handedOff: true };
+      },
+    });
+
+    const result = await registry.invoke(
+      "escalate_crisis",
+      { reason: "distress", note: SECRET_NAME },
+      caller(3)
+    );
+    expect(result).toMatchObject({ ok: false, code: "INVALID_INPUT" });
+    expect(calls).toBe(0);
+
+    const allowed = await registry.invoke("escalate_crisis", { reason: "distress" }, caller(3));
+    expect(allowed).toEqual({ ok: true, data: { handedOff: true } });
+    expect(calls).toBe(1);
+    expect(lastMeta()).toMatchObject({
+      policyId: "escalate_crisis.unconditional",
+      decision: "allow",
+      reasonCode: "allow",
+    });
   });
 });
