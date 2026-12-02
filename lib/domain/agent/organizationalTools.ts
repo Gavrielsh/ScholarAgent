@@ -4,6 +4,7 @@
 
 import { z } from "zod";
 
+import type { ApprovalStore } from "@/lib/domain/agent/approvalGate";
 import {
   createToolRegistry,
   permissionLevelSchema,
@@ -159,8 +160,8 @@ export const ORGANIZATIONAL_TOOLS = Object.freeze([
   escalateCrisisTool,
 ]);
 
-export function createOrganizationalRegistry(): ToolRegistry {
-  const registry = createToolRegistry();
+export function createOrganizationalRegistry(options?: { approvals?: ApprovalStore }): ToolRegistry {
+  const registry = createToolRegistry({ approvals: options?.approvals });
   // Registered one by one so each tool keeps its own input and output types.
   registry.register(searchKnowledgeTool);
   registry.register(staffSummaryTool);

@@ -44,9 +44,9 @@ function caller(level: AccessLevel, signal?: AbortSignal): ToolContext {
 function watch(registry: ToolRegistry): string[] {
   const calls: string[] = [];
   const invoke = registry.invoke.bind(registry);
-  registry.invoke = async (name, rawInput, ctx) => {
+  registry.invoke = async (name, rawInput, ctx, approvalId) => {
     calls.push(name);
-    return invoke(name, rawInput, ctx);
+    return invoke(name, rawInput, ctx, approvalId);
   };
   return calls;
 }

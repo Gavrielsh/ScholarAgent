@@ -61,6 +61,8 @@ const RUNNERS = new Map<WorkflowName, WorkflowRunner>([
 export interface RouteWorkflowOptions {
   /** Test seam. Replaces the workflow body after the router checks. */
   run?: WorkflowRunner;
+  /** Forwarded to the single tool call. Omitted from the workflow log. */
+  approvalId?: string;
 }
 
 export function elapsedMs(started: number): number {
@@ -139,7 +141,7 @@ export async function routeWorkflow(
       parsedInput = parsedBody.data;
     }
 
-    const tools = createScopedInvoker(registry, allowListFor(name));
+    const tools = createScopedInvoker(registry, allowListFor(name), options?.approvalId);
     const run = options?.run ?? RUNNERS.get(name);
     if (!run) return finish(failure("UNKNOWN_WORKFLOW", null));
 

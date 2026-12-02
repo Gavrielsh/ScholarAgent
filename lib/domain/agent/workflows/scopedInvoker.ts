@@ -25,7 +25,8 @@ export function completeScopedCall(
 
 export function createScopedInvoker(
   registry: ToolRegistry,
-  allowed: readonly ToolName[]
+  allowed: readonly ToolName[],
+  approvalId?: string
 ): ScopedToolInvoker {
   const frozen = Object.freeze([...allowed]);
   const allowedSet = new Set<ToolName>(frozen);
@@ -39,7 +40,7 @@ export function createScopedInvoker(
       if (typeof name !== "string" || !allowedSet.has(name as ToolName)) {
         return { scoped: false, code: "TOOL_NOT_IN_WORKFLOW" };
       }
-      return { scoped: true, result: await registry.invoke(name, rawInput, ctx) };
+      return { scoped: true, result: await registry.invoke(name, rawInput, ctx, approvalId) };
     },
   });
 }
