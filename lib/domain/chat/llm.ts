@@ -42,19 +42,29 @@ function isRetryableLlmStatus(status: number): boolean {
   return status === 429 || status >= 500;
 }
 
+function llmAttemptLimit(attempts: number | undefined): number {
+  const fallback = LLM_RETRY_DELAYS_MS.length + 1;
+  if (attempts === undefined) return fallback;
+  if (!Number.isInteger(attempts) || attempts < 1) return 1;
+  return Math.min(attempts, fallback);
+}
+
 /**
  * `fetchTextWithTimeout`, retried on the same transient failures. Returns the
  * response as-is — including a final non-2xx — once attempts are exhausted or
  * the failure is not retryable, so every caller keeps its own `!response.ok`
  * handling and error message exactly as before this retry was added.
+ * `maxAttempts` includes the first call. The default is 3. `1` does not retry.
  */
 async function fetchLlmWithRetry(
   url: string,
   options: FetchWithTimeoutOptions,
-  label: string
+  label: string,
+  maxAttempts = LLM_RETRY_DELAYS_MS.length + 1
 ): Promise<HttpTextResponse> {
+  const delays = LLM_RETRY_DELAYS_MS.slice(0, Math.max(0, maxAttempts - 1));
   for (let attempt = 0; ; attempt++) {
-    const moreAttempts = attempt < LLM_RETRY_DELAYS_MS.length;
+    const moreAttempts = attempt < delays.length;
     try {
       const response = await fetchTextWithTimeout(url, { ...options, label });
       if (
@@ -66,9 +76,9 @@ async function fetchLlmWithRetry(
         logWarn("llm_call_retry", `HTTP ${response.status}`, {
           label,
           attempt: attempt + 1,
-          delayMs: LLM_RETRY_DELAYS_MS[attempt],
+          delayMs: delays[attempt],
         });
-        await abortableSleep(LLM_RETRY_DELAYS_MS[attempt], options.signal);
+        await abortableSleep(delays[attempt], options.signal);
         continue;
       }
       return response;
@@ -77,9 +87,9 @@ async function fetchLlmWithRetry(
       logWarn("llm_call_retry", err instanceof Error ? err.message : String(err), {
         label,
         attempt: attempt + 1,
-        delayMs: LLM_RETRY_DELAYS_MS[attempt],
+        delayMs: delays[attempt],
       });
-      await abortableSleep(LLM_RETRY_DELAYS_MS[attempt], options.signal);
+      await abortableSleep(delays[attempt], options.signal);
     }
   }
 }
@@ -109,6 +119,12 @@ export interface GenerateTextInput {
   signal?: AbortSignal | null;
   /** Per-call override of the default 15s HTTP deadline. */
   timeoutMs?: number;
+  /**
+   * HTTP attempts, including the first. Defaults to 3 (two retries on 429,
+   * 5xx, and our own timeout). `1` performs a single attempt. The groundedness
+   * judge sets this so a failed judge is recorded and not retried.
+   */
+  attempts?: number;
   /**
    * Called once per successful provider call with the token counts the provider
    * reported, so a caller can price the query (`estimateLlmCostUsd`). Never
@@ -199,7 +215,8 @@ export class OpenAiAdapter implements LlmAdapter {
         signal: input.signal,
         timeoutMs: input.timeoutMs,
       },
-      label
+      label,
+      llmAttemptLimit(input.attempts)
     );
 
     if (!response.ok) {
@@ -319,7 +336,8 @@ export class GeminiAdapter implements LlmAdapter {
         signal: input.signal,
         timeoutMs: input.timeoutMs,
       },
-      label
+      label,
+      llmAttemptLimit(input.attempts)
     );
 
     if (!response.ok) {
@@ -489,7 +507,8 @@ export class ClaudeAdapter implements LlmAdapter {
         signal: input.signal,
         timeoutMs: input.timeoutMs,
       },
-      label
+      label,
+      llmAttemptLimit(input.attempts)
     );
 
     if (!response.ok) {

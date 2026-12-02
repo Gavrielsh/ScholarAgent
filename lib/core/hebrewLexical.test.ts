@@ -1,5 +1,5 @@
 import { prepareLexicalQuery } from "@/lib/core/db";
-import { normalizeHebrewLexical } from "@/lib/core/hebrewLexical";
+import { foldHebrewPunctuation, normalizeHebrewLexical } from "@/lib/core/hebrewLexical";
 
 describe("normalizeHebrewLexical", () => {
   it("keeps the surface form and strips one clitic when three letters remain", () => {
@@ -56,6 +56,18 @@ describe("normalizeHebrewLexical", () => {
     expect(normalizeHebrewLexical("budget or travel and expenses not frozen")).toBe(
       "budget or travel and expenses not frozen"
     );
+  });
+
+  it("folds punctuation without the clitic stem the lexical form inserts", () => {
+    expect(foldHebrewPunctuation("דו״ח")).toBe("דוח");
+    expect(foldHebrewPunctuation('דו"ח')).toBe("דוח");
+    expect(foldHebrewPunctuation("דוח")).toBe("דוח");
+    expect(foldHebrewPunctuation("מַלְגָה")).toBe("מלגה");
+    expect(foldHebrewPunctuation("תל־אביב")).toBe("תל אביב");
+    expect(foldHebrewPunctuation("מלגה")).toBe("מלגה");
+    expect(foldHebrewPunctuation("המלגה")).toBe("המלגה");
+    expect(foldHebrewPunctuation("מלגה scholarship 4,500")).toBe("מלגה scholarship 4,500");
+    expect(foldHebrewPunctuation("03-5550199")).toBe("03-5550199");
   });
 
   it("feeds the lexical expression both the surface token and the stripped clitic", () => {

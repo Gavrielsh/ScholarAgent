@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 427 tests across 38 suites, no DB or network needed
+npm test                # jest — 447 tests across 39 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -34,6 +34,7 @@ npm run ingest          # ingest local_data/documents (--base to point elsewhere
 npm run eval:seed       # plant canaries + run positive/negative RLS controls
 npm run benchmark       # Experiment 1: retrieval arms R1-R4
 npm run evaluate        # Experiment 2: 4 configs x 30 queries, end-to-end
+                        # deterministic groundedness is always scored; --groundedness-judge is off unless passed
 npm run qrels:pool      # pool candidates for relevance judging
 npm run grade:qrels     # grade the pooled judgments
 npm run reconcile       # repair documents whose chunks went missing
@@ -337,7 +338,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **427 tests, 38 suites, all passing**, in roughly
+`npm test` is the baseline: **447 tests, 39 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -347,7 +348,7 @@ lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterat
                       irMetrics, queue, workerLease, telemetry (incl. cost pricing + metadata-only traces),
                       logger (redaction), http/readBodyWithLimit
 lib/security/         auth, crypto, guardrails
-lib/domain/chat/      agent, knowledgeGaps, rag, rerank, session/memoryWorker
+lib/domain/chat/      agent, knowledgeGaps, rag, groundedness, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
                       parseIsolate, uploadJob, worker, rerankProvider
 app/api/upload/       route (202 accept + job status)
