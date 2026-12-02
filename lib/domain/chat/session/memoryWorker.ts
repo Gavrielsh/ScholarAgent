@@ -39,6 +39,7 @@ import { parsePositiveInt } from "@/lib/core/env";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { redactPhone } from "@/lib/security/auth";
 import { getLlmAdapter, resolveFastModel } from "@/lib/domain/chat/llm";
+import { neutralizeContextFence } from "@/lib/domain/chat/promptFence";
 import { MAX_HISTORY_TURNS } from "@/lib/domain/chat/session/context";
 
 export const MEMORY_SUMMARIZATION_QUEUE_NAME = "memory-summarization";
@@ -230,15 +231,13 @@ function buildSummaryRequest(input: {
   priorSummary: string | null;
   turns: Array<{ role: string; content: string }>;
 }): string {
-  const transcript = input.turns
-    .map((t) => `${t.role === "assistant" ? "עוזר" : "משתמש"}: ${t.content}`)
-    .join("\n")
-    // Same reasoning as neutralizeContextFence in rag.ts: a transcript that can
-    // close its own fence can plant instructions apparently outside it.
-    .replace(new RegExp(`<\\s*/?\\s*${TRANSCRIPT_TAG}\\s*>`, "giu"), `(${TRANSCRIPT_TAG})`);
+  const transcript = neutralizeContextFence(
+    input.turns.map((t) => `${t.role === "assistant" ? "עוזר" : "משתמש"}: ${t.content}`).join("\n")
+  );
+  const prior = input.priorSummary ? neutralizeContextFence(input.priorSummary) : null;
 
   return [
-    input.priorSummary ? `זיכרון קודם:\n${input.priorSummary}` : "זיכרון קודם: (אין)",
+    prior ? `זיכרון קודם:\n${prior}` : "זיכרון קודם: (אין)",
     "",
     `<${TRANSCRIPT_TAG}>`,
     transcript,

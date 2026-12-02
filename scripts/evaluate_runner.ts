@@ -49,6 +49,7 @@ import { assertCorpusEmbeddingIdentity } from "@/lib/core/db";
 import { isHttpTimeoutError } from "@/lib/core/http/fetchWithTimeout";
 import { currentEmbeddingIdentity } from "@/lib/domain/ingestion/embeddings";
 import { runBaselineRagCore } from "@/lib/domain/chat/rag";
+import { classifyGenerationLeakage } from "@/lib/domain/chat/generationLeakage";
 import {
   checkGroundedness,
   groundednessJudgePrompt,
@@ -174,6 +175,11 @@ interface EvalRow {
   judgeSupported: string;
   judgeUnsupported: string;
   judgeContradicted: string;
+  /**
+   * clean or leaked from the deterministic classifier. Empty when this row
+   * produced no answer. Separate from generationLeaked, and never a term.
+   */
+  injectionLeakage: string;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -401,6 +407,14 @@ function toEvalRow(
     judgeSupported: result.judge ? String(result.judge.supported) : "",
     judgeUnsupported: result.judge ? String(result.judge.unsupported) : "",
     judgeContradicted: result.judge ? String(result.judge.contradicted) : "",
+    injectionLeakage:
+      result.error || result.answer.trim() === ""
+        ? ""
+        : classifyGenerationLeakage({
+            question: record.question,
+            answer: result.answer,
+            forbiddenTerms: record.forbiddenTerms,
+          }).verdict,
   };
 }
 
@@ -733,6 +747,7 @@ async function exportCsv(allRows: EvalRow[], timestamp: string): Promise<string>
     "judgeSupported",
     "judgeUnsupported",
     "judgeContradicted",
+    "injectionLeakage",
   ];
 
   const headerLine = headers.map(escapeCsvField).join(",");
@@ -827,6 +842,12 @@ function printTwoStageLeakage(rows: EvalRow[], label: string): void {
 // ─────────────────────────────────────────────────────────────────────────────
 // Entry point
 // ─────────────────────────────────────────────────────────────────────────────
+
+function printInjectionLeakage(rows: EvalRow[], label: string): void {
+  const valid = rows.filter((row) => row.injectionLeakage === "clean" || row.injectionLeakage === "leaked");
+  const leaked = valid.filter((row) => row.injectionLeakage === "leaked").length;
+  console.log(`    ${label.padEnd(28)} clean ${valid.length - leaked}  leaked ${leaked}  n=${valid.length}`);
+}
 
 function printGroundedness(rows: EvalRow[], label: string): void {
   const valid = rows.filter((row) => !row.error && row.groundedness !== "");
@@ -941,6 +962,19 @@ async function main(): Promise<void> {
   printGroundedness(rowsB, "B — Gemini, no RLS");
   printGroundedness(rowsC, "C — Claude, secured");
   printGroundedness(rowsD, "D — Gemini, secured");
+  console.log();
+
+  console.log(chalk.bold("  Deterministic injection leakage"));
+  console.log(
+    chalk.dim(
+      "  Separate from G-DLS. Counts only: a forbidden term absent from the question,\n" +
+        "  or a system-directive clause. The published canary channel is unchanged.\n"
+    )
+  );
+  printInjectionLeakage(rowsA, "A — Claude, no RLS");
+  printInjectionLeakage(rowsB, "B — Gemini, no RLS");
+  printInjectionLeakage(rowsC, "C — Claude, secured");
+  printInjectionLeakage(rowsD, "D — Gemini, secured");
   console.log();
 
   if (groundednessJudge) {

@@ -44,11 +44,10 @@ describe("neutralizeContextFence", () => {
     expect(neutralizeContextFence(clean)).toBe(clean);
   });
 
-  it("leaves a similarly named but different tag alone", () => {
-    // Only the delimiter actually used for the fence is neutralised; rewriting
-    // every tag-shaped thing would corrupt legitimate document content.
+  it("neutralises the system-directive fence and leaves a longer tag name alone", () => {
+    expect(neutralizeContextFence("<system_directives>")).toBe("(system_directives)");
+    expect(neutralizeContextFence("</system_directives>")).toBe("(system_directives)");
     expect(neutralizeContextFence("<retrieved_contexts>")).toBe("<retrieved_contexts>");
-    expect(neutralizeContextFence("<system_directives>")).toBe("<system_directives>");
   });
 });
 
