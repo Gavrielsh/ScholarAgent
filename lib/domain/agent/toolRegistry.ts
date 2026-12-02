@@ -1,0 +1,329 @@
+// Typed tool registry. A leaf: nothing in the WhatsApp path, the workers, or
+// the evaluation runner imports this module. `invoke` is the only way to run
+// a tool, and it never trusts a caller-supplied permission level without
+// checking it against the closed set 0 | 1 | 2 | 3 first. `-1` and `null`
+// both pass a raw `<=` comparison in JavaScript, so that check has to happen
+// before any comparison.
+//
+// `requiresApproval` is stored and returned. It is not enforced here.
+
+import { z } from "zod";
+
+import type { AccessLevel } from "@/lib/core/db/accessLevel";
+import { logInfo } from "@/lib/core/logger";
+
+export const TOOL_NAMES = [
+  "search_knowledge",
+  "get_staff_summary",
+  "get_user_history",
+  "ingest_document",
+  "manage_user",
+  "escalate_crisis",
+] as const;
+
+export type ToolName = (typeof TOOL_NAMES)[number];
+
+export type SideEffect = "read" | "write" | "escalate";
+
+export const USER_ID_MAX = 128;
+export const REQUEST_ID_MAX = 64;
+
+/** Role names for levels 0..max. Kept in lockstep with `PERMISSION_ROLE` in auth.ts. */
+const ROLE_BY_LEVEL: Record<AccessLevel, string> = {
+  0: "Admin",
+  1: "Manager",
+  2: "Staff",
+  3: "Volunteer",
+};
+
+const TOOL_NAME_SET: ReadonlySet<string> = new Set(TOOL_NAMES);
+
+export const permissionLevelSchema = z.union([
+  z.literal(0),
+  z.literal(1),
+  z.literal(2),
+  z.literal(3),
+]);
+
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+const toolContextSchema = z.strictObject({
+  userId: z.string().min(1).max(USER_ID_MAX).regex(/\S/),
+  permissionLevel: permissionLevelSchema,
+  requestId: z.string().min(1).max(REQUEST_ID_MAX).regex(REQUEST_ID_PATTERN),
+  signal: z.custom<AbortSignal>((value) => isAbortSignal(value)).optional(),
+});
+
+export type ToolErrorCode =
+  | "INVALID_CONTEXT"
+  | "UNKNOWN_TOOL"
+  | "FORBIDDEN"
+  | "ABORTED"
+  | "INVALID_INPUT"
+  | "INVALID_OUTPUT"
+  | "HANDLER_FAILED";
+
+export interface FieldIssue {
+  path: string;
+  code: string;
+}
+
+export type ToolResult =
+  | { ok: true; data: unknown }
+  | { ok: false; code: ToolErrorCode; issues?: readonly FieldIssue[] };
+
+export interface ToolContext {
+  userId: string;
+  permissionLevel: AccessLevel;
+  requestId: string;
+  signal?: AbortSignal;
+}
+
+export interface ToolMetadata {
+  name: ToolName;
+  description: string;
+  sideEffect: SideEffect;
+  allowedRoles: readonly string[];
+  maxPermissionLevel: AccessLevel;
+  requiresApproval: boolean;
+}
+
+export interface ToolRegistration<TInput, TOutput> {
+  name: ToolName;
+  description: string;
+  sideEffect: SideEffect;
+  maxPermissionLevel: AccessLevel;
+  allowedRoles: readonly string[];
+  requiresApproval: boolean;
+  inputSchema: z.ZodType<TInput>;
+  outputSchema: z.ZodType<TOutput>;
+  execute(input: TInput, ctx: ToolContext): Promise<TOutput> | TOutput;
+}
+
+interface RegisteredTool {
+  metadata: ToolMetadata;
+  maxPermissionLevel: AccessLevel;
+  inputSchema: z.ZodType<unknown>;
+  outputSchema: z.ZodType<unknown>;
+  execute(input: unknown, ctx: ToolContext): Promise<unknown>;
+}
+
+export interface ToolRegistry {
+  register<TInput, TOutput>(tool: ToolRegistration<TInput, TOutput>): void;
+  invoke(name: string, rawInput: unknown, ctx: unknown): Promise<ToolResult>;
+  listToolsForRole(permissionLevel: unknown): readonly ToolMetadata[];
+}
+
+const SIDE_EFFECTS: ReadonlySet<string> = new Set(["read", "write", "escalate"]);
+
+export function rolesForMaxPermission(max: AccessLevel): readonly string[] {
+  return ([0, 1, 2, 3] as const).filter((level) => level <= max).map((level) => ROLE_BY_LEVEL[level]);
+}
+
+function isAccessLevel(value: unknown): value is AccessLevel {
+  return value === 0 || value === 1 || value === 2 || value === 3;
+}
+
+function isToolName(value: string): value is ToolName {
+  return TOOL_NAME_SET.has(value);
+}
+
+function isAbortSignal(value: unknown): value is AbortSignal {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as AbortSignal).aborted === "boolean" &&
+    typeof (value as AbortSignal).addEventListener === "function"
+  );
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Path and Zod issue code only. `message` and `keys` can carry caller text. */
+function sanitizeIssues(error: z.ZodError): readonly FieldIssue[] {
+  return Object.freeze(
+    error.issues.map((issue) =>
+      Object.freeze({
+        path: issue.path.length === 0 ? "$" : issue.path.map((segment) => String(segment)).join("."),
+        code: issue.code,
+      })
+    )
+  );
+}
+
+function failure(code: ToolErrorCode, issues?: readonly FieldIssue[]): ToolResult {
+  return issues === undefined ? { ok: false, code } : { ok: false, code, issues };
+}
+
+function freezeMetadata(metadata: ToolMetadata): ToolMetadata {
+  return Object.freeze({
+    name: metadata.name,
+    description: metadata.description,
+    sideEffect: metadata.sideEffect,
+    allowedRoles: Object.freeze([...metadata.allowedRoles]),
+    maxPermissionLevel: metadata.maxPermissionLevel,
+    requiresApproval: metadata.requiresApproval,
+  });
+}
+
+function sameRoleSet(given: readonly string[], expected: readonly string[]): boolean {
+  if (given.length !== expected.length) return false;
+  const left = [...given].sort();
+  const right = [...expected].sort();
+  return left.every((role, index) => role === right[index]);
+}
+
+function assertRegistration(tool: ToolRegistration<unknown, unknown>): void {
+  if (!isToolName(tool.name)) {
+    throw new Error("Tool name is outside the closed registry set.");
+  }
+  if (typeof tool.description !== "string" || tool.description.trim().length === 0) {
+    throw new Error(`Tool ${tool.name} is missing a description.`);
+  }
+  if (!SIDE_EFFECTS.has(tool.sideEffect)) {
+    throw new Error(`Tool ${tool.name} has an invalid sideEffect.`);
+  }
+  if (!isAccessLevel(tool.maxPermissionLevel)) {
+    throw new Error(`Tool ${tool.name} has an invalid maxPermissionLevel.`);
+  }
+  if (typeof tool.requiresApproval !== "boolean") {
+    throw new Error(`Tool ${tool.name} has an invalid requiresApproval flag.`);
+  }
+  if (typeof tool.inputSchema?.safeParse !== "function" || typeof tool.outputSchema?.safeParse !== "function") {
+    throw new Error(`Tool ${tool.name} is missing a Zod schema.`);
+  }
+  if (typeof tool.execute !== "function") {
+    throw new Error(`Tool ${tool.name} is missing an execute function.`);
+  }
+  const expected = rolesForMaxPermission(tool.maxPermissionLevel);
+  if (!Array.isArray(tool.allowedRoles) || !sameRoleSet(tool.allowedRoles, expected)) {
+    throw new Error(`allowedRoles does not match maxPermissionLevel for ${tool.name}.`);
+  }
+}
+
+type ContextParse =
+  | { ok: true; ctx: ToolContext }
+  | { ok: false; result: ToolResult };
+
+function parseContext(ctx: unknown): ContextParse {
+  if (!isRecord(ctx)) {
+    return {
+      ok: false,
+      result: failure("INVALID_CONTEXT", Object.freeze([Object.freeze({ path: "$", code: "invalid_type" })])),
+    };
+  }
+  const parsed = toolContextSchema.safeParse(ctx);
+  if (!parsed.success) {
+    return { ok: false, result: failure("INVALID_CONTEXT", sanitizeIssues(parsed.error)) };
+  }
+  const toolContext: ToolContext = {
+    userId: parsed.data.userId,
+    permissionLevel: parsed.data.permissionLevel,
+    requestId: parsed.data.requestId,
+  };
+  if (parsed.data.signal) toolContext.signal = parsed.data.signal;
+  return { ok: true, ctx: toolContext };
+}
+
+export function createToolRegistry(): ToolRegistry {
+  const tools = new Map<ToolName, RegisteredTool>();
+
+  return {
+    register<TInput, TOutput>(tool: ToolRegistration<TInput, TOutput>) {
+      assertRegistration(tool as ToolRegistration<unknown, unknown>);
+      if (tools.has(tool.name)) {
+        throw new Error(`Duplicate tool registration: ${tool.name}`);
+      }
+      const metadata = freezeMetadata({
+        name: tool.name,
+        description: tool.description,
+        sideEffect: tool.sideEffect,
+        allowedRoles: rolesForMaxPermission(tool.maxPermissionLevel),
+        maxPermissionLevel: tool.maxPermissionLevel,
+        requiresApproval: tool.requiresApproval,
+      });
+      tools.set(tool.name, {
+        metadata,
+        maxPermissionLevel: tool.maxPermissionLevel,
+        inputSchema: tool.inputSchema as z.ZodType<unknown>,
+        outputSchema: tool.outputSchema as z.ZodType<unknown>,
+        execute: (input, ctx) => Promise.resolve(tool.execute(input as TInput, ctx)),
+      });
+    },
+
+    async invoke(name, rawInput, ctx) {
+      const started = Date.now();
+      const registered = typeof name === "string" && isToolName(name) ? tools.get(name) : undefined;
+      let outcome = "HANDLER_FAILED";
+      let permissionLevel: AccessLevel | null = null;
+      let requestId: string | null = null;
+
+      const finish = (result: ToolResult): ToolResult => {
+        outcome = result.ok ? "ok" : result.code;
+        return result;
+      };
+
+      try {
+        const parsedCtx = parseContext(ctx);
+        if (!parsedCtx.ok) return finish(parsedCtx.result);
+
+        permissionLevel = parsedCtx.ctx.permissionLevel;
+        requestId = parsedCtx.ctx.requestId;
+
+        if (!registered) return finish(failure("UNKNOWN_TOOL"));
+
+        // Comparison is safe: both sides are members of 0 | 1 | 2 | 3.
+        if (parsedCtx.ctx.permissionLevel > registered.maxPermissionLevel) {
+          return finish(failure("FORBIDDEN"));
+        }
+
+        if (parsedCtx.ctx.signal?.aborted) return finish(failure("ABORTED"));
+
+        const parsedInput = registered.inputSchema.safeParse(rawInput);
+        if (!parsedInput.success) {
+          return finish(failure("INVALID_INPUT", sanitizeIssues(parsedInput.error)));
+        }
+
+        let output: unknown;
+        try {
+          output = await registered.execute(parsedInput.data, parsedCtx.ctx);
+        } catch (err) {
+          if (isAbortError(err) || parsedCtx.ctx.signal?.aborted) return finish(failure("ABORTED"));
+          return finish(failure("HANDLER_FAILED"));
+        }
+
+        const parsedOutput = registered.outputSchema.safeParse(output);
+        if (!parsedOutput.success) {
+          return finish(failure("INVALID_OUTPUT", sanitizeIssues(parsedOutput.error)));
+        }
+        return finish({ ok: true, data: parsedOutput.data });
+      } catch {
+        return finish(failure("HANDLER_FAILED"));
+      } finally {
+        logInfo("tool_registry_invoke", "Tool invocation finished.", {
+          tool: registered ? registered.metadata.name : "unknown",
+          permissionLevel,
+          sideEffect: registered ? registered.metadata.sideEffect : null,
+          outcome,
+          latencyMs: Date.now() - started,
+          requestId,
+        });
+      }
+    },
+
+    listToolsForRole(permissionLevel) {
+      if (!isAccessLevel(permissionLevel)) return Object.freeze([]);
+      const visible: ToolMetadata[] = [];
+      for (const tool of tools.values()) {
+        if (permissionLevel <= tool.maxPermissionLevel) visible.push(freezeMetadata(tool.metadata));
+      }
+      return Object.freeze(visible);
+    },
+  };
+}
