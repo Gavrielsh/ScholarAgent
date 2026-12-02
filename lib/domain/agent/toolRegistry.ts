@@ -7,9 +7,13 @@
 //
 // `requiresApproval` is stored and returned. `invoke` does not read it.
 // Argument rules run through `evaluatePolicy` after Zod and before `execute`.
+// A sensitive action is held only when the caller supplied an ApprovalStore.
+// Crisis never consults that store. A store exception becomes APPROVAL_ERROR
+// and does not run the tool.
 
 import { z } from "zod";
 
+import { actionNeedsApproval, canonicalInputHash, type ApprovalStore } from "@/lib/domain/agent/approvalGate";
 import {
   applyPrecedence,
   readPolicyDecision,
@@ -72,7 +76,13 @@ export type ToolErrorCode =
   | "HANDLER_FAILED"
   | "POLICY_DENIED"
   | "POLICY_ERROR"
-  | "APPROVAL_REQUIRED";
+  | "APPROVAL_REQUIRED"
+  | "APPROVAL_MISMATCH"
+  | "APPROVAL_ALREADY_CONSUMED"
+  | "APPROVAL_EXPIRED"
+  | "APPROVAL_DENIED"
+  | "APPROVAL_ERROR"
+  | "APPROVAL_NOT_FOUND";
 
 export interface FieldIssue {
   path: string;
@@ -87,6 +97,7 @@ export type ToolResult =
       issues?: readonly FieldIssue[];
       policyId?: string;
       reasonCode?: PolicyReasonCode;
+      approvalId?: string;
     };
 
 export interface ToolContext {
@@ -132,11 +143,13 @@ export interface PolicyEvaluator {
 export interface ToolRegistryOptions {
   /** Test seam. `createOrganizationalRegistry` does not accept one. */
   evaluate?: PolicyEvaluator;
+  /** When set, add, delete, and classification-0 ingest wait for approval. */
+  approvals?: ApprovalStore;
 }
 
 export interface ToolRegistry {
   register<TInput, TOutput>(tool: ToolRegistration<TInput, TOutput>): void;
-  invoke(name: string, rawInput: unknown, ctx: unknown): Promise<ToolResult>;
+  invoke(name: string, rawInput: unknown, ctx: unknown, approvalId?: string): Promise<ToolResult>;
   listToolsForRole(permissionLevel: unknown): readonly ToolMetadata[];
 }
 
@@ -259,6 +272,7 @@ export function parseToolContext(ctx: unknown): ContextParse {
 
 export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry {
   const tools = new Map<ToolName, RegisteredTool>();
+  const approvals = options?.approvals;
   const evaluate = options?.evaluate ?? ((toolMeta, parsedInput, ctx) => evaluatePolicy(toolMeta.name, toolMeta, parsedInput, ctx));
 
   return {
@@ -284,7 +298,7 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
       });
     },
 
-    async invoke(name, rawInput, ctx) {
+    async invoke(name, rawInput, ctx, approvalId?: string) {
       const started = Date.now();
       const registered = typeof name === "string" && isToolName(name) ? tools.get(name) : undefined;
       let outcome = "HANDLER_FAILED";
@@ -350,6 +364,51 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
             policyId: policy.policyId,
             reasonCode: policy.reasonCode,
           });
+        }
+
+        if (approvals && actionNeedsApproval(registered.metadata.name, parsedInput.data)) {
+          try {
+            const binding = {
+              toolName: registered.metadata.name,
+              inputHash: canonicalInputHash(parsedInput.data),
+              requesterUserId: parsedCtx.ctx.userId,
+              requesterPermissionLevel: parsedCtx.ctx.permissionLevel,
+            };
+            if (typeof approvalId !== "string") {
+              const pending = approvals.createPending(binding);
+              decision = "require_approval";
+              reasonCode = "approval_required";
+              return finish({
+                ok: false,
+                code: "APPROVAL_REQUIRED",
+                policyId: policy.policyId,
+                reasonCode: "approval_required",
+                approvalId: pending.approvalId,
+              });
+            }
+            const consumed = approvals.consume(approvalId, binding);
+            if (!consumed.ok) {
+              if (consumed.code === "APPROVAL_REQUIRED" && consumed.approvalId) {
+                decision = "require_approval";
+                reasonCode = "approval_required";
+                return finish({
+                  ok: false,
+                  code: "APPROVAL_REQUIRED",
+                  policyId: policy.policyId,
+                  reasonCode: "approval_required",
+                  approvalId: consumed.approvalId,
+                });
+              }
+              return finish({
+                ok: false,
+                code: consumed.code,
+                policyId: policy.policyId,
+                reasonCode: policy.reasonCode,
+              });
+            }
+          } catch {
+            return finish({ ok: false, code: "APPROVAL_ERROR" });
+          }
         }
 
         let output: unknown;

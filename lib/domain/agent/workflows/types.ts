@@ -35,6 +35,7 @@ export type WorkflowResult =
       issues?: readonly FieldIssue[];
       policyId?: string;
       reasonCode?: PolicyReasonCode;
+      approvalId?: string;
     };
 
 const ALLOW_LISTS = new Map<WorkflowName, readonly ToolName[]>([
@@ -65,5 +66,6 @@ export function liftToolResult(workflow: WorkflowName, tool: ToolName, result: T
     ...(result.issues ? { issues: result.issues } : {}),
     ...(result.policyId !== undefined ? { policyId: result.policyId } : {}),
     ...(result.reasonCode !== undefined ? { reasonCode: result.reasonCode } : {}),
+    ...(result.approvalId !== undefined ? { approvalId: result.approvalId } : {}),
   };
 }
