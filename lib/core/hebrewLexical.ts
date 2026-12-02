@@ -56,8 +56,13 @@ function cliticStems(word: string): string[] {
   return stems;
 }
 
+/** Geresh, gershayim, and ASCII quotes come off. Maqaf and a hyphen become a space. */
+function foldSpan(span: string): string {
+  return span.replace(/['"\u05F3\u05F4]/g, "").replace(/[\u05BE-]/g, " ");
+}
+
 function expandSpan(span: string): { full: string; surface: string; stems: string } {
-  const normalized = span.replace(/['"\u05F3\u05F4]/g, "").replace(/[\u05BE-]/g, " ");
+  const normalized = foldSpan(span);
   const words = normalized.split(/\s+/).filter(Boolean);
   const surface: string[] = [];
   const stems: string[] = [];
@@ -88,6 +93,29 @@ export function normalizeHebrewLexical(input: string): string {
     }
     const { span, end } = readSpan(text, i);
     out += expandSpan(span).full;
+    i = end;
+  }
+  return out;
+}
+
+/**
+ * Niqqud, geresh, gershayim, and maqaf only.
+ *
+ * `normalizeHebrewLexical` also inserts a clitic stem, including false stems
+ * such as `לגה` from `מלגה`. A groundedness check must not treat that stem as
+ * support, so callers that compare surface text use this fold instead.
+ */
+export function foldHebrewPunctuation(input: string): string {
+  const text = input.replace(NIQQUD_AND_CANTILLATION, "").replace(/[\u05C0\u05C3]/g, " ");
+  let out = "";
+  for (let i = 0; i < text.length; ) {
+    if (!isHebrewLetter(text[i] ?? "")) {
+      out += text[i];
+      i += 1;
+      continue;
+    }
+    const { span, end } = readSpan(text, i);
+    out += foldSpan(span);
     i = end;
   }
   return out;

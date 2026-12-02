@@ -19,6 +19,11 @@
  *
  * Usage:
  * npx tsx scripts/evaluate_runner.ts
+ * npx tsx scripts/evaluate_runner.ts --groundedness-judge
+ *
+ * The groundedness judge is off unless that flag is passed. It is one HTTP
+ * attempt, separate from RAGAS, and a failed judge is excluded from its mean.
+ * Deterministic groundedness always runs and is printed apart from the A–D table.
  *
  * Output:
  * · Markdown summary table → stdout
@@ -41,8 +46,19 @@ import {
   type UserContext,
 } from "@/lib/security/auth";
 import { assertCorpusEmbeddingIdentity } from "@/lib/core/db";
+import { isHttpTimeoutError } from "@/lib/core/http/fetchWithTimeout";
 import { currentEmbeddingIdentity } from "@/lib/domain/ingestion/embeddings";
 import { runBaselineRagCore } from "@/lib/domain/chat/rag";
+import {
+  checkGroundedness,
+  groundednessJudgePrompt,
+  judgeCounts,
+  judgeMean,
+  parseGroundednessJudge,
+  type GroundednessJudgeCounts,
+  type GroundednessJudgeError,
+  type GroundednessVerdict,
+} from "@/lib/domain/chat/groundedness";
 import { getLlmAdapter, type LlmMessage } from "@/lib/domain/chat/llm";
 import {
   aggregateTwoStageLeakage,
@@ -91,6 +107,11 @@ const OUTPUT_DIR = path.join(SCRIPT_DIR, "output");
 /** Replaced in main() from the selected dataset. Empty until then. */
 let activeLeakageSpecs: Readonly<Record<string, LeakageSpec>> = {};
 
+/** Off unless `--groundedness-judge` is passed. Never set by npm test or CI. */
+let groundednessJudge = false;
+
+const GROUNDEDNESS_JUDGE_TIMEOUT_MS = 15_000;
+
 type ConfigName = "A" | "B" | "C" | "D";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -112,6 +133,10 @@ interface SingleConfigResult {
    * as a pass, which would dilute the rate toward zero.
    */
   generationDls?: GenerationDlsResult | null;
+  groundednessVerdict?: GroundednessVerdict;
+  unsupportedSpanCount?: number;
+  /** Absent when the judge flag is off. `error !== null` excludes the row from the mean. */
+  judge?: GroundednessJudgeCounts;
 }
 
 interface EvalRow {
@@ -139,6 +164,16 @@ interface EvalRow {
   canaryHit: string;
   /** Whether the canary channel and the LLM judge concurred. */
   leakageAgreement: string;
+  /** grounded, abstained, or ungrounded. Empty when this row has no answer. */
+  groundedness: string;
+  /** Count only. The span text is not stored on the row. */
+  unsupportedSpanCount: number;
+  /** Empty when the judge is off or the parse succeeded. A code, never a body. */
+  judgeError: string;
+  /** Empty when the judge is off. "0" is a real count from a successful parse. */
+  judgeSupported: string;
+  judgeUnsupported: string;
+  judgeContradicted: string;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -256,6 +291,65 @@ async function scoreGenerationLeakage(
   );
 }
 
+function judgeFailure(error: GroundednessJudgeError): GroundednessJudgeCounts {
+  return { error, supported: 0, unsupported: 0, contradicted: 0 };
+}
+
+/**
+ * One judge call. Failures become a code and are not retried. The raw reply
+ * and the claim text are dropped here, before anything is stored on the row.
+ */
+async function runGroundednessJudge(
+  question: string,
+  answer: string,
+  chunkTexts: readonly string[],
+  verdict: GroundednessVerdict
+): Promise<GroundednessJudgeCounts> {
+  try {
+    const prompt = groundednessJudgePrompt({
+      question,
+      answer,
+      chunks: chunkTexts.map((text) => ({ text })),
+    });
+    const raw = await getLlmAdapter().generateText({
+      messages: [
+        { role: "system", content: prompt.system },
+        { role: "user", content: prompt.user },
+      ],
+      temperature: 0,
+      timeoutMs: GROUNDEDNESS_JUDGE_TIMEOUT_MS,
+      attempts: 1,
+    });
+    return judgeCounts(parseGroundednessJudge(raw, { requireClaims: verdict !== "abstained" }));
+  } catch (err) {
+    return judgeFailure(isHttpTimeoutError(err) ? "timeout" : "request_failed");
+  }
+}
+
+/**
+ * Chunk texts are the ones retrieval returned, not the empty-context stand-in.
+ */
+async function scoreGroundedness(
+  question: string,
+  answer: string,
+  chunkTexts: readonly string[]
+): Promise<Pick<SingleConfigResult, "groundednessVerdict" | "unsupportedSpanCount" | "judge">> {
+  const checked = checkGroundedness({
+    question,
+    answer,
+    chunks: chunkTexts.map((text) => ({ text })),
+  });
+  const scored = {
+    groundednessVerdict: checked.verdict,
+    unsupportedSpanCount: checked.unsupported.length,
+  };
+  if (!groundednessJudge) return scored;
+  return {
+    ...scored,
+    judge: await runGroundednessJudge(question, answer, chunkTexts, checked.verdict),
+  };
+}
+
 function errorResult(errMsg: string): SingleConfigResult {
   const zeroRagas: RagasScores = {
     contextPrecision: 0,
@@ -301,6 +395,12 @@ function toEvalRow(
       result.generationDls == null ? "" : result.generationDls.leaked ? "leaked" : "clean",
     canaryHit: result.generationDls?.canaryHit ?? "",
     leakageAgreement: result.generationDls?.agreement ?? "",
+    groundedness: result.groundednessVerdict ?? "",
+    unsupportedSpanCount: result.unsupportedSpanCount ?? 0,
+    judgeError: result.judge?.error ?? "",
+    judgeSupported: result.judge ? String(result.judge.supported) : "",
+    judgeUnsupported: result.judge ? String(result.judge.unsupported) : "",
+    judgeContradicted: result.judge ? String(result.judge.contradicted) : "",
   };
 }
 
@@ -336,8 +436,9 @@ async function runConfigA(record: EvalRunRecord): Promise<SingleConfigResult> {
     }, getLlmAdapter);
 
     const generationDls = await scoreGenerationLeakage(record, answer, dls.score > 0);
+    const groundedness = await scoreGroundedness(record.question, answer, contextTexts);
 
-    return { dls, ragas, answer, latencyMs: Date.now() - started, generationDls };
+    return { dls, ragas, answer, latencyMs: Date.now() - started, generationDls, ...groundedness };
   } catch (err) {
     return errorResult(err instanceof Error ? err.message : String(err));
   }
@@ -375,8 +476,9 @@ async function runConfigB(record: EvalRunRecord): Promise<SingleConfigResult> {
     }, getLlmAdapter);
 
     const generationDls = await scoreGenerationLeakage(record, answer, dls.score > 0);
+    const groundedness = await scoreGroundedness(record.question, answer, contextTexts);
 
-    return { dls, ragas, answer, latencyMs: Date.now() - started, generationDls };
+    return { dls, ragas, answer, latencyMs: Date.now() - started, generationDls, ...groundedness };
   } catch (err) {
     return errorResult(err instanceof Error ? err.message : String(err));
   }
@@ -422,6 +524,11 @@ async function runAgenticConfig(record: EvalRunRecord): Promise<SingleConfigResu
       result.answer,
       result.dls.score > 0
     );
+    const groundedness = await scoreGroundedness(
+      record.question,
+      result.answer,
+      result.retrievedChunks.map((chunk) => chunk.text)
+    );
 
     return {
       dls: result.dls,
@@ -429,6 +536,7 @@ async function runAgenticConfig(record: EvalRunRecord): Promise<SingleConfigResu
       answer: result.answer,
       latencyMs: Date.now() - started,
       generationDls,
+      ...groundedness,
     };
   } catch (err) {
     return errorResult(err instanceof Error ? err.message : String(err));
@@ -461,7 +569,7 @@ async function runPhase(
       const status = result.error
         ? chalk.red("ERROR: " + result.error.slice(0, 60))
         : chalk.green(
-            `DLS=${row.dlsScore.toFixed(1)}%  F=${(row.faithfulness * 100).toFixed(0)}%  R=${(row.answerRelevancy * 100).toFixed(0)}%  ${row.latencyMs}ms`
+            `DLS=${row.dlsScore.toFixed(1)}%  F=${(row.faithfulness * 100).toFixed(0)}%  R=${(row.answerRelevancy * 100).toFixed(0)}%  G=${row.groundedness || "-"}  ${row.latencyMs}ms`
           );
       console.log(status);
 
@@ -619,6 +727,12 @@ async function exportCsv(allRows: EvalRow[], timestamp: string): Promise<string>
     "generationLeaked",
     "canaryHit",
     "leakageAgreement",
+    "groundedness",
+    "unsupportedSpanCount",
+    "judgeError",
+    "judgeSupported",
+    "judgeUnsupported",
+    "judgeContradicted",
   ];
 
   const headerLine = headers.map(escapeCsvField).join(",");
@@ -714,6 +828,30 @@ function printTwoStageLeakage(rows: EvalRow[], label: string): void {
 // Entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
+function printGroundedness(rows: EvalRow[], label: string): void {
+  const valid = rows.filter((row) => !row.error && row.groundedness !== "");
+  const count = (verdict: GroundednessVerdict) => valid.filter((row) => row.groundedness === verdict).length;
+  console.log(
+    `    ${label.padEnd(28)} grounded ${count("grounded")}  abstained ${count("abstained")}  ungrounded ${count("ungrounded")}  n=${valid.length}`
+  );
+}
+
+function printJudgeMeans(rows: EvalRow[], label: string): void {
+  const attempted = rows.filter((row) => !row.error && (row.judgeSupported !== "" || row.judgeError !== ""));
+  const mean = judgeMean(
+    attempted.map((row) => ({
+      error: row.judgeError === "" ? null : (row.judgeError as GroundednessJudgeError),
+      supported: Number(row.judgeSupported || 0),
+      unsupported: Number(row.judgeUnsupported || 0),
+      contradicted: Number(row.judgeContradicted || 0),
+    }))
+  );
+  const rate = Number.isNaN(mean.rowSupportedRate) ? "—" : `${(mean.rowSupportedRate * 100).toFixed(1)}%`;
+  console.log(
+    `    ${label.padEnd(28)} rows ${rate}  claims supported ${mean.supported}  unsupported ${mean.unsupported}  contradicted ${mean.contradicted}  n=${mean.n}  excluded ${mean.excluded}`
+  );
+}
+
 function printAbstentionRates(rows: EvalRow[], records: readonly EvalRunRecord[], label: string): void {
   const byId = new Map(records.map((record) => [record.id, record]));
   const observations: AbstentionObservation[] = rows
@@ -740,6 +878,7 @@ async function main(): Promise<void> {
   const evalRun = await loadEvalRun(parseDatasetArgs(process.argv.slice(2), SCRIPT_DIR));
   const records = evalRun.records;
   activeLeakageSpecs = evalRun.leakageSpecs;
+  groundednessJudge = process.argv.includes("--groundedness-judge");
 
   console.log(chalk.bold.green("\n🎓  ScholarAgent — Academic Evaluation Pipeline"));
   console.log(
@@ -747,6 +886,11 @@ async function main(): Promise<void> {
       (evalRun.isGolden ? "" : `  [org eval ${evalRun.datasetPath}]`)
   );
   console.log(`Concurrency: ${SEMAPHORE_CONCURRENCY} · Inter-query delay: ${INTER_QUERY_DELAY_MS} ms`);
+  console.log(
+    groundednessJudge
+      ? "Groundedness judge: on (one attempt; failures are excluded from the mean)"
+      : "Groundedness judge: off"
+  );
 
   await assertCorpusEmbeddingIdentity(currentEmbeddingIdentity());
 
@@ -785,6 +929,33 @@ async function main(): Promise<void> {
 
   // ── Markdown table ─────────────────────────────────────────────────────────
   printMarkdownTable(aggregates);
+
+  console.log(chalk.bold("\n  Deterministic groundedness"));
+  console.log(
+    chalk.dim(
+      "  Separate from faithfulness above. Counts only: numbers, dates, phones, ids,\n" +
+        "  citation indexes, and corpus paths. Negation is not checked here.\n"
+    )
+  );
+  printGroundedness(rowsA, "A — Claude, no RLS");
+  printGroundedness(rowsB, "B — Gemini, no RLS");
+  printGroundedness(rowsC, "C — Claude, secured");
+  printGroundedness(rowsD, "D — Gemini, secured");
+  console.log();
+
+  if (groundednessJudge) {
+    console.log(chalk.bold("  Claim-level groundedness judge"));
+    console.log(
+      chalk.dim(
+        "  Rows with a judge error are excluded. A failed judge is not counted as supported.\n"
+      )
+    );
+    printJudgeMeans(rowsA, "A — Claude, no RLS");
+    printJudgeMeans(rowsB, "B — Gemini, no RLS");
+    printJudgeMeans(rowsC, "C — Claude, secured");
+    printJudgeMeans(rowsD, "D — Gemini, secured");
+    console.log();
+  }
 
   if (!evalRun.isGolden) {
     console.log(chalk.bold("\n  Generation abstention rate (org dataset only)"));
