@@ -237,7 +237,7 @@ type ContextParse =
   | { ok: true; ctx: ToolContext }
   | { ok: false; result: ToolResult };
 
-function parseContext(ctx: unknown): ContextParse {
+export function parseToolContext(ctx: unknown): ContextParse {
   if (!isRecord(ctx)) {
     return {
       ok: false,
@@ -300,7 +300,7 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
       };
 
       try {
-        const parsedCtx = parseContext(ctx);
+        const parsedCtx = parseToolContext(ctx);
         if (!parsedCtx.ok) return finish(parsedCtx.result);
 
         permissionLevel = parsedCtx.ctx.permissionLevel;
