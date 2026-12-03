@@ -6,6 +6,7 @@ import { z } from "zod";
 
 import type { ApprovalStore } from "@/lib/domain/agent/approvalGate";
 import { CRISIS_FAULTS, type CrisisStore } from "@/lib/domain/agent/crisisEscalation";
+import { windowPairIsValid, type ReportDataProvider } from "@/lib/domain/agent/organizationalReports";
 import {
   createToolRegistry,
   permissionLevelSchema,
@@ -30,13 +31,61 @@ export const searchKnowledgeOutput = z.strictObject({
   matchCount: z.number().int().nonnegative(),
 });
 
-export const staffSummaryInput = z.strictObject({
-  date: z.literal("today"),
-});
-export const staffSummaryOutput = z.strictObject({
+const reportWindowShape = {
+  windowStart: z.number().int().safe().optional(),
+  windowEnd: z.number().int().safe().optional(),
+};
+
+function rejectBadWindow(
+  value: { windowStart?: number; windowEnd?: number },
+  ctx: z.RefinementCtx<{ windowStart?: number; windowEnd?: number }>
+): void {
+  if (windowPairIsValid(value.windowStart, value.windowEnd)) return;
+  ctx.addIssue({ code: "custom", path: ["windowStart"], message: "invalid window" });
+}
+
+export const staffSummaryInput = z
+  .strictObject({
+    date: z.literal("today"),
+    ...reportWindowShape,
+  })
+  .superRefine(rejectBadWindow);
+
+export const staffSummaryWorkflowInput = z
+  .strictObject({
+    report: z.literal("staff_summary"),
+    date: z.literal("today"),
+    ...reportWindowShape,
+  })
+  .superRefine(rejectBadWindow);
+
+const staffSummaryStubOutput = z.strictObject({
   scope: z.enum(["all", "staff"]),
   turnCount: z.number().int().nonnegative(),
 });
+
+const staffSummaryReportOutput = z
+  .strictObject({
+    scope: z.enum(["organization", "staff"]),
+    allowedLevels: z.array(permissionLevelSchema),
+    turnCount: z.number().int().nonnegative(),
+    activeUsersCount: z.number().int().nonnegative(),
+    byPermissionLevel: z.record(z.string(), z.number().int().nonnegative()),
+    windowStart: z.number().int().safe(),
+    windowEnd: z.number().int().safe(),
+    generatedAt: z.number().int().safe(),
+  })
+  .superRefine((value, ctx) => {
+    const expected = value.scope === "organization" ? ["0", "1", "2", "3"] : ["2", "3"];
+    const levels = value.allowedLevels.map(String);
+    const keys = Object.keys(value.byPermissionLevel);
+    const sameLevels = levels.length === expected.length && expected.every((level, index) => level === levels[index]);
+    const sameKeys = keys.length === expected.length && expected.every((level) => keys.includes(level));
+    if (sameLevels && sameKeys) return;
+    ctx.addIssue({ code: "custom", path: ["byPermissionLevel"], message: "invalid levels" });
+  });
+
+export const staffSummaryOutput = z.union([staffSummaryStubOutput, staffSummaryReportOutput]);
 
 export const userHistoryInput = z.strictObject({
   displayName: z.string().min(1).max(DISPLAY_NAME_MAX),
@@ -167,8 +216,15 @@ export const ORGANIZATIONAL_TOOLS = Object.freeze([
 export function createOrganizationalRegistry(options?: {
   approvals?: ApprovalStore;
   crisis?: CrisisStore;
+  reports?: ReportDataProvider;
+  reportNow?: () => number;
 }): ToolRegistry {
-  const registry = createToolRegistry({ approvals: options?.approvals, crisis: options?.crisis });
+  const registry = createToolRegistry({
+    approvals: options?.approvals,
+    crisis: options?.crisis,
+    reports: options?.reports,
+    reportNow: options?.reportNow,
+  });
   // Registered one by one so each tool keeps its own input and output types.
   registry.register(searchKnowledgeTool);
   registry.register(staffSummaryTool);

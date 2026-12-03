@@ -9,6 +9,7 @@
 // can be added here without a migration.
 
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
+import { windowPairIsValid } from "@/lib/domain/agent/organizationalReports";
 
 export const POLICY_TOOL_NAMES = [
   "search_knowledge",
@@ -160,8 +161,13 @@ function evaluateSearch(input: unknown): PolicyDecision {
 
 function evaluateStaffSummary(input: unknown, caller: AccessLevel): PolicyDecision {
   if (caller > 1) return decide("deny", "get_staff_summary.role", "role_ceiling");
-  if (!hasOnlyKeys(input, ["date"])) return decide("deny", "get_staff_summary.input", "unexpected_field");
-  if (isRecord(input) && "date" in input && input.date !== "today") {
+  if (!hasOnlyKeys(input, ["date", "windowStart", "windowEnd"])) {
+    return decide("deny", "get_staff_summary.input", "unexpected_field");
+  }
+  if (!isRecord(input) || input.date !== "today") {
+    return decide("deny", "get_staff_summary.input", "unknown_action");
+  }
+  if (!windowPairIsValid(input.windowStart, input.windowEnd)) {
     return decide("deny", "get_staff_summary.input", "unknown_action");
   }
   return decide("allow", "get_staff_summary.allow", "allow");
