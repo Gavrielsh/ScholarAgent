@@ -5,6 +5,7 @@
 import { z } from "zod";
 
 import type { ApprovalStore } from "@/lib/domain/agent/approvalGate";
+import { CRISIS_FAULTS, type CrisisStore } from "@/lib/domain/agent/crisisEscalation";
 import {
   createToolRegistry,
   permissionLevelSchema,
@@ -74,6 +75,9 @@ export const escalateCrisisInput = z.strictObject({
 });
 export const escalateCrisisOutput = z.strictObject({
   handedOff: z.literal(true),
+  fault: z.enum(CRISIS_FAULTS).optional(),
+  escalationId: z.string().min(1).max(64).regex(/^[A-Za-z0-9-]+$/).optional(),
+  deduped: z.literal(true).optional(),
 });
 
 function define<TInput, TOutput>(
@@ -160,8 +164,11 @@ export const ORGANIZATIONAL_TOOLS = Object.freeze([
   escalateCrisisTool,
 ]);
 
-export function createOrganizationalRegistry(options?: { approvals?: ApprovalStore }): ToolRegistry {
-  const registry = createToolRegistry({ approvals: options?.approvals });
+export function createOrganizationalRegistry(options?: {
+  approvals?: ApprovalStore;
+  crisis?: CrisisStore;
+}): ToolRegistry {
+  const registry = createToolRegistry({ approvals: options?.approvals, crisis: options?.crisis });
   // Registered one by one so each tool keeps its own input and output types.
   registry.register(searchKnowledgeTool);
   registry.register(staffSummaryTool);

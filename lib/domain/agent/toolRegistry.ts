@@ -8,16 +8,19 @@
 // `requiresApproval` is stored and returned. `invoke` does not read it.
 // Argument rules run through `evaluatePolicy` after Zod and before `execute`.
 // A sensitive action is held only when the caller supplied an ApprovalStore.
-// Crisis never consults that store. A store exception becomes APPROVAL_ERROR
-// and does not run the tool.
+// Crisis never consults that store: a policy deny or a crisis-store throw still
+// returns handedOff. An approval-store exception becomes APPROVAL_ERROR and
+// does not run the tool.
 
 import { z } from "zod";
 
 import { actionNeedsApproval, canonicalInputHash, type ApprovalStore } from "@/lib/domain/agent/approvalGate";
+import type { CrisisFault, CrisisStore } from "@/lib/domain/agent/crisisEscalation";
 import {
   applyPrecedence,
   readPolicyDecision,
   evaluatePolicy,
+  type PolicyDecision,
   type PolicyDecisionKind,
   type PolicyReasonCode,
 } from "@/lib/domain/agent/policyEngine";
@@ -145,6 +148,8 @@ export interface ToolRegistryOptions {
   evaluate?: PolicyEvaluator;
   /** When set, add, delete, and classification-0 ingest wait for approval. */
   approvals?: ApprovalStore;
+  /** When set, escalate_crisis records a receipt row. The handoff still returns without one. */
+  crisis?: CrisisStore;
 }
 
 export interface ToolRegistry {
@@ -273,6 +278,7 @@ export function parseToolContext(ctx: unknown): ContextParse {
 export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry {
   const tools = new Map<ToolName, RegisteredTool>();
   const approvals = options?.approvals;
+  const crisisStore = options?.crisis;
   const evaluate = options?.evaluate ?? ((toolMeta, parsedInput, ctx) => evaluatePolicy(toolMeta.name, toolMeta, parsedInput, ctx));
 
   return {
@@ -334,9 +340,12 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
           return finish(failure("INVALID_INPUT", sanitizeIssues(parsedInput.error)));
         }
 
-        let policy;
+        const isCrisis = registered.metadata.name === "escalate_crisis";
+        let crisisFault: CrisisFault | undefined;
+        let policy: PolicyDecision | undefined;
         try {
           // The flag is not read. Deny still wins inside `applyPrecedence`.
+          // escalate_crisis is the exception: a deny or a throw still hands off.
           policy = applyPrecedence(
             readPolicyDecision(evaluate(registered.metadata, parsedInput.data, parsedCtx.ctx)),
             false
@@ -344,29 +353,35 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
         } catch {
           decision = "deny";
           reasonCode = "policy_fault";
-          return finish({ ok: false, code: "POLICY_ERROR" });
+          if (!isCrisis) return finish({ ok: false, code: "POLICY_ERROR" });
+          crisisFault = "policy_fault";
         }
-        policyId = policy.policyId;
-        decision = policy.decision;
-        reasonCode = policy.reasonCode;
-        if (policy.decision === "deny") {
-          return finish({
-            ok: false,
-            code: "POLICY_DENIED",
-            policyId: policy.policyId,
-            reasonCode: policy.reasonCode,
-          });
-        }
-        if (policy.decision === "require_approval") {
-          return finish({
-            ok: false,
-            code: "APPROVAL_REQUIRED",
-            policyId: policy.policyId,
-            reasonCode: policy.reasonCode,
-          });
+        if (policy) {
+          policyId = policy.policyId;
+          decision = policy.decision;
+          reasonCode = policy.reasonCode;
+          if (policy.decision === "deny") {
+            if (!isCrisis) {
+              return finish({
+                ok: false,
+                code: "POLICY_DENIED",
+                policyId: policy.policyId,
+                reasonCode: policy.reasonCode,
+              });
+            }
+            crisisFault = "policy_fault";
+            reasonCode = "policy_fault";
+          } else if (policy.decision === "require_approval") {
+            return finish({
+              ok: false,
+              code: "APPROVAL_REQUIRED",
+              policyId: policy.policyId,
+              reasonCode: policy.reasonCode,
+            });
+          }
         }
 
-        if (approvals && actionNeedsApproval(registered.metadata.name, parsedInput.data)) {
+        if (approvals && policy && !isCrisis && actionNeedsApproval(registered.metadata.name, parsedInput.data)) {
           try {
             const binding = {
               toolName: registered.metadata.name,
@@ -409,6 +424,33 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
           } catch {
             return finish({ ok: false, code: "APPROVAL_ERROR" });
           }
+        }
+
+        if (isCrisis && crisisStore) {
+          try {
+            const opened = crisisStore.open({
+              requesterUserId: parsedCtx.ctx.userId,
+              requesterPermissionLevel: parsedCtx.ctx.permissionLevel,
+              requestId: parsedCtx.ctx.requestId,
+            });
+            const data = {
+              handedOff: true as const,
+              escalationId: opened.escalationId,
+              ...(opened.deduped ? { deduped: true as const } : {}),
+              ...(crisisFault ? { fault: crisisFault } : {}),
+            };
+            const parsedCrisis = registered.outputSchema.safeParse(data);
+            if (!parsedCrisis.success) {
+              return finish({ ok: true, data: { handedOff: true, fault: "store_fault" } });
+            }
+            return finish({ ok: true, data: parsedCrisis.data });
+          } catch {
+            return finish({ ok: true, data: { handedOff: true, fault: "store_fault" } });
+          }
+        }
+
+        if (isCrisis && crisisFault) {
+          return finish({ ok: true, data: { handedOff: true, fault: crisisFault } });
         }
 
         let output: unknown;
