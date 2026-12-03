@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 592 tests across 47 suites, no DB or network needed
+npm test                # jest — 596 tests across 48 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -102,6 +102,8 @@ lib/domain/
             approvalGate.ts (opt-in single-use approval; in-memory until wired),
             crisisEscalation.ts (opt-in receipt, SLA, and fallback; not on the live handoff),
             organizationalReports.ts (opt-in aggregate for staff summary; not the live daily report),
+            telemetry.ts (in-process spans; not lib/core/telemetry.ts and not an exporter),
+            operationalDashboard.ts (read-only snapshot of those spans),
             workflows/ (five deterministic workflows; not imported by the chat path)
   chat/     agent.ts (lexical intent routing + bounded admin handlers),
             rag.ts (baseline RAG), llm.ts (all four providers, token usage),
@@ -345,7 +347,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **592 tests, 47 suites, all passing**, in roughly
+`npm test` is the baseline: **596 tests, 48 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -355,7 +357,7 @@ lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterat
                       irMetrics, queue, workerLease, telemetry (incl. cost pricing + metadata-only traces),
                       logger (redaction), http/readBodyWithLimit
 lib/security/         auth, crypto, guardrails
-lib/domain/agent/     toolRegistry, policyEngine, workflows, approvalGate, crisisEscalation, organizationalReports
+lib/domain/agent/     toolRegistry, policyEngine, workflows, approvalGate, crisisEscalation, organizationalReports, agentTelemetry
 lib/domain/chat/      agent, knowledgeGaps, rag, groundedness, promptFence, generationLeakage, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
                       parseIsolate, uploadJob, worker, rerankProvider

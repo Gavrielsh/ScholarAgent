@@ -17,6 +17,7 @@ import { z } from "zod";
 import { actionNeedsApproval, canonicalInputHash, type ApprovalStore } from "@/lib/domain/agent/approvalGate";
 import type { CrisisFault, CrisisStore } from "@/lib/domain/agent/crisisEscalation";
 import { buildOrganizationalReport, type ReportDataProvider } from "@/lib/domain/agent/organizationalReports";
+import { safeRecord, type AgentTelemetry, type CrisisTelemetryEvent } from "@/lib/domain/agent/telemetry";
 import {
   applyPrecedence,
   readPolicyDecision,
@@ -155,6 +156,8 @@ export interface ToolRegistryOptions {
   reports?: ReportDataProvider;
   /** Clock for an attached report provider. Defaults to Date.now. */
   reportNow?: () => number;
+  /** When set, invoke records a sanitized tool span. A throw here is discarded. */
+  telemetry?: AgentTelemetry;
 }
 
 export interface ToolRegistry {
@@ -286,6 +289,7 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
   const crisisStore = options?.crisis;
   const reports = options?.reports;
   const reportNow = options?.reportNow ?? Date.now;
+  const telemetry = options?.telemetry;
   const evaluate = options?.evaluate ?? ((toolMeta, parsedInput, ctx) => evaluatePolicy(toolMeta.name, toolMeta, parsedInput, ctx));
 
   return {
@@ -320,9 +324,33 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
       let policyId: string | null = null;
       let decision: PolicyDecisionKind | null = null;
       let reasonCode: PolicyReasonCode | null = null;
+      let recordedFault: CrisisTelemetryEvent["fault"];
+      let crisisOpen = false;
+      let approvalLifecycle: "required" | "denied" | "consumed" | "expired" | "error" | undefined;
 
       const finish = (result: ToolResult): ToolResult => {
         outcome = result.ok ? "ok" : result.code;
+        if (result.ok && isRecord(result.data)) {
+          if (
+            result.data.fault === "store_fault" ||
+            result.data.fault === "notifier_fault" ||
+            result.data.fault === "policy_fault"
+          ) {
+            recordedFault = result.data.fault;
+          }
+          if (
+            registered?.metadata.name === "escalate_crisis" &&
+            result.data.handedOff === true &&
+            result.data.deduped !== true &&
+            result.data.fault !== "store_fault"
+          ) {
+            crisisOpen = true;
+          }
+        }
+        if (!result.ok && result.code === "APPROVAL_REQUIRED") approvalLifecycle = "required";
+        if (!result.ok && result.code === "APPROVAL_DENIED") approvalLifecycle = "denied";
+        if (!result.ok && result.code === "APPROVAL_EXPIRED") approvalLifecycle = "expired";
+        if (!result.ok && result.code === "APPROVAL_ERROR") approvalLifecycle = "error";
         return result;
       };
 
@@ -409,6 +437,7 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
               });
             }
             const consumed = approvals.consume(approvalId, binding);
+            if (consumed.ok) approvalLifecycle = "consumed";
             if (!consumed.ok) {
               if (consumed.code === "APPROVAL_REQUIRED" && consumed.approvalId) {
                 decision = "require_approval";
@@ -499,16 +528,43 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
       } catch {
         return finish(failure("HANDLER_FAILED"));
       } finally {
+        const latencyMs = Date.now() - started;
         logInfo("tool_registry_invoke", "Tool invocation finished.", {
           tool: registered ? registered.metadata.name : "unknown",
           permissionLevel,
           sideEffect: registered ? registered.metadata.sideEffect : null,
           outcome,
-          latencyMs: Date.now() - started,
+          latencyMs,
           requestId,
           policyId,
           decision,
           reasonCode,
+        });
+        safeRecord(telemetry, (recorder) => {
+          recorder.recordTool({
+            tool: registered ? registered.metadata.name : "unknown",
+            permissionLevel,
+            outcome,
+            policyId,
+            decision,
+            reasonCode,
+            fault: recordedFault,
+            latencyMs,
+          });
+          if (approvalLifecycle) {
+            recorder.recordApproval({
+              outcome: approvalLifecycle,
+              permissionLevel,
+              tool: registered ? registered.metadata.name : null,
+            });
+          }
+          if (crisisOpen || recordedFault) {
+            recorder.recordCrisis({
+              outcome: crisisOpen ? "open" : "fault",
+              permissionLevel,
+              fault: recordedFault,
+            });
+          }
         });
       }
     },

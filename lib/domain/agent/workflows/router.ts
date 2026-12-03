@@ -27,6 +27,7 @@ import { runKnowledgeManagement } from "@/lib/domain/agent/workflows/knowledgeMa
 import { runOrganizationalIntelligence } from "@/lib/domain/agent/workflows/organizationalIntelligence";
 import { runSafetyCrisis } from "@/lib/domain/agent/workflows/safetyCrisis";
 import { createScopedInvoker, type ScopedToolInvoker } from "@/lib/domain/agent/workflows/scopedInvoker";
+import { safeRecord, type AgentTelemetry } from "@/lib/domain/agent/telemetry";
 import {
   allowListFor,
   isWorkflowName,
@@ -64,6 +65,8 @@ export interface RouteWorkflowOptions {
   run?: WorkflowRunner;
   /** Forwarded to the single tool call. Omitted from the workflow log. */
   approvalId?: string;
+  /** Workflow span only. Tool spans stay on the registry collector. */
+  telemetry?: AgentTelemetry;
 }
 
 export function elapsedMs(started: number): number {
@@ -154,13 +157,23 @@ export async function routeWorkflow(
   } catch {
     return finish(failure("WORKFLOW_FAILED", workflowLabel === "unknown" ? null : workflowLabel));
   } finally {
+    const latencyMs = elapsedMs(started);
     logInfo("workflow_run", "Workflow finished.", {
       workflow: workflowLabel,
       tool: toolLabel,
       permissionLevel,
       outcome,
-      latencyMs: elapsedMs(started),
+      latencyMs,
       requestId,
     });
+    safeRecord(options?.telemetry, (recorder) =>
+      recorder.recordWorkflow({
+        workflow: workflowLabel,
+        tool: toolLabel,
+        permissionLevel,
+        outcome,
+        latencyMs,
+      })
+    );
   }
 }
