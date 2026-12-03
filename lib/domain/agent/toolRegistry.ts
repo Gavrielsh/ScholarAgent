@@ -16,6 +16,7 @@ import { z } from "zod";
 
 import { actionNeedsApproval, canonicalInputHash, type ApprovalStore } from "@/lib/domain/agent/approvalGate";
 import type { CrisisFault, CrisisStore } from "@/lib/domain/agent/crisisEscalation";
+import { buildOrganizationalReport, type ReportDataProvider } from "@/lib/domain/agent/organizationalReports";
 import {
   applyPrecedence,
   readPolicyDecision,
@@ -150,6 +151,10 @@ export interface ToolRegistryOptions {
   approvals?: ApprovalStore;
   /** When set, escalate_crisis records a receipt row. The handoff still returns without one. */
   crisis?: CrisisStore;
+  /** When set, get_staff_summary aggregates this provider. Without one, the stub runs. */
+  reports?: ReportDataProvider;
+  /** Clock for an attached report provider. Defaults to Date.now. */
+  reportNow?: () => number;
 }
 
 export interface ToolRegistry {
@@ -279,6 +284,8 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
   const tools = new Map<ToolName, RegisteredTool>();
   const approvals = options?.approvals;
   const crisisStore = options?.crisis;
+  const reports = options?.reports;
+  const reportNow = options?.reportNow ?? Date.now;
   const evaluate = options?.evaluate ?? ((toolMeta, parsedInput, ctx) => evaluatePolicy(toolMeta.name, toolMeta, parsedInput, ctx));
 
   return {
@@ -451,6 +458,29 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
 
         if (isCrisis && crisisFault) {
           return finish({ ok: true, data: { handedOff: true, fault: crisisFault } });
+        }
+
+        if (registered.metadata.name === "get_staff_summary" && reports) {
+          const body = isRecord(parsedInput.data) ? parsedInput.data : {};
+          const windowStart = typeof body.windowStart === "number" ? body.windowStart : undefined;
+          const windowEnd = typeof body.windowEnd === "number" ? body.windowEnd : undefined;
+          try {
+            const built = await buildOrganizationalReport({
+              permissionLevel: parsedCtx.ctx.permissionLevel,
+              windowStart,
+              windowEnd,
+              provider: reports,
+              now: reportNow,
+            });
+            if (!built.ok) return finish(failure("FORBIDDEN"));
+            const parsedReport = registered.outputSchema.safeParse(built.report);
+            if (!parsedReport.success) {
+              return finish(failure("INVALID_OUTPUT", sanitizeIssues(parsedReport.error)));
+            }
+            return finish({ ok: true, data: parsedReport.data });
+          } catch {
+            return finish(failure("HANDLER_FAILED"));
+          }
         }
 
         let output: unknown;

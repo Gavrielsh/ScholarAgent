@@ -15,10 +15,15 @@ export async function runOrganizationalIntelligence(
   }
 
   if (input.report === "staff_summary") {
+    const request: { date: "today"; windowStart?: number; windowEnd?: number } = { date: "today" };
+    if (typeof input.windowStart === "number" && typeof input.windowEnd === "number") {
+      request.windowStart = input.windowStart;
+      request.windowEnd = input.windowEnd;
+    }
     return completeScopedCall(
       "organizational_intelligence",
       "get_staff_summary",
-      await tools.invoke("get_staff_summary", { date: "today" }, ctx)
+      await tools.invoke("get_staff_summary", request, ctx)
     );
   }
 

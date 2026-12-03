@@ -75,7 +75,7 @@ function toStaffChatRow(row: StaffChatQueryRow): StaffChatRow {
  * permission level — never from an externally-supplied level list. L0 (Admin) gets
  * a full bypass across every tier; everyone else keeps the historical L2/L3 scope.
  */
-function resolveReportLevels(requesterPermissionLevel: PermissionLevel): PermissionLevel[] {
+export function resolveReportLevels(requesterPermissionLevel: PermissionLevel): PermissionLevel[] {
   return isAdminRole(requesterPermissionLevel) ? [0, 1, 2, 3] : [2, 3];
 }
 

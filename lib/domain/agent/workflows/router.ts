@@ -12,6 +12,7 @@ import {
   ingestDocumentInput,
   manageUserInput,
   searchKnowledgeInput,
+  staffSummaryWorkflowInput,
 } from "@/lib/domain/agent/organizationalTools";
 import {
   parseToolContext,
@@ -34,7 +35,7 @@ import {
 } from "@/lib/domain/agent/workflows/types";
 
 const organizationalIntelligenceInput = z.discriminatedUnion("report", [
-  z.strictObject({ report: z.literal("staff_summary"), date: z.literal("today") }),
+  staffSummaryWorkflowInput,
   z.strictObject({
     report: z.literal("user_history"),
     displayName: z.string().min(1).max(DISPLAY_NAME_MAX),
