@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { ApprovalStore } from "@/lib/domain/agent/approvalGate";
 import { CRISIS_FAULTS, type CrisisStore } from "@/lib/domain/agent/crisisEscalation";
 import { windowPairIsValid, type ReportDataProvider } from "@/lib/domain/agent/organizationalReports";
+import type { AgentTelemetry } from "@/lib/domain/agent/telemetry";
 import {
   createToolRegistry,
   permissionLevelSchema,
@@ -218,12 +219,14 @@ export function createOrganizationalRegistry(options?: {
   crisis?: CrisisStore;
   reports?: ReportDataProvider;
   reportNow?: () => number;
+  telemetry?: AgentTelemetry;
 }): ToolRegistry {
   const registry = createToolRegistry({
     approvals: options?.approvals,
     crisis: options?.crisis,
     reports: options?.reports,
     reportNow: options?.reportNow,
+    telemetry: options?.telemetry,
   });
   // Registered one by one so each tool keeps its own input and output types.
   registry.register(searchKnowledgeTool);

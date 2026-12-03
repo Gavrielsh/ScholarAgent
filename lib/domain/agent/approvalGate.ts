@@ -9,6 +9,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
+import { safeRecord, type AgentTelemetry } from "@/lib/domain/agent/telemetry";
 
 export const APPROVAL_TTL_MS = 15 * 60 * 1000;
 
@@ -127,14 +128,32 @@ export function decideApproval(
   store: ApprovalStore,
   approvalId: string,
   decision: "approved" | "denied",
-  approverCtx: unknown
+  approverCtx: unknown,
+  telemetry?: AgentTelemetry
 ): DecideResult {
   const approver = readApprover(approverCtx);
   if (!approver) return { ok: false, code: "INVALID_CONTEXT" };
   if (approver.permissionLevel !== 0) return { ok: false, code: "APPROVER_FORBIDDEN" };
   try {
-    return store.decide(approvalId, approver, decision);
+    const result = store.decide(approvalId, approver, decision);
+    if (result.ok) {
+      safeRecord(telemetry, (recorder) =>
+        recorder.recordApproval({
+          outcome: result.status,
+          permissionLevel: approver.permissionLevel,
+        })
+      );
+    } else if (result.code === "APPROVAL_EXPIRED" || result.code === "APPROVAL_DENIED" || result.code === "APPROVAL_ERROR") {
+      const outcome = result.code === "APPROVAL_EXPIRED" ? "expired" : result.code === "APPROVAL_DENIED" ? "denied" : "error";
+      safeRecord(telemetry, (recorder) =>
+        recorder.recordApproval({ outcome, permissionLevel: approver.permissionLevel })
+      );
+    }
+    return result;
   } catch {
+    safeRecord(telemetry, (recorder) =>
+      recorder.recordApproval({ outcome: "error", permissionLevel: approver.permissionLevel })
+    );
     return { ok: false, code: "APPROVAL_ERROR" };
   }
 }

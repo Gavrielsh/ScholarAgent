@@ -6,6 +6,7 @@
 import { randomUUID } from "node:crypto";
 
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
+import { safeRecord, type AgentTelemetry } from "@/lib/domain/agent/telemetry";
 
 export const ACK_TIMEOUT_MS = 5 * 60 * 1000;
 
@@ -96,15 +97,29 @@ function forbidUnprivileged(responder: { permissionLevel: AccessLevel }): Crisis
 export function acknowledgeCrisis(
   store: CrisisStore,
   escalationId: string,
-  responderCtx: unknown
+  responderCtx: unknown,
+  telemetry?: AgentTelemetry
 ): CrisisActionResult {
   const responder = readResponder(responderCtx);
   if (!responder) return { ok: false, code: "INVALID_CONTEXT" };
   const forbidden = forbidUnprivileged(responder);
   if (forbidden) return forbidden;
   try {
-    return store.acknowledge(escalationId, responder);
+    const result = store.acknowledge(escalationId, responder);
+    if (result.ok) {
+      safeRecord(telemetry, (recorder) =>
+        recorder.recordCrisis({ outcome: "acknowledged", permissionLevel: responder.permissionLevel })
+      );
+    }
+    return result;
   } catch {
+    safeRecord(telemetry, (recorder) =>
+      recorder.recordCrisis({
+        outcome: "fault",
+        permissionLevel: responder.permissionLevel,
+        fault: "store_fault",
+      })
+    );
     return { ok: false, code: "CRISIS_ERROR" };
   }
 }
@@ -112,15 +127,29 @@ export function acknowledgeCrisis(
 export function resolveCrisis(
   store: CrisisStore,
   escalationId: string,
-  responderCtx: unknown
+  responderCtx: unknown,
+  telemetry?: AgentTelemetry
 ): CrisisActionResult {
   const responder = readResponder(responderCtx);
   if (!responder) return { ok: false, code: "INVALID_CONTEXT" };
   const forbidden = forbidUnprivileged(responder);
   if (forbidden) return forbidden;
   try {
-    return store.resolve(escalationId, responder);
+    const result = store.resolve(escalationId, responder);
+    if (result.ok) {
+      safeRecord(telemetry, (recorder) =>
+        recorder.recordCrisis({ outcome: "resolved", permissionLevel: responder.permissionLevel })
+      );
+    }
+    return result;
   } catch {
+    safeRecord(telemetry, (recorder) =>
+      recorder.recordCrisis({
+        outcome: "fault",
+        permissionLevel: responder.permissionLevel,
+        fault: "store_fault",
+      })
+    );
     return { ok: false, code: "CRISIS_ERROR" };
   }
 }
@@ -133,7 +162,8 @@ export function resolveCrisis(
 export async function escalateOverdueCrises(
   store: CrisisStore,
   now: number,
-  notifier: CrisisNotifier
+  notifier: CrisisNotifier,
+  telemetry?: AgentTelemetry
 ): Promise<void> {
   let batch: readonly CrisisNotice[] = [];
   try {
@@ -149,9 +179,14 @@ export async function escalateOverdueCrises(
       continue;
     }
     if (!marked.notify || !marked.notice) continue;
+    const permissionLevel = marked.notice.requesterPermissionLevel;
+    safeRecord(telemetry, (recorder) => recorder.recordCrisis({ outcome: "fallback", permissionLevel }));
     try {
       await notifier.notifyFallback(marked.notice);
     } catch {
+      safeRecord(telemetry, (recorder) =>
+        recorder.recordCrisis({ outcome: "notify_failed", permissionLevel, fault: "notifier_fault" })
+      );
       continue;
     }
     try {
