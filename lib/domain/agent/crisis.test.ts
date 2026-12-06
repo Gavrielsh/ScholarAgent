@@ -1,13 +1,20 @@
+// Tests for crisis.ts: the memory and Postgres crisis stores, acknowledge and
+// resolve, the fallback SLA sweep, and the unconditional escalate_crisis handoff.
+
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
+import type { ApprovalTransaction } from "@/lib/domain/agent/approvals";
 import {
   ACK_TIMEOUT_MS,
   acknowledgeCrisis,
+  createPgCrisisStore,
+  crisisFallbackSql,
+  type CrisisNotifier,
+  crisisOpenSql,
+  type CrisisRecord,
+  type CrisisStore,
   escalateOverdueCrises,
   MemoryCrisisStore,
   resolveCrisis,
-  type CrisisNotifier,
-  type CrisisRecord,
-  type CrisisStore,
 } from "@/lib/domain/agent/crisis";
 import {
   createOrganizationalRegistry,
@@ -18,37 +25,37 @@ import {
 } from "@/lib/domain/agent/tools";
 import { routeWorkflow } from "@/lib/domain/agent/workflows/router";
 
-const USER_ID = "user-DO-NOT-LOG";
-const RESPONDER_ID = "responder-l0";
-const REQUEST_ID = "req-1";
-const SECRET_PHONE = "035550199";
-const SECRET_NAME = "יעל לוינסקי";
-const SECRET_TEXT = "DISTRESS-TEXT-7741";
-
-const TOOL_LOG_KEYS = [
-  "decision",
-  "latencyMs",
-  "outcome",
-  "permissionLevel",
-  "policyId",
-  "reasonCode",
-  "requestId",
-  "sideEffect",
-  "tool",
-];
-
-function caller(level: AccessLevel, userId = USER_ID, requestId = REQUEST_ID): ToolContext {
-  return { userId, permissionLevel: level, requestId };
-}
-
-const RESPONDER = caller(0, RESPONDER_ID, "req-responder");
-
-function recordText(record: CrisisRecord): string {
-  const { escalationId: _id, ...rest } = record;
-  return JSON.stringify(rest);
-}
-
 describe("crisis escalation", () => {
+  const USER_ID = "user-DO-NOT-LOG";
+  const RESPONDER_ID = "responder-l0";
+  const REQUEST_ID = "req-1";
+  const SECRET_PHONE = "035550199";
+  const SECRET_NAME = "יעל לוינסקי";
+  const SECRET_TEXT = "DISTRESS-TEXT-7741";
+
+  const TOOL_LOG_KEYS = [
+    "decision",
+    "latencyMs",
+    "outcome",
+    "permissionLevel",
+    "policyId",
+    "reasonCode",
+    "requestId",
+    "sideEffect",
+    "tool",
+  ];
+
+  function caller(level: AccessLevel, userId = USER_ID, requestId = REQUEST_ID): ToolContext {
+    return { userId, permissionLevel: level, requestId };
+  }
+
+  const RESPONDER = caller(0, RESPONDER_ID, "req-responder");
+
+  function recordText(record: CrisisRecord): string {
+    const { escalationId: _id, ...rest } = record;
+    return JSON.stringify(rest);
+  }
+
   let logSpy: jest.SpyInstance;
   let now = 1_000_000;
 
@@ -568,5 +575,214 @@ describe("crisis escalation", () => {
     expect(JSON.stringify(resolved)).not.toContain("resolve exploded");
     expect(JSON.stringify(ack)).not.toContain(SECRET_TEXT);
     expect(JSON.stringify(resolved)).not.toContain(SECRET_PHONE);
+  });
+});
+
+describe("postgres crisis store", () => {
+  const REQUESTER = "11111111-1111-4111-8111-111111111111";
+  const RESPONDER = "22222222-2222-4222-8222-222222222222";
+  const ESCALATION_ID = "44444444-4444-4444-8444-444444444444";
+  const SWEEP_ACTOR = "00000000-0000-4000-8000-000000000001";
+  const SECRET_PHONE = "035550199";
+
+  interface Row {
+    [key: string]: unknown;
+  }
+
+  interface TxCall {
+    userId: string;
+    level: number;
+  }
+
+  /** In-memory stand-in for crisis_escalations. UPDATEs apply their WHERE predicate. */
+  function crisisDb() {
+    const rows: Row[] = [];
+    const calls: TxCall[] = [];
+    const ok = (found: Row[], command: string) => ({ rows: found, rowCount: found.length, command, oid: 0, fields: [] });
+    const transaction = async (
+      userId: string,
+      level: number,
+      fn: (client: { query: (text: string, params?: unknown[]) => Promise<unknown> }) => Promise<unknown>
+    ) => {
+      calls.push({ userId, level });
+      return fn({
+        async query(text: string, params: unknown[] = []) {
+          expect(JSON.stringify(params)).not.toContain(SECRET_PHONE);
+          if (text.includes("INSERT INTO crisis_escalations")) {
+            if (rows.some((row) => row.request_id === params[2] || (row.requester_user_id === params[0] && row.status !== "resolved"))) {
+              return ok([], "INSERT");
+            }
+            const row: Row = {
+              escalation_id: ESCALATION_ID,
+              status: "open",
+              requester_user_id: params[0],
+              requester_permission_level: params[1],
+              request_id: params[2],
+              fallback_notified_at: null,
+              overdue: false,
+            };
+            rows.push(row);
+            return ok([{ escalation_id: row.escalation_id, status: row.status }], "INSERT");
+          }
+          if (text.includes("request_id = $1")) {
+            const row = rows.find(
+              (item) => item.request_id === params[0] || (item.requester_user_id === params[1] && item.status !== "resolved")
+            );
+            return ok(row ? [row] : [], "SELECT");
+          }
+          if (text.includes("SET status = 'acknowledged'")) {
+            const row = rows.find(
+              (item) => item.escalation_id === params[0] && item.status === "open" && item.requester_user_id !== params[2]
+            );
+            if (!row) return ok([], "UPDATE");
+            row.status = "acknowledged";
+            return ok([{ escalation_id: row.escalation_id }], "UPDATE");
+          }
+          if (text.includes("SET status = 'resolved'")) {
+            const row = rows.find(
+              (item) =>
+                item.escalation_id === params[0] &&
+                (item.status === "acknowledged" || item.status === "escalated_fallback") &&
+                item.requester_user_id !== params[2]
+            );
+            if (!row) return ok([], "UPDATE");
+            row.status = "resolved";
+            return ok([{ escalation_id: row.escalation_id }], "UPDATE");
+          }
+          if (text.includes("SET status = 'escalated_fallback'")) {
+            const row = rows.find((item) => item.escalation_id === params[0] && item.status === "open" && item.overdue);
+            if (!row) return ok([], "UPDATE");
+            row.status = "escalated_fallback";
+            return ok([row], "UPDATE");
+          }
+          if (text.includes("SET fallback_notified_at = now()")) {
+            const row = rows.find(
+              (item) =>
+                item.escalation_id === params[0] && item.status === "escalated_fallback" && item.fallback_notified_at === null
+            );
+            if (row) row.fallback_notified_at = new Date();
+            return ok([], "UPDATE");
+          }
+          if (text.includes("ack_deadline_at <= now()") && text.trim().startsWith("SELECT")) {
+            return ok(
+              rows.filter(
+                (item) =>
+                  (item.status === "open" && item.overdue) ||
+                  (item.status === "escalated_fallback" && item.fallback_notified_at === null)
+              ),
+              "SELECT"
+            );
+          }
+          const row = rows.find((item) => item.escalation_id === params[0]);
+          return ok(row ? [row] : [], "SELECT");
+        },
+      });
+    };
+    return { rows, calls, transaction: transaction as unknown as ApprovalTransaction };
+  }
+
+  const OPEN = { requesterUserId: REQUESTER, requesterPermissionLevel: 3 as const, requestId: "req-1" };
+
+  it("keeps phones and message text out of the SQL and guards fallback on an open row", () => {
+    expect(crisisOpenSql).not.toMatch(/phone|display_name|content|message/i);
+    expect(crisisOpenSql).toContain("ON CONFLICT DO NOTHING");
+    expect(crisisFallbackSql).toContain("status = 'open'");
+    expect(crisisFallbackSql).toContain("ack_deadline_at <= now()");
+    expect(crisisFallbackSql).toContain("RETURNING");
+  });
+
+  it("opens one row per request, dedupes the open requester, and runs as the requester", async () => {
+    const db = crisisDb();
+    const store = createPgCrisisStore({ transaction: db.transaction });
+    const opened = await store.open(OPEN);
+    expect(opened).toEqual({ escalationId: ESCALATION_ID, deduped: false, status: "open" });
+    expect(await store.open(OPEN)).toMatchObject({ deduped: true, escalationId: ESCALATION_ID });
+    expect(await store.open({ ...OPEN, requestId: "req-2" })).toMatchObject({ deduped: true, escalationId: ESCALATION_ID });
+    expect(db.rows).toHaveLength(1);
+    expect(db.calls.every((call) => call.userId === REQUESTER && call.level === 3)).toBe(true);
+    expect(JSON.stringify(db.rows)).not.toContain(SECRET_PHONE);
+  });
+
+  it("acknowledges and resolves as the responder and classifies every refusal", async () => {
+    const db = crisisDb();
+    const store = createPgCrisisStore({ transaction: db.transaction });
+    await store.open(OPEN);
+    const responder = { userId: RESPONDER, permissionLevel: 1 as const };
+
+    expect(await store.resolve(ESCALATION_ID, responder)).toEqual({ ok: false, code: "CRISIS_NOT_ACKNOWLEDGED" });
+    expect(await store.acknowledge(ESCALATION_ID, { userId: REQUESTER, permissionLevel: 0 })).toEqual({
+      ok: false,
+      code: "RESPONDER_FORBIDDEN",
+    });
+    expect(await store.acknowledge("55555555-5555-4555-8555-555555555555", responder)).toEqual({
+      ok: false,
+      code: "ESCALATION_NOT_FOUND",
+    });
+    expect(await store.acknowledge(ESCALATION_ID, responder)).toEqual({ ok: true, status: "acknowledged" });
+    expect(await store.acknowledge(ESCALATION_ID, responder)).toEqual({ ok: false, code: "ALREADY_ACKNOWLEDGED" });
+    expect(await store.resolve(ESCALATION_ID, responder)).toEqual({ ok: true, status: "resolved" });
+    expect(await store.resolve(ESCALATION_ID, responder)).toEqual({ ok: false, code: "ALREADY_RESOLVED" });
+    expect(await store.acknowledge(ESCALATION_ID, responder)).toEqual({ ok: false, code: "ALREADY_RESOLVED" });
+    expect(db.calls.slice(1)).toContainEqual({ userId: RESPONDER, level: 1 });
+  });
+
+  it("sweeps as the fixed L0 operational actor and notifies an overdue row once", async () => {
+    const db = crisisDb();
+    const store = createPgCrisisStore({ transaction: db.transaction });
+    await store.open(OPEN);
+    db.rows[0].overdue = true;
+    const notices: unknown[] = [];
+    const notifier = {
+      async notifyFallback(notice: unknown) {
+        notices.push(notice);
+      },
+    };
+
+    await escalateOverdueCrises(store, Date.now(), notifier);
+    await escalateOverdueCrises(store, Date.now(), notifier);
+
+    expect(notices).toEqual([
+      { escalationId: ESCALATION_ID, requesterUserId: REQUESTER, requesterPermissionLevel: 3 },
+    ]);
+    expect(JSON.stringify(notices)).not.toContain(SECRET_PHONE);
+    const sweepCalls = db.calls.slice(1);
+    expect(sweepCalls.length).toBeGreaterThan(0);
+    expect(sweepCalls.every((call) => call.userId === SWEEP_ACTOR && call.level === 0)).toBe(true);
+    expect(await store.resolve(ESCALATION_ID, { userId: RESPONDER, permissionLevel: 0 })).toEqual({
+      ok: true,
+      status: "resolved",
+    });
+  });
+
+  it("retries a fallback notice that was marked but never delivered", async () => {
+    const db = crisisDb();
+    const store = createPgCrisisStore({ transaction: db.transaction });
+    await store.open(OPEN);
+    db.rows[0].overdue = true;
+    let attempts = 0;
+    await escalateOverdueCrises(store, Date.now(), {
+      async notifyFallback() {
+        attempts += 1;
+        throw new Error(`send failed ${SECRET_PHONE}`);
+      },
+    });
+    expect(db.rows[0]).toMatchObject({ status: "escalated_fallback", fallback_notified_at: null });
+
+    const mark = await store.markFallback(ESCALATION_ID, Date.now());
+    expect(mark).toMatchObject({ notify: true, notice: { escalationId: ESCALATION_ID } });
+    await store.markNotified(ESCALATION_ID, Date.now());
+    expect(await store.markFallback(ESCALATION_ID, Date.now())).toEqual({ notify: false });
+    expect(attempts).toBe(1);
+  });
+
+  it("drops overdue rows whose requester id or tier is not valid", async () => {
+    const db = crisisDb();
+    db.rows.push(
+      { escalation_id: "a", status: "open", overdue: true, requester_user_id: "", requester_permission_level: 2, fallback_notified_at: null },
+      { escalation_id: "b", status: "open", overdue: true, requester_user_id: REQUESTER, requester_permission_level: -1, fallback_notified_at: null },
+      { escalation_id: "c", status: "open", overdue: true, requester_user_id: REQUESTER, requester_permission_level: null, fallback_notified_at: null }
+    );
+    const store = createPgCrisisStore({ transaction: db.transaction });
+    expect(await store.overdue(Date.now())).toEqual([]);
   });
 });

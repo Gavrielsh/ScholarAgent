@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 601 tests across 50 suites, no DB or network needed
+npm test                # jest — 629 tests across 46 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -348,7 +348,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **601 tests, 50 suites, all passing**, in roughly
+`npm test` is the baseline: **629 tests, 46 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -358,8 +358,8 @@ lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterat
                       irMetrics, queue, workerLease, telemetry (incl. cost pricing + metadata-only traces),
                       logger (redaction), http/readBodyWithLimit
 lib/security/         auth, crypto, guardrails
-lib/domain/agent/     approvals, crisis, approvals.crisis.pgStores, observability.telemetry, observability.reports,
-                      tools.registry, tools.policy, tools.production, workflows
+lib/domain/agent/     approvals (incl. Postgres store), crisis (incl. Postgres store), observability,
+                      tools (incl. guards and live wiring), workflows/workflows
 lib/domain/chat/      agent, knowledgeGaps, rag, groundedness, promptFence, generationLeakage, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
                       parseIsolate, uploadJob, worker, rerankProvider

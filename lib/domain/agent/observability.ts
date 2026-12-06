@@ -2,7 +2,7 @@
 // built from them, and the aggregate organizational report.
 
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
-import { isAccessLevel } from "@/lib/domain/agent/guards";
+import { isAccessLevel, POLICY_ID_PATTERN } from "@/lib/domain/agent/guards";
 
 // ---------------------------------------------------------------------------
 // Span recording
@@ -100,7 +100,6 @@ const OUTCOMES: ReadonlySet<string> = new Set([
   "fault",
 ]);
 
-const POLICY_ID_PATTERN = /^[a-z0-9_.]+$/;
 
 export type AgentSpanName = "agent.tool" | "agent.workflow" | "agent.approval" | "agent.crisis";
 
@@ -167,12 +166,11 @@ function closed(value: string | null | undefined, allowed: ReadonlySet<string>):
 }
 
 function permissionLevel(value: number | null | undefined): string {
-  if (value === 0 || value === 1 || value === 2 || value === 3) return String(value);
-  return "none";
+  return isAccessLevel(value) ? String(value) : "none";
 }
 
 /** Keeps a policy id only when it cannot carry a phone or a free-form label. */
-export function sanitizePolicyId(value: string | null | undefined): string | undefined {
+function sanitizePolicyId(value: string | null | undefined): string | undefined {
   if (typeof value !== "string") return undefined;
   if (value.length === 0 || value.length > 64) return "unknown";
   if (!POLICY_ID_PATTERN.test(value) || /\d{8,}/.test(value)) return "unknown";
@@ -517,7 +515,7 @@ export function windowPairIsValid(start: unknown, end: unknown): boolean {
   return end - start <= MAX_REPORT_WINDOW_MS;
 }
 
-export function resolveReportWindow(
+function resolveReportWindow(
   start: number | undefined,
   end: number | undefined,
   now: number

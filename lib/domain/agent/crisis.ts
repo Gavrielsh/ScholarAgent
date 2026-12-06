@@ -7,7 +7,7 @@ import type { QueryResultRow } from "pg";
 import { withUserTransaction } from "@/lib/core/db";
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
 import type { ApprovalQueryClient, ApprovalTransaction } from "@/lib/domain/agent/approvals";
-import { isAccessLevel, isRecord, isThenable } from "@/lib/domain/agent/guards";
+import { isAccessLevel, isThenable, readActor } from "@/lib/domain/agent/guards";
 import { type AgentTelemetry, safeRecord } from "@/lib/domain/agent/observability";
 
 // ---------------------------------------------------------------------------
@@ -21,8 +21,6 @@ import { type AgentTelemetry, safeRecord } from "@/lib/domain/agent/observabilit
 // opaque user id and never keep message text.
 
 export const ACK_TIMEOUT_MS = 5 * 60 * 1000;
-
-const USER_ID_MAX = 128;
 
 export const CRISIS_FAULTS = ["store_fault", "notifier_fault", "policy_fault"] as const;
 export type CrisisFault = (typeof CRISIS_FAULTS)[number];
@@ -97,12 +95,6 @@ export interface CrisisStore {
   markNotified(escalationId: string, now: number): void | Promise<void>;
 }
 
-function readResponder(ctx: unknown): { userId: string; permissionLevel: AccessLevel } | null {
-  if (!isRecord(ctx) || typeof ctx.userId !== "string" || !isAccessLevel(ctx.permissionLevel)) return null;
-  if (ctx.userId.length === 0 || ctx.userId.length > USER_ID_MAX || !/\S/.test(ctx.userId)) return null;
-  return { userId: ctx.userId, permissionLevel: ctx.permissionLevel };
-}
-
 function forbidUnprivileged(responder: { permissionLevel: AccessLevel }): CrisisActionResult | null {
   if (responder.permissionLevel > 1) return { ok: false, code: "RESPONDER_FORBIDDEN" };
   return null;
@@ -114,7 +106,7 @@ export async function acknowledgeCrisis(
   responderCtx: unknown,
   telemetry?: AgentTelemetry
 ): Promise<CrisisActionResult> {
-  const responder = readResponder(responderCtx);
+  const responder = readActor(responderCtx);
   if (!responder) return { ok: false, code: "INVALID_CONTEXT" };
   const forbidden = forbidUnprivileged(responder);
   if (forbidden) return forbidden;
@@ -145,7 +137,7 @@ export async function resolveCrisis(
   responderCtx: unknown,
   telemetry?: AgentTelemetry
 ): Promise<CrisisActionResult> {
-  const responder = readResponder(responderCtx);
+  const responder = readActor(responderCtx);
   if (!responder) return { ok: false, code: "INVALID_CONTEXT" };
   const forbidden = forbidUnprivileged(responder);
   if (forbidden) return forbidden;
@@ -349,7 +341,7 @@ export class MemoryCrisisStore implements CrisisStore {
 // carries the opaque users.id and the permission level, never a phone or message text.
 
 /** Level-0 operational identity for the overdue sweep. Not a users row and not a phone. */
-export const CRISIS_SWEEP_ACTOR_ID = "00000000-0000-4000-8000-000000000001";
+const CRISIS_SWEEP_ACTOR_ID = "00000000-0000-4000-8000-000000000001";
 
 const OPEN_SQL = `
 INSERT INTO crisis_escalations (

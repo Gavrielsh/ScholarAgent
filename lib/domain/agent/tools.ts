@@ -21,7 +21,13 @@ import {
   type CrisisStore,
   escalateOverdueCrises,
 } from "@/lib/domain/agent/crisis";
-import { isAccessLevel, isRecord, isThenable } from "@/lib/domain/agent/guards";
+import {
+  isAccessLevel,
+  isRecord,
+  isThenable,
+  POLICY_ID_PATTERN,
+  USER_ID_MAX,
+} from "@/lib/domain/agent/guards";
 import {
   type AgentTelemetry,
   buildOrganizationalReport,
@@ -43,6 +49,27 @@ import {
 } from "@/lib/security/auth";
 
 // ---------------------------------------------------------------------------
+// Tool names (shared by the policy engine, the registry, and the six tools)
+// ---------------------------------------------------------------------------
+
+export const TOOL_NAMES = [
+  "search_knowledge",
+  "get_staff_summary",
+  "get_user_history",
+  "ingest_document",
+  "manage_user",
+  "escalate_crisis",
+] as const;
+
+export type ToolName = (typeof TOOL_NAMES)[number];
+
+const TOOL_NAME_SET: ReadonlySet<string> = new Set(TOOL_NAMES);
+
+function isToolName(value: string): value is ToolName {
+  return TOOL_NAME_SET.has(value);
+}
+
+// ---------------------------------------------------------------------------
 // Policy engine
 // ---------------------------------------------------------------------------
 
@@ -55,17 +82,6 @@ import {
 //
 // `unitId` is intentionally not part of the context. A later data-scope rule
 // can be added here without a migration.
-
-export const POLICY_TOOL_NAMES = [
-  "search_knowledge",
-  "get_staff_summary",
-  "get_user_history",
-  "ingest_document",
-  "manage_user",
-  "escalate_crisis",
-] as const;
-
-export type PolicyToolName = (typeof POLICY_TOOL_NAMES)[number];
 
 export type PolicyDecisionKind = "allow" | "deny" | "require_approval";
 
@@ -93,12 +109,10 @@ export interface PolicyDecision {
   reasonCode: PolicyReasonCode;
 }
 
-const POLICY_TOOL_NAME_SET: ReadonlySet<string> = new Set(POLICY_TOOL_NAMES);
 const REASON_CODE_SET: ReadonlySet<string> = new Set(POLICY_REASON_CODES);
 const DECISION_SET: ReadonlySet<string> = new Set(["allow", "deny", "require_approval"]);
-const POLICY_ID_PATTERN = /^[a-z0-9_.]+$/;
 
-const RULES = new Map<PolicyToolName, (input: unknown, caller: AccessLevel) => PolicyDecision>([
+const RULES = new Map<ToolName,(input: unknown, caller: AccessLevel) => PolicyDecision>([
   ["search_knowledge", evaluateSearch],
   ["get_staff_summary", evaluateStaffSummary],
   ["get_user_history", evaluateUserHistory],
@@ -148,18 +162,18 @@ export function evaluatePolicy(
   const caller = readCaller(ctx);
   if (caller === null) return decide("deny", "default.invalid_context", "invalid_context");
 
-  if (!isRecord(toolMeta) || typeof toolMeta.name !== "string" || !POLICY_TOOL_NAME_SET.has(toolMeta.name)) {
+  if (!isRecord(toolMeta) || typeof toolMeta.name !== "string" || !isToolName(toolMeta.name)) {
     return decide("deny", "default.unknown_tool", "unknown_tool");
   }
   if (name !== toolMeta.name) return decide("deny", "default.metadata_mismatch", "metadata_mismatch");
 
-  const rule = RULES.get(toolMeta.name as PolicyToolName);
+  const rule = RULES.get(toolMeta.name);
   if (!rule) return decide("deny", "default.unknown_tool", "unknown_tool");
   return rule(parsedInput, caller);
 }
 
 /** Accepts only a closed decision. Anything else is a fault, not an allow. */
-export function readPolicyDecision(value: unknown): PolicyDecision {
+function readPolicyDecision(value: unknown): PolicyDecision {
   if (!isRecord(value)) throw new Error("policy decision rejected");
   if (typeof value.decision !== "string" || !DECISION_SET.has(value.decision)) {
     throw new Error("policy decision rejected");
@@ -290,20 +304,8 @@ function isManagedTarget(value: unknown): value is 1 | 2 | 3 {
 // deny or a crisis-store throw still returns handedOff. An approval-store
 // exception becomes APPROVAL_ERROR and does not run the tool.
 
-export const TOOL_NAMES = [
-  "search_knowledge",
-  "get_staff_summary",
-  "get_user_history",
-  "ingest_document",
-  "manage_user",
-  "escalate_crisis",
-] as const;
-
-export type ToolName = (typeof TOOL_NAMES)[number];
-
 export type SideEffect = "read" | "write" | "escalate";
 
-export const USER_ID_MAX = 128;
 export const REQUEST_ID_MAX = 64;
 
 /** Role names for levels 0..max. Kept in lockstep with `PERMISSION_ROLE` in auth.ts. */
@@ -314,9 +316,7 @@ const ROLE_BY_LEVEL: Record<AccessLevel, string> = {
   3: "Volunteer",
 };
 
-const TOOL_NAME_SET: ReadonlySet<string> = new Set(TOOL_NAMES);
-
-export const permissionLevelSchema = z.union([
+const permissionLevelSchema = z.union([
   z.literal(0),
   z.literal(1),
   z.literal(2),
@@ -440,10 +440,6 @@ export interface ToolRegistry {
 
 export function rolesForMaxPermission(max: AccessLevel): readonly string[] {
   return ([0, 1, 2, 3] as const).filter((level) => level <= max).map((level) => ROLE_BY_LEVEL[level]);
-}
-
-function isToolName(value: string): value is ToolName {
-  return TOOL_NAME_SET.has(value);
 }
 
 function isAbortSignal(value: unknown): value is AbortSignal {
@@ -1034,7 +1030,7 @@ export const ORGANIZATIONAL_TOOLS = Object.freeze([
 ]);
 
 /** Report body for get_staff_summary. The registry stays tool-agnostic. */
-export async function executeStaffSummary(
+async function executeStaffSummary(
   input: unknown,
   ctx: ToolContext,
   provider: ReportDataProvider,

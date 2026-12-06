@@ -6,7 +6,7 @@ import type { QueryResultRow } from "pg";
 
 import { withUserTransaction } from "@/lib/core/db";
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
-import { isAccessLevel, isRecord, isThenable } from "@/lib/domain/agent/guards";
+import { isAccessLevel, isRecord, isThenable, readActor } from "@/lib/domain/agent/guards";
 import { type AgentTelemetry, safeRecord } from "@/lib/domain/agent/observability";
 
 // ---------------------------------------------------------------------------
@@ -22,8 +22,6 @@ import { type AgentTelemetry, safeRecord } from "@/lib/domain/agent/observabilit
 // `consumed` before it returns, so two overlapping calls cannot both run.
 
 export const APPROVAL_TTL_MS = 15 * 60 * 1000;
-
-const USER_ID_MAX = 128;
 
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "consumed";
 
@@ -116,12 +114,6 @@ function sameHash(left: string, right: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function readApprover(ctx: unknown): { userId: string; permissionLevel: AccessLevel } | null {
-  if (!isRecord(ctx) || typeof ctx.userId !== "string" || !isAccessLevel(ctx.permissionLevel)) return null;
-  if (ctx.userId.length === 0 || ctx.userId.length > USER_ID_MAX || !/\S/.test(ctx.userId)) return null;
-  return { userId: ctx.userId, permissionLevel: ctx.permissionLevel };
-}
-
 /**
  * Only a different L0 may approve or deny. L1–L3 are rejected before the
  * store is read, so a guess cannot reveal that a row exists.
@@ -133,7 +125,7 @@ export async function decideApproval(
   approverCtx: unknown,
   telemetry?: AgentTelemetry
 ): Promise<DecideResult> {
-  const approver = readApprover(approverCtx);
+  const approver = readActor(approverCtx);
   if (!approver) return { ok: false, code: "INVALID_CONTEXT" };
   if (approver.permissionLevel !== 0) return { ok: false, code: "APPROVER_FORBIDDEN" };
   try {
