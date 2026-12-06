@@ -1,13 +1,17 @@
 import { z } from "zod";
 
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
+import { MemoryApprovalStore } from "@/lib/domain/agent/approvals";
 import {
   createOrganizationalRegistry,
+  createToolRegistry,
   escalateCrisisTool,
   manageUserTool,
   searchKnowledgeTool,
-} from "@/lib/domain/agent/organizationalTools";
-import { createToolRegistry, type ToolContext, type ToolName, type ToolRegistry } from "@/lib/domain/agent/toolRegistry";
+  type ToolContext,
+  type ToolName,
+  type ToolRegistry,
+} from "@/lib/domain/agent/tools";
 import { createScopedInvoker } from "@/lib/domain/agent/workflows/scopedInvoker";
 import { routeWorkflow, elapsedMs } from "@/lib/domain/agent/workflows/router";
 import {
@@ -509,25 +513,27 @@ describe("deterministic workflows", () => {
     expect(logText()).not.toContain(SECRET_PHONE);
 
     let executed = 0;
-    const approval = createToolRegistry({
-      evaluate: () => ({
-        decision: "require_approval",
-        policyId: "search_knowledge.allow",
-        reasonCode: "approval_required",
-      }),
-    });
+    const approval = createToolRegistry({ approvals: new MemoryApprovalStore({ now: () => 1_000 }) });
     approval.register({
-      ...searchKnowledgeTool,
+      ...manageUserTool,
       execute: async () => {
         executed += 1;
-        return { matchCount: 0 };
+        return { outcome: "accepted" as const };
       },
     });
-    const held = failureOf(await routeWorkflow("knowledge_assistant", { query: "hello" }, caller(0), approval));
+    const held = failureOf(
+      await routeWorkflow(
+        "administrative_assistant",
+        { action: "add", displayName: "Ada", phone: SECRET_PHONE, targetLevel: 2 },
+        caller(0),
+        approval
+      )
+    );
     expect(held.code).toBe("APPROVAL_REQUIRED");
-    expect(held.policyId).toBe("search_knowledge.allow");
     expect(held.reasonCode).toBe("approval_required");
+    expect(held.approvalId).toMatch(/^[0-9a-f-]{36}$/);
     expect(executed).toBe(0);
+    expect(logText()).not.toContain(SECRET_PHONE);
 
     const strict = createToolRegistry();
     strict.register({

@@ -3,8 +3,8 @@ import {
   approvalConsumeSql,
   approvalInsertSql,
   type ApprovalTransaction,
-} from "@/lib/domain/agent/pgApprovalStore";
-import { createPgCrisisStore, crisisFallbackSql, crisisOpenSql } from "@/lib/domain/agent/pgCrisisStore";
+} from "@/lib/domain/agent/approvals";
+import { createPgCrisisStore, crisisFallbackSql, crisisOpenSql } from "@/lib/domain/agent/crisis";
 
 const REQUESTER = "11111111-1111-4111-8111-111111111111";
 const APPROVER = "22222222-2222-4222-8222-222222222222";

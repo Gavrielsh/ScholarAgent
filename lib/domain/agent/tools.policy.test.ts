@@ -1,21 +1,19 @@
 import { canManagePermissionLevel } from "@/lib/domain/chat/agent";
 import {
-  escalateCrisisTool,
-  ingestDocumentTool,
-  manageUserTool,
-  searchKnowledgeTool,
-  staffSummaryTool,
-  userHistoryTool,
-} from "@/lib/domain/agent/organizationalTools";
-import {
   applyPrecedence,
   classificationCoversCaller,
+  escalateCrisisTool,
   evaluatePolicy,
+  ingestDocumentTool,
+  manageUserTool,
   outranksManagedLevel,
   POLICY_TOOL_NAMES,
   type PolicyDecision,
-} from "@/lib/domain/agent/policyEngine";
-import { TOOL_NAMES } from "@/lib/domain/agent/toolRegistry";
+  searchKnowledgeTool,
+  staffSummaryTool,
+  TOOL_NAMES,
+  userHistoryTool,
+} from "@/lib/domain/agent/tools";
 import { canClassifyAtLevel } from "@/lib/security/auth";
 
 const LEVELS = [0, 1, 2, 3] as const;

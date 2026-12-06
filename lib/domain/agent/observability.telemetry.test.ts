@@ -1,24 +1,26 @@
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
-import { decideApproval, MemoryApprovalStore } from "@/lib/domain/agent/approvalGate";
+import { decideApproval, MemoryApprovalStore } from "@/lib/domain/agent/approvals";
 import {
   acknowledgeCrisis,
   escalateOverdueCrises,
   MemoryCrisisStore,
   resolveCrisis,
-} from "@/lib/domain/agent/crisisEscalation";
-import { buildOperationalSnapshot, nearestRank } from "@/lib/domain/agent/operationalDashboard";
+} from "@/lib/domain/agent/crisis";
+import {
+  AGENT_ATTRIBUTE_KEYS,
+  type AgentTelemetry,
+  buildOperationalSnapshot,
+  MemoryAgentTelemetry,
+  nearestRank,
+} from "@/lib/domain/agent/observability";
 import {
   createOrganizationalRegistry,
+  createToolRegistry,
   escalateCrisisTool,
   manageUserTool,
   searchKnowledgeTool,
-} from "@/lib/domain/agent/organizationalTools";
-import {
-  MemoryAgentTelemetry,
-  type AgentTelemetry,
-  AGENT_ATTRIBUTE_KEYS,
-} from "@/lib/domain/agent/telemetry";
-import { createToolRegistry, type ToolContext } from "@/lib/domain/agent/toolRegistry";
+  type ToolContext,
+} from "@/lib/domain/agent/tools";
 import { routeWorkflow } from "@/lib/domain/agent/workflows/router";
 
 const USER_ID = "user-DO-NOT-LOG";

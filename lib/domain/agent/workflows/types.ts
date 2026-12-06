@@ -2,8 +2,13 @@
 // Results carry tool codes and closed policy fields only. They never carry
 // the query, a phone, a display name, or an Error.message.
 
-import type { PolicyReasonCode } from "@/lib/domain/agent/policyEngine";
-import type { FieldIssue, ToolErrorCode, ToolName, ToolResult } from "@/lib/domain/agent/toolRegistry";
+import type {
+  FieldIssue,
+  PolicyReasonCode,
+  ToolErrorCode,
+  ToolName,
+  ToolResult,
+} from "@/lib/domain/agent/tools";
 
 export const WORKFLOW_NAMES = [
   "knowledge_assistant",

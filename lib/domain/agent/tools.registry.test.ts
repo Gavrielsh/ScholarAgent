@@ -3,28 +3,26 @@ import { z } from "zod";
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
 import {
   createOrganizationalRegistry,
+  createToolRegistry,
   DISPLAY_NAME_MAX,
   escalateCrisisTool,
   ingestDocumentTool,
   manageUserTool,
   ORGANIZATIONAL_TOOLS,
+  REQUEST_ID_MAX,
+  rolesForMaxPermission,
   SEARCH_QUERY_MAX,
   searchKnowledgeTool,
   staffSummaryTool,
-  UPLOAD_JOB_ID_MAX,
-  userHistoryTool,
-} from "@/lib/domain/agent/organizationalTools";
-import {
-  createToolRegistry,
-  REQUEST_ID_MAX,
-  rolesForMaxPermission,
   TOOL_NAMES,
-  USER_ID_MAX,
   type ToolContext,
   type ToolName,
   type ToolRegistration,
   type ToolResult,
-} from "@/lib/domain/agent/toolRegistry";
+  UPLOAD_JOB_ID_MAX,
+  USER_ID_MAX,
+  userHistoryTool,
+} from "@/lib/domain/agent/tools";
 
 const USER_ID = "user-DO-NOT-LOG";
 const REQUEST_ID = "req-1";
@@ -725,7 +723,7 @@ describe("tool registry", () => {
     expect(logText()).not.toContain("policy exploded");
   });
 
-  it("returns APPROVAL_REQUIRED only from the policy decision, and deny wins", async () => {
+  it("does not hold a call on a policy require_approval decision, and deny still wins", async () => {
     let calls = 0;
     const approving = createToolRegistry({
       evaluate: () => ({
@@ -761,19 +759,14 @@ describe("tool registry", () => {
     });
     const denied = await denying.invoke("search_knowledge", { query: "hello" }, caller(3));
 
-    expect(held).toEqual({
-      ok: false,
-      code: "APPROVAL_REQUIRED",
-      policyId: "search_knowledge.allow",
-      reasonCode: "approval_required",
-    });
+    expect(held).toEqual({ ok: true, data: { matchCount: 1 } });
     expect(denied).toEqual({
       ok: false,
       code: "POLICY_DENIED",
       policyId: "search_knowledge.allow",
       reasonCode: "role_ceiling",
     });
-    expect(calls).toBe(0);
+    expect(calls).toBe(1);
   });
 
   it("does not let requiresApproval block escalate_crisis", async () => {

@@ -8,13 +8,14 @@ import {
   type CrisisNotifier,
   type CrisisRecord,
   type CrisisStore,
-} from "@/lib/domain/agent/crisisEscalation";
+} from "@/lib/domain/agent/crisis";
 import {
   createOrganizationalRegistry,
+  createToolRegistry,
   escalateCrisisTool,
   searchKnowledgeTool,
-} from "@/lib/domain/agent/organizationalTools";
-import { createToolRegistry, type ToolContext } from "@/lib/domain/agent/toolRegistry";
+  type ToolContext,
+} from "@/lib/domain/agent/tools";
 import { routeWorkflow } from "@/lib/domain/agent/workflows/router";
 
 const USER_ID = "user-DO-NOT-LOG";

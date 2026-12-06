@@ -1,9 +1,6 @@
 import { completeScopedCall, type ScopedToolInvoker } from "@/lib/domain/agent/workflows/scopedInvoker";
+import { isRecord } from "@/lib/domain/agent/guards";
 import type { WorkflowResult } from "@/lib/domain/agent/workflows/types";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 export async function runOrganizationalIntelligence(
   input: unknown,

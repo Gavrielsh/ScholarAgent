@@ -6,15 +6,16 @@ import {
   MemoryApprovalStore,
   type ApprovalRecord,
   type ApprovalStore,
-} from "@/lib/domain/agent/approvalGate";
+} from "@/lib/domain/agent/approvals";
 import {
   createOrganizationalRegistry,
+  createToolRegistry,
   escalateCrisisTool,
   ingestDocumentTool,
   manageUserTool,
   searchKnowledgeTool,
-} from "@/lib/domain/agent/organizationalTools";
-import { createToolRegistry, type ToolContext } from "@/lib/domain/agent/toolRegistry";
+  type ToolContext,
+} from "@/lib/domain/agent/tools";
 import { routeWorkflow } from "@/lib/domain/agent/workflows/router";
 
 const USER_ID = "user-DO-NOT-LOG";

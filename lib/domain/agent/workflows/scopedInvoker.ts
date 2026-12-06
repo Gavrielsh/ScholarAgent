@@ -2,7 +2,7 @@
 // in its own frozen allow-list, and at most MAX_WORKFLOW_STEPS times.
 // Out-of-scope names never reach the registry.
 
-import type { ToolName, ToolRegistry } from "@/lib/domain/agent/toolRegistry";
+import type { ToolName, ToolRegistry } from "@/lib/domain/agent/tools";
 import { liftToolResult, MAX_WORKFLOW_STEPS, type WorkflowName, type WorkflowResult } from "@/lib/domain/agent/workflows/types";
 
 export type ScopedInvokeResult =

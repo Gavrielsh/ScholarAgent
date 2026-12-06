@@ -1,11 +1,15 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { MemoryCrisisStore } from "@/lib/domain/agent/crisisEscalation";
-import { ingestDocumentTool, manageUserTool } from "@/lib/domain/agent/organizationalTools";
-import { buildProductionRegistry, type ProductionPorts } from "@/lib/domain/agent/productionRegistry";
-import { createOrganizationalRegistry } from "@/lib/domain/agent/organizationalTools";
-import type { ToolContext } from "@/lib/domain/agent/toolRegistry";
+import { MemoryCrisisStore } from "@/lib/domain/agent/crisis";
+import {
+  buildProductionRegistry,
+  createOrganizationalRegistry,
+  ingestDocumentTool,
+  manageUserTool,
+  type ProductionPorts,
+  type ToolContext,
+} from "@/lib/domain/agent/tools";
 
 const USER_ID = "11111111-1111-4111-8111-111111111111";
 const SECRET_PHONE = "035550199";
@@ -43,7 +47,7 @@ describe("production organizational registry", () => {
   });
 
   it("counts only RLS-scoped retrieval and drops message text from the report", async () => {
-    const source = readFileSync(join(process.cwd(), "lib/domain/agent/productionRegistry.ts"), "utf8");
+    const source = readFileSync(join(process.cwd(), "lib/domain/agent/tools.ts"), "utf8");
     expect(source).not.toContain("Bypass");
     expect(source).not.toContain("querySimilarDocumentsBypassRls");
     let seenLevel = -1;

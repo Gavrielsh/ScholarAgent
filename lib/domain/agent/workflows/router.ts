@@ -9,25 +9,23 @@ import { z } from "zod";
 import { logInfo } from "@/lib/core/logger";
 import {
   DISPLAY_NAME_MAX,
+  type FieldIssue,
   ingestDocumentInput,
   manageUserInput,
+  parseToolContext,
   searchKnowledgeInput,
   staffSummaryWorkflowInput,
-} from "@/lib/domain/agent/organizationalTools";
-import {
-  parseToolContext,
-  type FieldIssue,
   type ToolContext,
   type ToolName,
   type ToolRegistry,
-} from "@/lib/domain/agent/toolRegistry";
+} from "@/lib/domain/agent/tools";
 import { runAdministrativeAssistant } from "@/lib/domain/agent/workflows/administrativeAssistant";
 import { runKnowledgeAssistant } from "@/lib/domain/agent/workflows/knowledgeAssistant";
 import { runKnowledgeManagement } from "@/lib/domain/agent/workflows/knowledgeManagement";
 import { runOrganizationalIntelligence } from "@/lib/domain/agent/workflows/organizationalIntelligence";
 import { runSafetyCrisis } from "@/lib/domain/agent/workflows/safetyCrisis";
 import { createScopedInvoker, type ScopedToolInvoker } from "@/lib/domain/agent/workflows/scopedInvoker";
-import { safeRecord, type AgentTelemetry } from "@/lib/domain/agent/telemetry";
+import { safeRecord, type AgentTelemetry } from "@/lib/domain/agent/observability";
 import {
   allowListFor,
   isWorkflowName,

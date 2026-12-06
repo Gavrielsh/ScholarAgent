@@ -9,10 +9,13 @@ import {
   type ReportDataProvider,
   type ReportQuery,
   type ReportTurn,
-} from "@/lib/domain/agent/organizationalReports";
-import { createOrganizationalRegistry, staffSummaryTool } from "@/lib/domain/agent/organizationalTools";
-import { evaluatePolicy } from "@/lib/domain/agent/policyEngine";
-import type { ToolContext } from "@/lib/domain/agent/toolRegistry";
+} from "@/lib/domain/agent/observability";
+import {
+  createOrganizationalRegistry,
+  evaluatePolicy,
+  staffSummaryTool,
+  type ToolContext,
+} from "@/lib/domain/agent/tools";
 import { routeWorkflow } from "@/lib/domain/agent/workflows/router";
 
 const USER_ID = "user-DO-NOT-LOG";
