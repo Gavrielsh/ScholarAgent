@@ -490,6 +490,14 @@ async function handleInboundMessage(
   );
 
   if (safety.action === "handoff" || safety.action === "block") {
+    if (safety.action === "handoff") {
+      const { recordDistressHandoff } = await import("@/lib/domain/agent/liveOperations");
+      await recordDistressHandoff({
+        userId: userContext.userId,
+        permissionLevel: userContext.permissionLevel,
+        messageId,
+      });
+    }
     return replyAndPersist(inbound, safety.response, ctx);
   }
 

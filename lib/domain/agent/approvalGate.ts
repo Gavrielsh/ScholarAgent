@@ -69,13 +69,13 @@ export type DecideResult =
 
 export interface ApprovalStore {
   now(): number;
-  createPending(binding: ApprovalBinding): ApprovalRecord;
+  createPending(binding: ApprovalBinding): ApprovalRecord | Promise<ApprovalRecord>;
   decide(
     approvalId: string,
     approver: { userId: string; permissionLevel: AccessLevel },
     decision: "approved" | "denied"
-  ): DecideResult;
-  consume(approvalId: string, binding: ApprovalBinding): ConsumeResult;
+  ): DecideResult | Promise<DecideResult>;
+  consume(approvalId: string, binding: ApprovalBinding): ConsumeResult | Promise<ConsumeResult>;
 }
 
 export function canonicalInputHash(value: unknown): string {
@@ -98,6 +98,10 @@ export function actionNeedsApproval(tool: string, input: unknown): boolean {
   }
   if (tool === "ingest_document" && isRecord(input)) return input.classificationLevel === 0;
   return false;
+}
+
+function isThenable<T>(value: T | Promise<T>): value is Promise<T> {
+  return typeof value === "object" && value !== null && typeof (value as Promise<T>).then === "function";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -124,18 +128,19 @@ function readApprover(ctx: unknown): { userId: string; permissionLevel: AccessLe
  * Only a different L0 may approve or deny. L1–L3 are rejected before the
  * store is read, so a guess cannot reveal that a row exists.
  */
-export function decideApproval(
+export async function decideApproval(
   store: ApprovalStore,
   approvalId: string,
   decision: "approved" | "denied",
   approverCtx: unknown,
   telemetry?: AgentTelemetry
-): DecideResult {
+): Promise<DecideResult> {
   const approver = readApprover(approverCtx);
   if (!approver) return { ok: false, code: "INVALID_CONTEXT" };
   if (approver.permissionLevel !== 0) return { ok: false, code: "APPROVER_FORBIDDEN" };
   try {
-    const result = store.decide(approvalId, approver, decision);
+    const decided = store.decide(approvalId, approver, decision);
+    const result = isThenable(decided) ? await decided : decided;
     if (result.ok) {
       safeRecord(telemetry, (recorder) =>
         recorder.recordApproval({

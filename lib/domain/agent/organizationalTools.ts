@@ -1,6 +1,9 @@
-// The six organizational tools. Executors are stubs: they perform no I/O and
-// are not called from the chat orchestrator, the webhook, the workers, or the
-// evaluation runner. Later stages replace `execute` without changing `invoke`.
+// The six organizational tools. The exported executors stay side-effect free so
+// unit tests and `scripts/evaluate_runner.ts` do not touch Postgres or WhatsApp.
+// `createOrganizationalRegistry({ executors })` is how the live orchestrator
+// replaces a stub. `requiresApproval` stays false: add, delete, and an L0
+// ingest are gated per action by `actionNeedsApproval`, which `approvalScope`
+// advertises to `listToolsForRole`.
 
 import { z } from "zod";
 
@@ -12,6 +15,8 @@ import {
   createToolRegistry,
   permissionLevelSchema,
   rolesForMaxPermission,
+  type ToolContext,
+  type ToolName,
   type ToolRegistration,
   type ToolRegistry,
 } from "@/lib/domain/agent/toolRegistry";
@@ -118,6 +123,16 @@ export const manageUserInput = z.discriminatedUnion("action", [
 ]);
 export const manageUserOutput = z.strictObject({
   outcome: z.enum(["accepted", "denied", "not_found"]),
+  directory: z
+    .array(
+      z.strictObject({
+        phone: phoneDigits,
+        displayName: z.string().max(DISPLAY_NAME_MAX),
+        permissionLevel: permissionLevelSchema,
+      })
+    )
+    .max(200)
+    .optional(),
 });
 
 export const escalateCrisisInput = z.strictObject({
@@ -178,6 +193,7 @@ export const ingestDocumentTool = define({
   sideEffect: "write",
   maxPermissionLevel: 1,
   requiresApproval: false,
+  approvalScope: "action",
   inputSchema: ingestDocumentInput,
   outputSchema: ingestDocumentOutput,
   execute: async () => ({ accepted: true as const }),
@@ -189,6 +205,7 @@ export const manageUserTool = define({
   sideEffect: "write",
   maxPermissionLevel: 1,
   requiresApproval: false,
+  approvalScope: "action",
   inputSchema: manageUserInput,
   outputSchema: manageUserOutput,
   execute: async () => ({ outcome: "accepted" as const }),
@@ -220,6 +237,12 @@ export function createOrganizationalRegistry(options?: {
   reports?: ReportDataProvider;
   reportNow?: () => number;
   telemetry?: AgentTelemetry;
+  onCrisisOpen?: (event: {
+    escalationId: string;
+    requesterUserId: string;
+    requesterPermissionLevel: 0 | 1 | 2 | 3;
+  }) => void | Promise<void>;
+  executors?: Partial<Record<ToolName, (input: unknown, ctx: ToolContext) => Promise<unknown>>>;
 }): ToolRegistry {
   const registry = createToolRegistry({
     approvals: options?.approvals,
@@ -227,13 +250,26 @@ export function createOrganizationalRegistry(options?: {
     reports: options?.reports,
     reportNow: options?.reportNow,
     telemetry: options?.telemetry,
+    onCrisisOpen: options?.onCrisisOpen,
   });
+  const executors = options?.executors;
   // Registered one by one so each tool keeps its own input and output types.
-  registry.register(searchKnowledgeTool);
-  registry.register(staffSummaryTool);
-  registry.register(userHistoryTool);
-  registry.register(ingestDocumentTool);
-  registry.register(manageUserTool);
-  registry.register(escalateCrisisTool);
+  registry.register(bindExecutor(searchKnowledgeTool, executors?.search_knowledge));
+  registry.register(bindExecutor(staffSummaryTool, executors?.get_staff_summary));
+  registry.register(bindExecutor(userHistoryTool, executors?.get_user_history));
+  registry.register(bindExecutor(ingestDocumentTool, executors?.ingest_document));
+  registry.register(bindExecutor(manageUserTool, executors?.manage_user));
+  registry.register(bindExecutor(escalateCrisisTool, executors?.escalate_crisis));
   return registry;
+}
+
+function bindExecutor<TInput, TOutput>(
+  tool: ToolRegistration<TInput, TOutput>,
+  execute?: (input: unknown, ctx: ToolContext) => Promise<unknown>
+): ToolRegistration<TInput, TOutput> {
+  if (!execute) return tool;
+  return {
+    ...tool,
+    execute: (input, ctx) => execute(input, ctx) as Promise<TOutput>,
+  };
 }

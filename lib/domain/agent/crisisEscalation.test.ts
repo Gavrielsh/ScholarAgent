@@ -299,22 +299,22 @@ describe("crisis escalation", () => {
     const id = (result.data as { escalationId: string }).escalationId;
 
     for (const level of [2, 3] as const) {
-      expect(acknowledgeCrisis(store, id, caller(level, `tier-${level}`))).toEqual({
+      expect(await acknowledgeCrisis(store, id, caller(level, `tier-${level}`))).toEqual({
         ok: false,
         code: "RESPONDER_FORBIDDEN",
       });
     }
-    expect(acknowledgeCrisis(store, id, caller(0))).toEqual({ ok: false, code: "RESPONDER_FORBIDDEN" });
-    expect(acknowledgeCrisis(store, id, caller(1))).toEqual({ ok: false, code: "RESPONDER_FORBIDDEN" });
-    expect(acknowledgeCrisis(store, SECRET_PHONE, caller(2, "tier-2"))).toEqual({
+    expect(await acknowledgeCrisis(store, id, caller(0))).toEqual({ ok: false, code: "RESPONDER_FORBIDDEN" });
+    expect(await acknowledgeCrisis(store, id, caller(1))).toEqual({ ok: false, code: "RESPONDER_FORBIDDEN" });
+    expect(await acknowledgeCrisis(store, SECRET_PHONE, caller(2, "tier-2"))).toEqual({
       ok: false,
       code: "RESPONDER_FORBIDDEN",
     });
     expect(store.read(id)?.status).toBe("open");
 
-    expect(acknowledgeCrisis(store, id, RESPONDER)).toEqual({ ok: true, status: "acknowledged" });
+    expect(await acknowledgeCrisis(store, id, RESPONDER)).toEqual({ ok: true, status: "acknowledged" });
     expect(store.read(id)?.status).toBe("acknowledged");
-    expect(acknowledgeCrisis(store, id, caller(0, "second-l0"))).toEqual({
+    expect(await acknowledgeCrisis(store, id, caller(0, "second-l0"))).toEqual({
       ok: false,
       code: "ALREADY_ACKNOWLEDGED",
     });
@@ -327,12 +327,12 @@ describe("crisis escalation", () => {
     if (!result.ok) throw new Error("expected a handoff");
     const id = (result.data as { escalationId: string }).escalationId;
 
-    expect(resolveCrisis(store, id, RESPONDER)).toEqual({ ok: false, code: "CRISIS_NOT_ACKNOWLEDGED" });
+    expect(await resolveCrisis(store, id, RESPONDER)).toEqual({ ok: false, code: "CRISIS_NOT_ACKNOWLEDGED" });
     expect(store.read(id)?.status).toBe("open");
-    expect(resolveCrisis(store, id, caller(0))).toEqual({ ok: false, code: "RESPONDER_FORBIDDEN" });
-    expect(acknowledgeCrisis(store, id, RESPONDER)).toEqual({ ok: true, status: "acknowledged" });
-    expect(resolveCrisis(store, id, RESPONDER)).toEqual({ ok: true, status: "resolved" });
-    expect(resolveCrisis(store, id, caller(1, "another-l1"))).toEqual({
+    expect(await resolveCrisis(store, id, caller(0))).toEqual({ ok: false, code: "RESPONDER_FORBIDDEN" });
+    expect(await acknowledgeCrisis(store, id, RESPONDER)).toEqual({ ok: true, status: "acknowledged" });
+    expect(await resolveCrisis(store, id, RESPONDER)).toEqual({ ok: true, status: "resolved" });
+    expect(await resolveCrisis(store, id, caller(1, "another-l1"))).toEqual({
       ok: false,
       code: "ALREADY_RESOLVED",
     });
@@ -344,8 +344,8 @@ describe("crisis escalation", () => {
     now = 1_001_000;
     await escalateOverdueCrises(fallback, now, { notifyFallback() { return undefined; } });
     expect(fallback.read(fallbackId)?.status).toBe("escalated_fallback");
-    expect(acknowledgeCrisis(fallback, fallbackId, RESPONDER)).toEqual({ ok: false, code: "CRISIS_NOT_OPEN" });
-    expect(resolveCrisis(fallback, fallbackId, RESPONDER)).toEqual({ ok: true, status: "resolved" });
+    expect(await acknowledgeCrisis(fallback, fallbackId, RESPONDER)).toEqual({ ok: false, code: "CRISIS_NOT_OPEN" });
+    expect(await resolveCrisis(fallback, fallbackId, RESPONDER)).toEqual({ ok: true, status: "resolved" });
     expect(fallback.read(fallbackId)?.status).toBe("resolved");
   });
 
@@ -353,8 +353,8 @@ describe("crisis escalation", () => {
     const store = storeAt();
     const { result } = await openRow(store);
     if (!result.ok) throw new Error("expected a handoff");
-    const missing = acknowledgeCrisis(store, "00000000-0000-4000-8000-000000000000", RESPONDER);
-    const forged = acknowledgeCrisis(store, SECRET_PHONE, RESPONDER);
+    const missing = await acknowledgeCrisis(store, "00000000-0000-4000-8000-000000000000", RESPONDER);
+    const forged = await acknowledgeCrisis(store, SECRET_PHONE, RESPONDER);
     expect(missing).toEqual({ ok: false, code: "ESCALATION_NOT_FOUND" });
     expect(forged).toEqual(missing);
     expect(JSON.stringify(forged)).not.toContain(SECRET_PHONE);
@@ -382,8 +382,8 @@ describe("crisis escalation", () => {
     expect(otherRequest.data).toEqual({ handedOff: true, escalationId: id, deduped: true });
     expect(store.size).toBe(1);
 
-    expect(acknowledgeCrisis(store, id, RESPONDER).ok).toBe(true);
-    expect(resolveCrisis(store, id, caller(1, "closer")).ok).toBe(true);
+    expect((await acknowledgeCrisis(store, id, RESPONDER)).ok).toBe(true);
+    expect((await resolveCrisis(store, id, caller(1, "closer"))).ok).toBe(true);
     const again = await registry.invoke("escalate_crisis", { reason: "distress" }, caller(3, USER_ID, "req-3"));
     if (!again.ok) throw new Error("expected a new handoff");
     const nextId = (again.data as { escalationId: string }).escalationId;
@@ -437,7 +437,7 @@ describe("crisis escalation", () => {
         return gate;
       },
     });
-    const ackPromise = Promise.resolve(acknowledgeCrisis(store, id, RESPONDER));
+    const ackPromise = Promise.resolve(await acknowledgeCrisis(store, id, RESPONDER));
     expect(store.read(id)?.status).toBe("escalated_fallback");
     release();
     const [ack] = await Promise.all([ackPromise, sweep]);
@@ -450,7 +450,7 @@ describe("crisis escalation", () => {
     const opened = await openRow(other, 2, "req-ack-first");
     if (!opened.result.ok) throw new Error("expected a handoff");
     const otherId = (opened.result.data as { escalationId: string }).escalationId;
-    expect(acknowledgeCrisis(other, otherId, RESPONDER)).toEqual({ ok: true, status: "acknowledged" });
+    expect(await acknowledgeCrisis(other, otherId, RESPONDER)).toEqual({ ok: true, status: "acknowledged" });
     let late = 0;
     await Promise.all([
       escalateOverdueCrises(other, 1_001_000, {
@@ -458,7 +458,7 @@ describe("crisis escalation", () => {
           late += 1;
         },
       }),
-      Promise.resolve(acknowledgeCrisis(other, otherId, caller(1, "second-responder"))),
+      Promise.resolve(await acknowledgeCrisis(other, otherId, caller(1, "second-responder"))),
     ]);
     expect(other.read(otherId)?.status).toBe("acknowledged");
     expect(late).toBe(0);
@@ -534,7 +534,7 @@ describe("crisis escalation", () => {
     expect(store.size).toBe(1);
   });
 
-  it("hides a throwing store from acknowledge and resolve, and does not read it for L2", () => {
+  it("hides a throwing store from acknowledge and resolve, and does not read it for L2", async () => {
     let reads = 0;
     const store: CrisisStore = {
       now: () => now,
@@ -555,11 +555,11 @@ describe("crisis escalation", () => {
         return undefined;
       },
     };
-    const low = acknowledgeCrisis(store, SECRET_PHONE, caller(2, "tier-2"));
+    const low = await acknowledgeCrisis(store, SECRET_PHONE, caller(2, "tier-2"));
     expect(low).toEqual({ ok: false, code: "RESPONDER_FORBIDDEN" });
     expect(reads).toBe(0);
-    const ack = acknowledgeCrisis(store, "00000000-0000-4000-8000-000000000001", RESPONDER);
-    const resolved = resolveCrisis(store, "00000000-0000-4000-8000-000000000001", caller(1, "closer"));
+    const ack = await acknowledgeCrisis(store, "00000000-0000-4000-8000-000000000001", RESPONDER);
+    const resolved = await resolveCrisis(store, "00000000-0000-4000-8000-000000000001", caller(1, "closer"));
     expect(ack).toEqual({ ok: false, code: "CRISIS_ERROR" });
     expect(resolved).toEqual({ ok: false, code: "CRISIS_ERROR" });
     expect(JSON.stringify(ack)).not.toContain("ack exploded");

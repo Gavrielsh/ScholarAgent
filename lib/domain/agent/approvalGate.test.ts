@@ -221,7 +221,7 @@ describe("human approval gate", () => {
     const store = storeAt();
     const { registry, executed, held } = await holdDelete(store);
     const id = held.approvalId ?? "";
-    expect(decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
+    expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
     const expiresAt = store.read(id)?.expiresAt;
     expect(store.read(id)?.status).toBe("approved");
     expect(store.read(id)?.expiresAt).toBe(expiresAt);
@@ -259,7 +259,7 @@ describe("human approval gate", () => {
 
     const held = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0)));
     const id = held.approvalId ?? "";
-    expect(decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
+    expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
 
     const changed = failureOf(
       await registry.invoke("manage_user", { action: "delete", phone: OTHER_PHONE }, caller(0), id)
@@ -288,7 +288,7 @@ describe("human approval gate", () => {
     const store = storeAt();
     const { registry, executed, held } = await holdDelete(store);
     const id = held.approvalId ?? "";
-    expect(decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
+    expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
 
     const forged = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0), SECRET_PHONE));
     const crossUser = failureOf(
@@ -323,7 +323,7 @@ describe("human approval gate", () => {
     const pendingGate = await holdDelete(pendingStore);
     const pendingId = pendingGate.held.approvalId ?? "";
     now = 1_001_000;
-    expect(decideApproval(pendingStore, pendingId, "approved", APPROVER)).toEqual({
+    expect(await decideApproval(pendingStore, pendingId, "approved", APPROVER)).toEqual({
       ok: false,
       code: "APPROVAL_EXPIRED",
     });
@@ -335,7 +335,7 @@ describe("human approval gate", () => {
     const { registry, executed, held } = await holdDelete(store);
     const id = held.approvalId ?? "";
     now = 1_000_500;
-    expect(decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
+    expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
     expect(store.read(id)?.expiresAt).toBe(1_001_000);
     now = 1_001_000;
     const expired = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0), id));
@@ -348,7 +348,7 @@ describe("human approval gate", () => {
     const store = storeAt();
     const { registry, executed, held } = await holdDelete(store);
     const id = held.approvalId ?? "";
-    expect(decideApproval(store, id, "denied", APPROVER)).toEqual({ ok: true, status: "denied" });
+    expect(await decideApproval(store, id, "denied", APPROVER)).toEqual({ ok: true, status: "denied" });
     const denied = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0), id));
     expect(denied.code).toBe("APPROVAL_DENIED");
     expect(store.read(id)?.status).toBe("denied");
@@ -360,16 +360,16 @@ describe("human approval gate", () => {
     const { held } = await holdDelete(store, 0);
     const id = held.approvalId ?? "";
     for (const level of [1, 2, 3] as const) {
-      expect(decideApproval(store, id, "approved", caller(level, `tier-${level}`))).toEqual({
+      expect(await decideApproval(store, id, "approved", caller(level, `tier-${level}`))).toEqual({
         ok: false,
         code: "APPROVER_FORBIDDEN",
       });
     }
-    expect(decideApproval(store, id, "denied", caller(0))).toEqual({ ok: false, code: "APPROVER_FORBIDDEN" });
+    expect(await decideApproval(store, id, "denied", caller(0))).toEqual({ ok: false, code: "APPROVER_FORBIDDEN" });
     expect(
-      decideApproval(store, "00000000-0000-4000-8000-000000000099", "approved", caller(2, "tier-2"))
+      await decideApproval(store, "00000000-0000-4000-8000-000000000099", "approved", caller(2, "tier-2"))
     ).toEqual({ ok: false, code: "APPROVER_FORBIDDEN" });
-    expect(decideApproval(store, id, "approved", { userId: APPROVER_ID, permissionLevel: -1 })).toEqual({
+    expect(await decideApproval(store, id, "approved", { userId: APPROVER_ID, permissionLevel: -1 })).toEqual({
       ok: false,
       code: "INVALID_CONTEXT",
     });
@@ -479,13 +479,13 @@ describe("human approval gate", () => {
       },
       consume: (id, binding) => memory.consume(id, binding),
     };
-    const pending = shaky.createPending({
+    const pending = await shaky.createPending({
       toolName: "manage_user",
       inputHash: "abc",
       requesterUserId: USER_ID,
       requesterPermissionLevel: 0,
     });
-    const decision = decideApproval(shaky, pending.approvalId, "approved", APPROVER);
+    const decision = await decideApproval(shaky, pending.approvalId, "approved", APPROVER);
     expect(decision).toEqual({ ok: false, code: "APPROVAL_ERROR" });
     expect(JSON.stringify(decision)).not.toContain("decide exploded");
     expect(JSON.stringify(decision)).not.toContain(SECRET_NAME);
@@ -513,7 +513,7 @@ describe("human approval gate", () => {
     });
     const held = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0)));
     const id = held.approvalId ?? "";
-    expect(decideApproval(memory, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
+    expect(await decideApproval(memory, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
     const failed = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0), id));
     expect(failed.code).toBe("APPROVAL_ERROR");
     expect(memory.read(id)?.status).toBe("approved");
@@ -557,7 +557,7 @@ describe("human approval gate", () => {
     });
     const held = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0)));
     const id = held.approvalId ?? "";
-    expect(decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
+    expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
 
     const both = Promise.all([
       registry.invoke("manage_user", DELETE_INPUT, caller(0), id),
@@ -628,7 +628,7 @@ describe("human approval gate", () => {
     expect(logText()).not.toContain(SECRET_PHONE);
     expect(logText()).not.toContain(USER_ID);
 
-    expect(decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
+    expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
     const ran = await routeWorkflow("administrative_assistant", DELETE_INPUT, caller(1), registry, {
       approvalId: id,
     });

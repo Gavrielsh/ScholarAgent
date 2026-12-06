@@ -11,9 +11,7 @@
 import { z } from "zod";
 import { CLAUDE_FAST_MODEL, getLlmAdapter, resolveFastModel } from "@/lib/domain/chat/llm";
 import {
-  deleteAdminManagedUser,
   getAllManagedUsers,
-  insertAdminManagedUser,
   isAdminRole,
   isElevatedRole,
   isManagerRole,
@@ -62,6 +60,12 @@ export {
 };
 import type { ChatMessage } from "@/lib/domain/chat/state";
 import { runBaselineRagCore, type BaselineRagCoreResult } from "@/lib/domain/chat/rag";
+import {
+  decideLiveApproval,
+  getLiveToolRegistry,
+  operationalRequestId,
+  recordDistressHandoff,
+} from "@/lib/domain/agent/liveOperations";
 import {
   containsMandatoryHandoffSignals,
   MANDATORY_HANDOFF_RESPONSE_HE,
@@ -420,9 +424,19 @@ async function sendL0HistoryMenu(
 async function fulfillDailySummary(
   adminPhone: string,
   requesterPermissionLevel: PermissionLevel,
-  signal?: AbortSignal | null
+  signal: AbortSignal | null | undefined,
+  requesterUserId: string,
+  messageId: string | null
 ): Promise<{ type: "text"; answer: string }> {
   await clearAdminSession(adminPhone);
+  const gated = await getLiveToolRegistry().invoke(
+    "get_staff_summary",
+    { date: "today" },
+    operationalContext(requesterUserId, requesterPermissionLevel, messageId)
+  );
+  if (!gated.ok && gated.code === "FORBIDDEN") {
+    return { type: "text", answer: LIST_USERS_DENIED_MESSAGE };
+  }
   const answer = await runL1DailyStaffSummary(requesterPermissionLevel, signal);
   await enterAdminAnalyticsMode(adminPhone);
   return { type: "text", answer };
@@ -437,8 +451,19 @@ async function fulfillSpecificUserPrompt(
 
 async function handleL0SpecificUserName(
   nameInput: string,
-  requesterPermissionLevel: PermissionLevel
+  requesterPermissionLevel: PermissionLevel,
+  requesterUserId: string,
+  messageId: string | null
 ): Promise<string> {
+  const gated = await getLiveToolRegistry().invoke(
+    "get_user_history",
+    { displayName: nameInput },
+    operationalContext(requesterUserId, requesterPermissionLevel, messageId)
+  );
+  if (!gated.ok) return "אין הרשאה לצפות בהיסטוריה הזו.";
+  if (isRecord(gated.data) && gated.data.matchCount === 0) {
+    return `לא נמצא משתמש בשם "${nameInput}". נסה שם מדויק יותר.`;
+  }
   const matches = await findUsersByDisplayName(nameInput, requesterPermissionLevel);
   if (matches.length === 0) {
     return `לא נמצא משתמש בשם "${nameInput}". נסה שם מדויק יותר.`;
@@ -456,6 +481,7 @@ export async function resolveL0AdminFlow(input: {
   buttonId?: string;
   isChatHistoryIntent: boolean;
   requesterPermissionLevel: PermissionLevel;
+  requesterUserId: string;
   signal?: AbortSignal | null;
   messageId?: string | null;
   finalAttempt?: boolean;
@@ -500,7 +526,13 @@ export async function resolveL0AdminFlow(input: {
       adminPhone: redactPhone(input.adminPhone),
       via: input.buttonId ? "button" : "text",
     });
-    return fulfillDailySummary(input.adminPhone, input.requesterPermissionLevel, input.signal);
+    return fulfillDailySummary(
+      input.adminPhone,
+      input.requesterPermissionLevel,
+      input.signal,
+      input.requesterUserId,
+      input.messageId ?? null
+    );
   }
 
   if (menuChoice === "specific" && (inHistoryMenu || input.buttonId)) {
@@ -518,7 +550,12 @@ export async function resolveL0AdminFlow(input: {
 
   if (session?.mode === "awaiting_user_name") {
     await clearAdminSession(input.adminPhone);
-    const answer = await handleL0SpecificUserName(input.query, input.requesterPermissionLevel);
+    const answer = await handleL0SpecificUserName(
+      input.query,
+      input.requesterPermissionLevel,
+      input.requesterUserId,
+      input.messageId ?? null
+    );
     await enterAdminAnalyticsMode(input.adminPhone);
     return { type: "text", answer };
   }
@@ -565,6 +602,11 @@ export const HIERARCHY_DENIED_MESSAGE =
 export const SELF_DELETE_DENIED_MESSAGE = "אינך יכול למחוק את עצמך";
 export const USER_ADDED_MESSAGE = "המשתמש נוסף בהצלחה";
 export const USER_DELETED_MESSAGE = "המשתמש הוסר בהצלחה";
+export const USER_ACTION_FAILED_MESSAGE = "לא הצלחתי לבצע את הפעולה. נסה שוב.";
+export const APPROVAL_WAITING_MESSAGE = "הבקשה ממתינה לאישור של מנהל על אחר. מספר בקשה:";
+export const APPROVAL_APPROVED_MESSAGE = "הבקשה אושרה.";
+export const APPROVAL_DENIED_MESSAGE = "הבקשה נדחתה.";
+export const APPROVAL_UNCHANGED_MESSAGE = "לא ניתן לעדכן את הבקשה.";
 
 export const ADD_FORMAT_RETRY =
   "פורמט לא תקין. אנא נסה שוב לפי הפורמט:\nשם משתמש מספר טלפון רמת הרשאה";
@@ -877,6 +919,28 @@ async function clearSessionAndReply(
   return { type: "text", answer };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function operationalContext(
+  userId: string,
+  permissionLevel: PermissionLevel,
+  messageId: string | null
+) {
+  return { userId, permissionLevel, requestId: operationalRequestId(messageId) };
+}
+
+export function parseApprovalCommand(
+  raw: string
+): { decision: "approved" | "denied"; approvalId: string } | null {
+  const match = raw
+    .trim()
+    .match(/^(אשר|דחה)\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+  if (!match?.[1] || !match[2]) return null;
+  return { decision: match[1] === "אשר" ? "approved" : "denied", approvalId: match[2].toLowerCase() };
+}
+
 async function sendUserManagementMenu(
   to: string,
   userLevel: PermissionLevel,
@@ -908,7 +972,9 @@ async function handleAddUserInput(
   query: string,
   commandText: string | undefined,
   requesterLevel: PermissionLevel,
-  session: AdminSession
+  session: AdminSession,
+  userId: string,
+  messageId: string | null
 ): Promise<UserManagementFlowResult> {
   // `query` has been through `redactPii`, which rewrites any Israeli phone
   // number to "[PHONE_REDACTED]" — parsing it can only ever yield MISSING_PHONE.
@@ -940,11 +1006,20 @@ async function handleAddUserInput(
     return clearSessionAndReply(adminPhone, HIERARCHY_DENIED_MESSAGE);
   }
 
-  const inserted = await insertAdminManagedUser(phone, name, level);
-  if (!inserted) {
+  const result = await getLiveToolRegistry().invoke(
+    "manage_user",
+    { action: "add", displayName: name, phone, targetLevel: level },
+    operationalContext(userId, requesterLevel, messageId),
+    session.pendingApprovalId
+  );
+  if (!result.ok && result.code === "APPROVAL_REQUIRED" && result.approvalId) {
+    await setAdminSession(adminPhone, "AWAITING_ADD_USER_DETAILS", session.invalidAttempts, result.approvalId);
+    return { type: "text", answer: `${APPROVAL_WAITING_MESSAGE} ${result.approvalId}` };
+  }
+  if (!result.ok) return clearSessionAndReply(adminPhone, USER_ACTION_FAILED_MESSAGE);
+  if (!isRecord(result.data) || result.data.outcome !== "accepted") {
     return clearSessionAndReply(adminPhone, USER_EXISTS_MESSAGE);
   }
-
   return clearSessionAndReply(adminPhone, USER_ADDED_MESSAGE);
 }
 
@@ -953,7 +1028,9 @@ async function handleDeleteUserInput(
   query: string,
   commandText: string | undefined,
   requesterLevel: PermissionLevel,
-  session: AdminSession
+  session: AdminSession,
+  userId: string,
+  messageId: string | null
 ): Promise<UserManagementFlowResult> {
   // Same redaction problem as handleAddUserInput — see the note there.
   const parsed = parseDeleteUserInput(commandText ?? query);
@@ -977,21 +1054,29 @@ async function handleDeleteUserInput(
 
   // The hierarchy check is inside the DELETE (see deleteAdminManagedUser), so
   // there is no separate read of the target's level to go stale.
-  const outcome = await deleteAdminManagedUser(parsed.phone, requesterLevel);
-  switch (outcome) {
-    case "forbidden":
-      return clearSessionAndReply(adminPhone, HIERARCHY_DENIED_MESSAGE);
-    case "not_found":
-      return clearSessionAndReply(adminPhone, USER_NOT_FOUND_MESSAGE);
-    case "deleted":
-      return clearSessionAndReply(adminPhone, USER_DELETED_MESSAGE);
+  const result = await getLiveToolRegistry().invoke(
+    "manage_user",
+    { action: "delete", phone: parsed.phone },
+    operationalContext(userId, requesterLevel, messageId),
+    session.pendingApprovalId
+  );
+  if (!result.ok && result.code === "APPROVAL_REQUIRED" && result.approvalId) {
+    await setAdminSession(adminPhone, "AWAITING_DELETE_USER_DETAILS", session.invalidAttempts, result.approvalId);
+    return { type: "text", answer: `${APPROVAL_WAITING_MESSAGE} ${result.approvalId}` };
   }
+  if (!result.ok) return clearSessionAndReply(adminPhone, USER_ACTION_FAILED_MESSAGE);
+  const outcome = isRecord(result.data) ? result.data.outcome : "denied";
+  if (outcome === "not_found") return clearSessionAndReply(adminPhone, USER_NOT_FOUND_MESSAGE);
+  if (outcome !== "accepted") return clearSessionAndReply(adminPhone, HIERARCHY_DENIED_MESSAGE);
+  return clearSessionAndReply(adminPhone, USER_DELETED_MESSAGE);
 }
 
 async function applyUserManagementChoice(
   adminPhone: string,
   choice: UserManagementMenuChoice,
-  requesterLevel: PermissionLevel
+  requesterLevel: PermissionLevel,
+  userId: string,
+  messageId: string | null
 ): Promise<UserManagementFlowResult> {
   switch (choice) {
     case "cancel":
@@ -1012,7 +1097,27 @@ async function applyUserManagementChoice(
         return { type: "text", answer: LIST_USERS_DENIED_MESSAGE };
       }
       await clearAdminSession(adminPhone);
-      const users = await getAllManagedUsers();
+      const listed = await getLiveToolRegistry().invoke(
+        "manage_user",
+        { action: "list" },
+        operationalContext(userId, requesterLevel, messageId)
+      );
+      const directory =
+        listed.ok && isRecord(listed.data) && Array.isArray(listed.data.directory) ? listed.data.directory : null;
+      if (!directory) {
+        const users = await getAllManagedUsers();
+        return { type: "text", answer: formatUserTable(users) };
+      }
+      const users = directory.flatMap((row) => {
+        if (!isRecord(row) || typeof row.phone !== "string" || typeof row.permissionLevel !== "number") return [];
+        return [
+          {
+            phone_number: row.phone,
+            display_name: typeof row.displayName === "string" ? row.displayName : "",
+            permission_level: row.permissionLevel,
+          },
+        ];
+      });
       return { type: "text", answer: formatUserTable(users) };
     }
   }
@@ -1032,6 +1137,7 @@ export async function resolveUserManagementFlow(input: {
   commandText?: string;
   buttonId?: string;
   requesterPermissionLevel: PermissionLevel;
+  requesterUserId: string;
   signal?: AbortSignal | null;
   messageId?: string | null;
   finalAttempt?: boolean;
@@ -1059,7 +1165,9 @@ export async function resolveUserManagementFlow(input: {
     return applyUserManagementChoice(
       input.adminPhone,
       menuChoice,
-      input.requesterPermissionLevel
+      input.requesterPermissionLevel,
+      input.requesterUserId,
+      input.messageId ?? null
     );
   }
 
@@ -1081,7 +1189,9 @@ export async function resolveUserManagementFlow(input: {
       return applyUserManagementChoice(
         input.adminPhone,
         menuChoice,
-        input.requesterPermissionLevel
+        input.requesterPermissionLevel,
+        input.requesterUserId,
+        input.messageId ?? null
       );
     }
     if (matchesUserManagementHeuristic(input.query)) {
@@ -1103,7 +1213,9 @@ export async function resolveUserManagementFlow(input: {
       input.query,
       input.commandText,
       input.requesterPermissionLevel,
-      session
+      session,
+      input.requesterUserId,
+      input.messageId ?? null
     );
   }
 
@@ -1113,7 +1225,9 @@ export async function resolveUserManagementFlow(input: {
       input.query,
       input.commandText,
       input.requesterPermissionLevel,
-      session
+      session,
+      input.requesterUserId,
+      input.messageId ?? null
     );
   }
 
@@ -1210,6 +1324,11 @@ export async function processBaselineQuery(
   // caller. If distress text ever arrives here it means the gate was bypassed —
   // fail closed with the handoff and log loudly rather than calling an LLM.
   if (containsMandatoryHandoffSignals(query)) {
+    await recordDistressHandoff({
+      userId: userContext.userId,
+      permissionLevel: userContext.permissionLevel,
+      messageId,
+    });
     logError(
       "safety_gate_bypassed",
       new Error("Distress signals reached the orchestrator"),
@@ -1226,6 +1345,20 @@ export async function processBaselineQuery(
       },
       intent: "RAG_INQUIRY",
     };
+  }
+
+  const approvalCommand = parseApprovalCommand(query);
+  if (approvalCommand && userContext.permissionLevel === 0) {
+    const decided = await decideLiveApproval(approvalCommand.approvalId, approvalCommand.decision, {
+      userId: userContext.userId,
+      permissionLevel: 0,
+    });
+    const answer = !decided.ok
+      ? APPROVAL_UNCHANGED_MESSAGE
+      : decided.status === "approved"
+        ? APPROVAL_APPROVED_MESSAGE
+        : APPROVAL_DENIED_MESSAGE;
+    return { kind: "text", answer, ragMetrics: null, intent: "CHAT_HISTORY" };
   }
 
   let adminSession = isElevatedRole(userContext.permissionLevel)
@@ -1259,6 +1392,7 @@ export async function processBaselineQuery(
       commandText,
       buttonId,
       requesterPermissionLevel: userContext.permissionLevel,
+      requesterUserId: userContext.userId,
       signal,
       messageId,
       finalAttempt,
@@ -1318,6 +1452,7 @@ export async function processBaselineQuery(
       // Trusted, DB-resolved level (never from buttonId/query) — see the guard at
       // the top of resolveL0AdminFlow.
       requesterPermissionLevel: userContext.permissionLevel,
+      requesterUserId: userContext.userId,
       signal,
       messageId,
       finalAttempt,
@@ -1336,6 +1471,14 @@ export async function processBaselineQuery(
   }
 
   if (isManagerRole(userContext.permissionLevel) && intent === "CHAT_HISTORY") {
+    const gated = await getLiveToolRegistry().invoke(
+      "get_staff_summary",
+      { date: "today" },
+      operationalContext(userContext.userId, userContext.permissionLevel, messageId)
+    );
+    if (!gated.ok && gated.code === "FORBIDDEN") {
+      return { kind: "text", answer: LIST_USERS_DENIED_MESSAGE, ragMetrics: null, intent };
+    }
     const answer = await runL1DailyStaffSummary(userContext.permissionLevel, signal);
     return { kind: "text", answer, ragMetrics: null, intent };
   }

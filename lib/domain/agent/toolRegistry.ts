@@ -119,6 +119,11 @@ export interface ToolMetadata {
   allowedRoles: readonly string[];
   maxPermissionLevel: AccessLevel;
   requiresApproval: boolean;
+  /**
+   * `action` means `actionNeedsApproval` decides per call. The boolean above
+   * stays false so a list or a non-L0 ingest is not advertised as always gated.
+   */
+  approvalScope?: "none" | "action";
 }
 
 export interface ToolRegistration<TInput, TOutput> {
@@ -128,6 +133,7 @@ export interface ToolRegistration<TInput, TOutput> {
   maxPermissionLevel: AccessLevel;
   allowedRoles: readonly string[];
   requiresApproval: boolean;
+  approvalScope?: "none" | "action";
   inputSchema: z.ZodType<TInput>;
   outputSchema: z.ZodType<TOutput>;
   execute(input: TInput, ctx: ToolContext): Promise<TOutput> | TOutput;
@@ -158,6 +164,15 @@ export interface ToolRegistryOptions {
   reportNow?: () => number;
   /** When set, invoke records a sanitized tool span. A throw here is discarded. */
   telemetry?: AgentTelemetry;
+  /**
+   * After a new crisis row is stored. Deduped opens and store failures do not
+   * call it. A throw becomes `notifier_fault` and still returns `handedOff`.
+   */
+  onCrisisOpen?: (event: {
+    escalationId: string;
+    requesterUserId: string;
+    requesterPermissionLevel: AccessLevel;
+  }) => void | Promise<void>;
 }
 
 export interface ToolRegistry {
@@ -209,6 +224,14 @@ function sanitizeIssues(error: z.ZodError): readonly FieldIssue[] {
   );
 }
 
+function isThenable<T>(value: T | Promise<T>): value is Promise<T> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as Promise<T>).then === "function"
+  );
+}
+
 function failure(code: ToolErrorCode, issues?: readonly FieldIssue[]): ToolResult {
   return issues === undefined ? { ok: false, code } : { ok: false, code, issues };
 }
@@ -221,6 +244,7 @@ function freezeMetadata(metadata: ToolMetadata): ToolMetadata {
     allowedRoles: Object.freeze([...metadata.allowedRoles]),
     maxPermissionLevel: metadata.maxPermissionLevel,
     requiresApproval: metadata.requiresApproval,
+    ...(metadata.approvalScope ? { approvalScope: metadata.approvalScope } : {}),
   });
 }
 
@@ -246,6 +270,9 @@ function assertRegistration(tool: ToolRegistration<unknown, unknown>): void {
   }
   if (typeof tool.requiresApproval !== "boolean") {
     throw new Error(`Tool ${tool.name} has an invalid requiresApproval flag.`);
+  }
+  if (tool.approvalScope !== undefined && tool.approvalScope !== "none" && tool.approvalScope !== "action") {
+    throw new Error(`Tool ${tool.name} has an invalid approvalScope.`);
   }
   if (typeof tool.inputSchema?.safeParse !== "function" || typeof tool.outputSchema?.safeParse !== "function") {
     throw new Error(`Tool ${tool.name} is missing a Zod schema.`);
@@ -290,6 +317,7 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
   const reports = options?.reports;
   const reportNow = options?.reportNow ?? Date.now;
   const telemetry = options?.telemetry;
+  const onCrisisOpen = options?.onCrisisOpen;
   const evaluate = options?.evaluate ?? ((toolMeta, parsedInput, ctx) => evaluatePolicy(toolMeta.name, toolMeta, parsedInput, ctx));
 
   return {
@@ -305,6 +333,7 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
         allowedRoles: rolesForMaxPermission(tool.maxPermissionLevel),
         maxPermissionLevel: tool.maxPermissionLevel,
         requiresApproval: tool.requiresApproval,
+        ...(tool.approvalScope ? { approvalScope: tool.approvalScope } : {}),
       });
       tools.set(tool.name, {
         metadata,
@@ -425,7 +454,8 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
               requesterPermissionLevel: parsedCtx.ctx.permissionLevel,
             };
             if (typeof approvalId !== "string") {
-              const pending = approvals.createPending(binding);
+              const created = approvals.createPending(binding);
+              const pending = isThenable(created) ? await created : created;
               decision = "require_approval";
               reasonCode = "approval_required";
               return finish({
@@ -436,7 +466,8 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
                 approvalId: pending.approvalId,
               });
             }
-            const consumed = approvals.consume(approvalId, binding);
+            const consumedRaw = approvals.consume(approvalId, binding);
+            const consumed = isThenable(consumedRaw) ? await consumedRaw : consumedRaw;
             if (consumed.ok) approvalLifecycle = "consumed";
             if (!consumed.ok) {
               if (consumed.code === "APPROVAL_REQUIRED" && consumed.approvalId) {
@@ -464,16 +495,29 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
 
         if (isCrisis && crisisStore) {
           try {
-            const opened = crisisStore.open({
+            const openedRaw = crisisStore.open({
               requesterUserId: parsedCtx.ctx.userId,
               requesterPermissionLevel: parsedCtx.ctx.permissionLevel,
               requestId: parsedCtx.ctx.requestId,
             });
+            const opened = isThenable(openedRaw) ? await openedRaw : openedRaw;
+            let fault = crisisFault;
+            if (!opened.deduped && onCrisisOpen) {
+              try {
+                await onCrisisOpen({
+                  escalationId: opened.escalationId,
+                  requesterUserId: parsedCtx.ctx.userId,
+                  requesterPermissionLevel: parsedCtx.ctx.permissionLevel,
+                });
+              } catch {
+                fault = fault ?? "notifier_fault";
+              }
+            }
             const data = {
               handedOff: true as const,
               escalationId: opened.escalationId,
               ...(opened.deduped ? { deduped: true as const } : {}),
-              ...(crisisFault ? { fault: crisisFault } : {}),
+              ...(fault ? { fault } : {}),
             };
             const parsedCrisis = registered.outputSchema.safeParse(data);
             if (!parsedCrisis.success) {

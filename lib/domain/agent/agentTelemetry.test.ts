@@ -106,7 +106,7 @@ describe("agent telemetry", () => {
     const held = await gated.invoke("manage_user", DELETE_INPUT, caller(0));
     expect(held).toMatchObject({ ok: false, code: "APPROVAL_REQUIRED" });
     const approvalId = "approvalId" in held && typeof held.approvalId === "string" ? held.approvalId : "";
-    expect(decideApproval(approvals, approvalId, "approved", caller(0, APPROVER_ID), telemetry)).toEqual({
+    expect(await decideApproval(approvals, approvalId, "approved", caller(0, APPROVER_ID), telemetry)).toEqual({
       ok: true,
       status: "approved",
     });
@@ -124,11 +124,11 @@ describe("agent telemetry", () => {
       opened.ok && opened.data && typeof opened.data === "object" && "escalationId" in opened.data
         ? String((opened.data as { escalationId: unknown }).escalationId)
         : "";
-    expect(acknowledgeCrisis(crises, escalationId, caller(0, APPROVER_ID), telemetry)).toEqual({
+    expect(await acknowledgeCrisis(crises, escalationId, caller(0, APPROVER_ID), telemetry)).toEqual({
       ok: true,
       status: "acknowledged",
     });
-    expect(resolveCrisis(crises, escalationId, caller(1, "closer-l1"), telemetry)).toEqual({
+    expect(await resolveCrisis(crises, escalationId, caller(1, "closer-l1"), telemetry)).toEqual({
       ok: true,
       status: "resolved",
     });
@@ -230,7 +230,7 @@ describe("agent telemetry", () => {
       telemetry: exploding,
     });
     expect(workflow).toMatchObject({ ok: true, data: { handedOff: true } });
-    expect(acknowledgeCrisis(crises, escalationId, caller(0, APPROVER_ID), exploding)).toEqual({
+    expect(await acknowledgeCrisis(crises, escalationId, caller(0, APPROVER_ID), exploding)).toEqual({
       ok: true,
       status: "acknowledged",
     });
@@ -261,7 +261,7 @@ describe("agent telemetry", () => {
     gated.register(manageUserTool);
     const held = await gated.invoke("manage_user", DELETE_INPUT, caller(0));
     const approvalId = "approvalId" in held && typeof held.approvalId === "string" ? held.approvalId : "";
-    expect(decideApproval(approvals, approvalId, "approved", caller(0, APPROVER_ID), exploding)).toEqual({
+    expect(await decideApproval(approvals, approvalId, "approved", caller(0, APPROVER_ID), exploding)).toEqual({
       ok: true,
       status: "approved",
     });

@@ -225,6 +225,36 @@ export async function lookupUserByPhone(phoneNumber: string): Promise<UserContex
   return context;
 }
 
+/**
+ * Phone for an operational alert. The value is returned to the caller and is
+ * not written to a log. Failures log only the redacted number.
+ */
+export async function lookupPhoneByUserId(userId: string): Promise<string | null> {
+  try {
+    const result = await query<{ phone_number: string }>(
+      `SELECT phone_number FROM users WHERE id = $1 LIMIT 1`,
+      [userId]
+    );
+    return result.rows[0]?.phone_number ?? null;
+  } catch (err) {
+    logError("user_registry_phone_by_id_failed", err, { userId });
+    throw new UserRegistryDbError(err);
+  }
+}
+
+/** L0 and L1 phones for a crisis alert. The list is not logged. */
+export async function listResponderPhones(): Promise<string[]> {
+  try {
+    const result = await query<{ phone_number: string }>(
+      `SELECT phone_number FROM users WHERE permission_level <= 1 ORDER BY permission_level ASC`
+    );
+    return result.rows.map((row) => row.phone_number);
+  } catch (err) {
+    logError("user_registry_responder_list_failed", err);
+    throw new UserRegistryDbError(err);
+  }
+}
+
 /** JWT `sub` lookup used by HTTP upload auth. Returns null when the id is unknown. */
 export async function lookupUserById(userId: string): Promise<UserContext | null> {
   let result;

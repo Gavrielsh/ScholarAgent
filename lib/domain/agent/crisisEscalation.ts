@@ -67,12 +67,26 @@ export interface CrisisNotifier {
 
 export interface CrisisStore {
   now(): number;
-  open(binding: { requesterUserId: string; requesterPermissionLevel: AccessLevel; requestId: string }): CrisisOpenResult;
-  acknowledge(escalationId: string, responder: { userId: string; permissionLevel: AccessLevel }): CrisisActionResult;
-  resolve(escalationId: string, responder: { userId: string; permissionLevel: AccessLevel }): CrisisActionResult;
-  overdue(now: number): readonly CrisisNotice[];
-  markFallback(escalationId: string, now: number): CrisisFallbackMark;
-  markNotified(escalationId: string, now: number): void;
+  open(binding: {
+    requesterUserId: string;
+    requesterPermissionLevel: AccessLevel;
+    requestId: string;
+  }): CrisisOpenResult | Promise<CrisisOpenResult>;
+  acknowledge(
+    escalationId: string,
+    responder: { userId: string; permissionLevel: AccessLevel }
+  ): CrisisActionResult | Promise<CrisisActionResult>;
+  resolve(
+    escalationId: string,
+    responder: { userId: string; permissionLevel: AccessLevel }
+  ): CrisisActionResult | Promise<CrisisActionResult>;
+  overdue(now: number): readonly CrisisNotice[] | Promise<readonly CrisisNotice[]>;
+  markFallback(escalationId: string, now: number): CrisisFallbackMark | Promise<CrisisFallbackMark>;
+  markNotified(escalationId: string, now: number): void | Promise<void>;
+}
+
+function isThenable<T>(value: T | Promise<T>): value is Promise<T> {
+  return typeof value === "object" && value !== null && typeof (value as Promise<T>).then === "function";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -94,18 +108,19 @@ function forbidUnprivileged(responder: { permissionLevel: AccessLevel }): Crisis
   return null;
 }
 
-export function acknowledgeCrisis(
+export async function acknowledgeCrisis(
   store: CrisisStore,
   escalationId: string,
   responderCtx: unknown,
   telemetry?: AgentTelemetry
-): CrisisActionResult {
+): Promise<CrisisActionResult> {
   const responder = readResponder(responderCtx);
   if (!responder) return { ok: false, code: "INVALID_CONTEXT" };
   const forbidden = forbidUnprivileged(responder);
   if (forbidden) return forbidden;
   try {
-    const result = store.acknowledge(escalationId, responder);
+    const acknowledged = store.acknowledge(escalationId, responder);
+    const result = isThenable(acknowledged) ? await acknowledged : acknowledged;
     if (result.ok) {
       safeRecord(telemetry, (recorder) =>
         recorder.recordCrisis({ outcome: "acknowledged", permissionLevel: responder.permissionLevel })
@@ -124,18 +139,19 @@ export function acknowledgeCrisis(
   }
 }
 
-export function resolveCrisis(
+export async function resolveCrisis(
   store: CrisisStore,
   escalationId: string,
   responderCtx: unknown,
   telemetry?: AgentTelemetry
-): CrisisActionResult {
+): Promise<CrisisActionResult> {
   const responder = readResponder(responderCtx);
   if (!responder) return { ok: false, code: "INVALID_CONTEXT" };
   const forbidden = forbidUnprivileged(responder);
   if (forbidden) return forbidden;
   try {
-    const result = store.resolve(escalationId, responder);
+    const resolved = store.resolve(escalationId, responder);
+    const result = isThenable(resolved) ? await resolved : resolved;
     if (result.ok) {
       safeRecord(telemetry, (recorder) =>
         recorder.recordCrisis({ outcome: "resolved", permissionLevel: responder.permissionLevel })
@@ -167,14 +183,16 @@ export async function escalateOverdueCrises(
 ): Promise<void> {
   let batch: readonly CrisisNotice[] = [];
   try {
-    batch = store.overdue(now);
+    const due = store.overdue(now);
+    batch = isThenable(due) ? await due : due;
   } catch {
     return;
   }
   for (const item of batch) {
     let marked: CrisisFallbackMark;
     try {
-      marked = store.markFallback(item.escalationId, now);
+      const fallback = store.markFallback(item.escalationId, now);
+      marked = isThenable(fallback) ? await fallback : fallback;
     } catch {
       continue;
     }
@@ -190,7 +208,8 @@ export async function escalateOverdueCrises(
       continue;
     }
     try {
-      store.markNotified(item.escalationId, now);
+      const noted = store.markNotified(item.escalationId, now);
+      if (isThenable(noted)) await noted;
     } catch {
       // The row stays unnotified, so the next sweep retries the notice.
     }
