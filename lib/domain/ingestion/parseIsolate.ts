@@ -255,16 +255,18 @@ function writeStdin(stdin: NodeJS.WritableStream, payload: Buffer): Promise<void
       cleanup();
       reject(err);
     };
-    const onFinish = () => {
+    const onDone = () => {
       cleanup();
       resolve();
     };
     const cleanup = () => {
       stdin.off("error", onError);
-      stdin.off("finish", onFinish);
+      stdin.off("finish", onDone);
+      stdin.off("close", onDone);
     };
     stdin.on("error", onError);
-    stdin.on("finish", onFinish);
+    stdin.on("finish", onDone);
+    stdin.on("close", onDone);
     if (stdin.write(payload)) stdin.end();
     else stdin.once("drain", () => stdin.end());
   });

@@ -330,7 +330,6 @@ export function abortableSleep(ms: number, signal?: AbortSignal | null): Promise
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    timer.unref?.();
 
     function onAbort(): void {
       clearTimeout(timer);
