@@ -1,6 +1,6 @@
 # Agent operational dashboard
 
-Version 1. In-process series only. This document does not add an HTTP metrics route, a scrape port, or an exporter. `buildOperationalSnapshot` in `lib/domain/agent/operationalDashboard.ts` is the read-only view of `MemoryAgentTelemetry`.
+Version 1. In-process series only. This document does not add an HTTP metrics route, a scrape port, or an exporter. `buildOperationalSnapshot` in `lib/domain/agent/observability.ts` is the read-only view of `MemoryAgentTelemetry`.
 
 Tool latency and workflow latency are separate series. A workflow span includes the time of its one tool call; that time is not added again into the tool histogram.
 

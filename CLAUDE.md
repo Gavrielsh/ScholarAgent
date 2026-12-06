@@ -96,16 +96,15 @@ lib/security/                Cross-cutting, enforced independently of any domain
   extractUser.ts             JWT proves identity (`sub`) only; tier comes from `users`
 
 lib/domain/
-  agent/    toolRegistry.ts (typed registry; not imported by the chat path),
-            policyEngine.ts (argument rules; pure, no database),
-            organizationalTools.ts (six stub tools),
-            approvalGate.ts (opt-in single-use approval; in-memory until wired),
-            crisisEscalation.ts (opt-in receipt, SLA, and fallback; not on the live handoff),
-            organizationalReports.ts (opt-in aggregate for staff summary; not the live daily report),
-            telemetry.ts (in-process spans; not lib/core/telemetry.ts and not an exporter),
-            operationalDashboard.ts (read-only snapshot of those spans),
-            pgApprovalStore.ts / pgCrisisStore.ts (durable receipts; hash and users.id only),
-            productionRegistry.ts / liveOperations.ts (real executors; RAG baseline stays in rag.ts),
+  agent/    approvals.ts (input hash, approval rules, decideApproval, memory + Postgres stores;
+              single-use approved -> consumed; hash and users.id only),
+            crisis.ts (receipt, acknowledge/resolve, fallback SLA sweep, memory + Postgres stores),
+            observability.ts (in-process spans, not lib/core/telemetry.ts and not an exporter;
+              operational snapshot; opt-in aggregate for staff summary),
+            tools.ts (policy engine, typed registry + invoke, six tools, production registry,
+              live wiring; RAG baseline stays in rag.ts). Dependency flow is one-way:
+              guards <- observability <- approvals <- crisis <- tools,
+            guards.ts (exact 0..3 tier check, record and thenable predicates),
             workflows/ (five deterministic workflows; not imported by the chat path)
   chat/     agent.ts (lexical intent routing + bounded admin handlers),
             rag.ts (baseline RAG), llm.ts (all four providers, token usage),
@@ -359,7 +358,8 @@ lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterat
                       irMetrics, queue, workerLease, telemetry (incl. cost pricing + metadata-only traces),
                       logger (redaction), http/readBodyWithLimit
 lib/security/         auth, crypto, guardrails
-lib/domain/agent/     toolRegistry, policyEngine, workflows, approvalGate, crisisEscalation, organizationalReports, agentTelemetry, pgStores, productionRegistry
+lib/domain/agent/     approvals, crisis, approvals.crisis.pgStores, observability.telemetry, observability.reports,
+                      tools.registry, tools.policy, tools.production, workflows
 lib/domain/chat/      agent, knowledgeGaps, rag, groundedness, promptFence, generationLeakage, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
                       parseIsolate, uploadJob, worker, rerankProvider

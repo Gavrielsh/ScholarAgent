@@ -212,7 +212,7 @@ export async function startWorker(role: WorkerRole): Promise<void> {
             logError("outbox_sweep_failed", err);
           }
           try {
-            const operations = await import("@/lib/domain/agent/liveOperations");
+            const operations = await import("@/lib/domain/agent/tools");
             await operations.sweepCrisisFallbacks();
           } catch (err) {
             logError("crisis_sweep_failed", err);

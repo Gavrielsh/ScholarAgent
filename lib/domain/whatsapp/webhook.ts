@@ -491,7 +491,7 @@ async function handleInboundMessage(
 
   if (safety.action === "handoff" || safety.action === "block") {
     if (safety.action === "handoff") {
-      const { recordDistressHandoff } = await import("@/lib/domain/agent/liveOperations");
+      const { recordDistressHandoff } = await import("@/lib/domain/agent/tools");
       await recordDistressHandoff({
         userId: userContext.userId,
         permissionLevel: userContext.permissionLevel,

@@ -65,7 +65,7 @@ import {
   getLiveToolRegistry,
   operationalRequestId,
   recordDistressHandoff,
-} from "@/lib/domain/agent/liveOperations";
+} from "@/lib/domain/agent/tools";
 import {
   containsMandatoryHandoffSignals,
   MANDATORY_HANDOFF_RESPONSE_HE,
