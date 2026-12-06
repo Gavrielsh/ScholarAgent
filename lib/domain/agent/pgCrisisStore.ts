@@ -1,6 +1,6 @@
 // Postgres CrisisStore. Open, acknowledge, resolve, and the fallback sweep all
-// run as scholaragent_app. The sweep actor is an L0 GUC, not a person, and the
-// notice it returns has no user id and no message text.
+// run as scholaragent_app. The sweep actor is an L0 GUC, not a person. A notice
+// carries the opaque users.id and the permission level, never a phone or message text.
 
 import type { QueryResultRow } from "pg";
 
@@ -68,7 +68,7 @@ SELECT escalation_id, status, requester_user_id, requester_permission_level, fal
 `;
 
 const OVERDUE_SQL = `
-SELECT escalation_id, requester_permission_level
+SELECT escalation_id, requester_user_id, requester_permission_level
   FROM crisis_escalations
  WHERE (status = 'open' AND ack_deadline_at <= now())
     OR (status = 'escalated_fallback' AND fallback_notified_at IS NULL)
@@ -81,7 +81,7 @@ UPDATE crisis_escalations
  WHERE escalation_id = $1::uuid
    AND status = 'open'
    AND ack_deadline_at <= now()
-RETURNING escalation_id, requester_permission_level
+RETURNING escalation_id, requester_user_id, requester_permission_level
 `;
 
 const NOTIFIED_SQL = `
@@ -102,6 +102,16 @@ interface IdRow extends QueryResultRow {
 
 function isLevel(value: unknown): value is AccessLevel {
   return value === 0 || value === 1 || value === 2 || value === 3;
+}
+
+function toNotice(row: IdRow): CrisisNotice | undefined {
+  if (typeof row.requester_user_id !== "string" || row.requester_user_id.length === 0) return undefined;
+  if (!isLevel(row.requester_permission_level)) return undefined;
+  return {
+    escalationId: row.escalation_id,
+    requesterUserId: row.requester_user_id,
+    requesterPermissionLevel: row.requester_permission_level,
+  };
 }
 
 export function createPgCrisisStore(options?: { transaction?: ApprovalTransaction }): CrisisStore {
@@ -161,37 +171,21 @@ export function createPgCrisisStore(options?: { transaction?: ApprovalTransactio
     async overdue(): Promise<readonly CrisisNotice[]> {
       const listed = await transaction(CRISIS_SWEEP_ACTOR_ID, 0, (client) => client.query<IdRow>(OVERDUE_SQL));
       return listed.rows.flatMap((row) => {
-        if (!isLevel(row.requester_permission_level)) return [];
-        return [{ escalationId: row.escalation_id, requesterPermissionLevel: row.requester_permission_level }];
+        const notice = toNotice(row);
+        return notice ? [notice] : [];
       });
     },
 
     async markFallback(escalationId): Promise<CrisisFallbackMark> {
       return transaction(CRISIS_SWEEP_ACTOR_ID, 0, async (client) => {
         const updated = await client.query<IdRow>(FALLBACK_SQL, [escalationId]);
-        const row = updated.rows[0];
-        if (row && isLevel(row.requester_permission_level)) {
-          return {
-            notify: true,
-            notice: {
-              escalationId: row.escalation_id,
-              requesterPermissionLevel: row.requester_permission_level,
-            },
-          };
-        }
+        const created = updated.rows[0] ? toNotice(updated.rows[0]) : undefined;
+        if (created) return { notify: true, notice: created };
         const existing = await read(client, escalationId);
-        if (
-          !existing ||
-          existing.status !== "escalated_fallback" ||
-          existing.fallback_notified_at != null ||
-          !isLevel(existing.requester_permission_level)
-        ) {
+        const notice = existing ? toNotice(existing) : undefined;
+        if (!existing || !notice || existing.status !== "escalated_fallback" || existing.fallback_notified_at != null) {
           return { notify: false };
         }
-        const notice = {
-          escalationId: existing.escalation_id,
-          requesterPermissionLevel: existing.requester_permission_level,
-        };
         return { notify: true, notice };
       });
     },

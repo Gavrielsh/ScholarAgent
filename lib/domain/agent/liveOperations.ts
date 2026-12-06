@@ -91,7 +91,7 @@ export async function sweepCrisisFallbacks(): Promise<void> {
         return livePorts.alertCrisis({
           kind: "fallback",
           escalationId: notice.escalationId,
-          requesterUserId: notice.escalationId,
+          requesterUserId: notice.requesterUserId,
           requesterPermissionLevel: notice.requesterPermissionLevel,
         });
       },

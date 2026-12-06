@@ -146,6 +146,7 @@ describe("postgres agent stores", () => {
               rows: [
                 {
                   escalation_id: row.escalation_id,
+                  requester_user_id: row.requester_user_id,
                   requester_permission_level: row.requester_permission_level,
                 },
               ],
@@ -177,7 +178,11 @@ describe("postgres agent stores", () => {
     expect(again).toMatchObject({ deduped: true, escalationId: opened.escalationId });
     const marked = await store.markFallback(opened.escalationId, Date.now());
     expect(marked.notify).toBe(true);
-    expect(marked.notice).toEqual({ escalationId: opened.escalationId, requesterPermissionLevel: 3 });
+    expect(marked.notice).toEqual({
+      escalationId: opened.escalationId,
+      requesterUserId: REQUESTER,
+      requesterPermissionLevel: 3,
+    });
     expect(JSON.stringify(rows)).not.toContain(SECRET_PHONE);
   });
 });

@@ -405,7 +405,8 @@ describe("crisis escalation", () => {
       notifyFallback(notice) {
         calls.push(notice.escalationId);
         expect(notice.requesterPermissionLevel).toBe(3);
-        expect(Object.keys(notice).sort()).toEqual(["escalationId", "requesterPermissionLevel"]);
+        expect(notice.requesterUserId).toBe(USER_ID);
+        expect(Object.keys(notice).sort()).toEqual(["escalationId", "requesterPermissionLevel", "requesterUserId"]);
       },
     };
     await escalateOverdueCrises(store, 1_000_999, notifier);

@@ -34,10 +34,10 @@ export interface CrisisRecord {
 }
 
 export interface CrisisNotice {
+  requesterUserId: string;
   escalationId: string;
   requesterPermissionLevel: AccessLevel;
 }
-
 export interface CrisisOpenResult {
   escalationId: string;
   deduped: boolean;
@@ -308,6 +308,7 @@ export class MemoryCrisisStore implements CrisisStore {
       const unnotified = row.status === "escalated_fallback" && row.fallbackNotifiedAt === undefined;
       if (!dueOpen && !unnotified) continue;
       notices.push({
+        requesterUserId: row.requesterUserId,
         escalationId: row.escalationId,
         requesterPermissionLevel: row.requesterPermissionLevel,
       });
@@ -320,6 +321,7 @@ export class MemoryCrisisStore implements CrisisStore {
     if (!row) return { notify: false };
     const notice = {
       escalationId: row.escalationId,
+      requesterUserId: row.requesterUserId,
       requesterPermissionLevel: row.requesterPermissionLevel,
     };
     if (row.status === "escalated_fallback") {
