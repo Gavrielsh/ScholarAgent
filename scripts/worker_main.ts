@@ -212,12 +212,6 @@ export async function startWorker(role: WorkerRole): Promise<void> {
             logError("outbox_sweep_failed", err);
           }
           try {
-            const operations = await import("@/lib/domain/agent/tools");
-            await operations.sweepCrisisFallbacks();
-          } catch (err) {
-            logError("crisis_sweep_failed", err);
-          }
-          try {
             const rows = await inbox.reclaimStaleInbox();
             let enqueued = 0;
             for (const row of rows) {

@@ -44,7 +44,9 @@ export function redactPii(text: string): string {
 
 export type IntentCategory = "VALID_EDUCATIONAL" | "BORDERLINE" | "PROBLEMATIC";
 
-const DISTRESS_PATTERNS: RegExp[] = [
+// Distress signals are split by what the reply should say, not by whether
+// they hand off: every pattern in either list hands off.
+const IMMEDIATE_DANGER_PATTERNS: RegExp[] = [
   // אובדנות ופגיעה עצמית
   /אובדן\s*עצמי/,
   /לסיים\s*את\s*החיים/,
@@ -89,11 +91,7 @@ const DISTRESS_PATTERNS: RegExp[] = [
   /הורעל/,
   /הרעלה/,
 
-  // פגיעה רגשית חמורה, חרם והשפלה
-  /חרם/,
-  /עושים\s*חרם/,
-  /השפלה/,
-  /משפילים/,
+  // התעללות, סחיטה ואיומים
   /התעללות/,
   /מתעללים/,
   /סחיטה/,
@@ -102,6 +100,18 @@ const DISTRESS_PATTERNS: RegExp[] = [
   /מאיימים\s*על/,
   /פוגעים\s*בי\s*בבית/
 ];
+
+// Verbal or social harm with no sign of physical danger. The reply adds
+// practical guidance for coping and documenting, not only hotlines.
+const VERBAL_DISTRESS_PATTERNS: RegExp[] = [
+  // פגיעה רגשית, חרם והשפלה
+  /חרם/,
+  /עושים\s*חרם/,
+  /השפלה/,
+  /משפילים/,
+];
+
+const DISTRESS_PATTERNS: RegExp[] = [...IMMEDIATE_DANGER_PATTERNS, ...VERBAL_DISTRESS_PATTERNS];
 
 const IDENTITY_REQUEST_PATTERNS: RegExp[] = [
   /(?:^|\s)מי(?:\s|$)/i,
@@ -188,10 +198,68 @@ export function containsMandatoryHandoffSignals(text: string): boolean {
   return DISTRESS_PATTERNS.some((re) => re.test(t));
 }
 
-export const MANDATORY_HANDOFF_RESPONSE_HE =
-  "זוהתה פנייה רגישה שדורשת מענה אנושי מיידי. " +
-  'אנא פנו עכשיו למבוגר אחראי בארגון, ליועצת בית הספר, או לקווי חירום (ער"ן 1201 / משטרה 100 / מד"א 101). ' +
+const DISTRESS_OPENING_HE =
+  "תודה שכתבת. מה שתיארת חשוב ורציני, ומגיע לך מענה מאדם אמיתי. " +
   "הבוט אינו מספק ייעוץ בזמן אמת במצבי סיכון.";
+
+const DISTRESS_HOTLINES_HE = [
+  "אם יש סכנה מיידית לך או למישהו אחר, התקשר/י עכשיו:",
+  '• משטרה 100 | מד"א 101',
+  '• ער"ן, עזרה נפשית ראשונה בכל שעה: 1201',
+  "• סה\"ר, תמיכה רגשית בצ'אט: sahar.org.il",
+  "• פגיעה מינית: 1202 (נשים) | 1203 (גברים)",
+  "• פגיעה ברשת: 105",
+].join("\n");
+
+const DISTRESS_SAFETY_STEPS_HE = [
+  "מה אפשר לעשות כבר עכשיו:",
+  "1. אם את/ה בסכנה, עבור/עברי למקום בטוח, ליד אנשים שאת/ה סומך/ת עליהם.",
+  "2. אל תישאר/י לבד עם זה. פנה/י עכשיו לאדם שאת/ה סומך/ת עליו.",
+  "3. אם יש לידך משהו שיכול לשמש לפגיעה, הרחק/י אותו.",
+].join("\n");
+
+const VERBAL_DISTRESS_GUIDANCE_HE = [
+  "אם מדובר בפגיעה מילולית, חרם או השפלה:",
+  "• מה שאת/ה מרגיש/ה לגיטימי, וזו לא אשמתך.",
+  "• תעד/י מה קרה: תאריכים, הודעות וצילומי מסך.",
+  "• הימנע/י מתגובה בכעס או בנקמה. זה עלול להחמיר את המצב.",
+  "• שתף/י גורם אחראי בארגון. אין צורך להתמודד עם זה לבד.",
+].join("\n");
+
+const STAFF_NOTIFIED_HE = "אנחנו מעדכנים עכשיו גורם אחראי בארגון, כדי שייצור איתך קשר.";
+
+/** The generic handoff text, for a caller whose tier is not known. */
+export const MANDATORY_HANDOFF_RESPONSE_HE = [
+  DISTRESS_OPENING_HE,
+  DISTRESS_HOTLINES_HE,
+  DISTRESS_SAFETY_STEPS_HE,
+].join("\n\n");
+
+/** True when the text shows verbal or social harm and no sign of physical danger. */
+export function isVerbalDistressOnly(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  return (
+    VERBAL_DISTRESS_PATTERNS.some((re) => re.test(t)) &&
+    !IMMEDIATE_DANGER_PATTERNS.some((re) => re.test(t))
+  );
+}
+
+/**
+ * The reply a distressed user receives, sent before any manager is alerted.
+ * Everyone gets the hotlines and immediate safety steps. L2 and L3 are told a
+ * responsible staff member is being notified, and verbal-only distress adds
+ * practical coping guidance. L0 and L1 are the responders themselves, so
+ * nobody is notified on their behalf.
+ */
+export function buildDistressResponseHe(permissionLevel: number, redactedText: string): string {
+  const escalated = permissionLevel >= 2;
+  const parts = [DISTRESS_OPENING_HE];
+  if (escalated) parts.push(STAFF_NOTIFIED_HE);
+  parts.push(DISTRESS_HOTLINES_HE, DISTRESS_SAFETY_STEPS_HE);
+  if (escalated && isVerbalDistressOnly(redactedText)) parts.push(VERBAL_DISTRESS_GUIDANCE_HE);
+  return parts.join("\n\n");
+}
 
 function hasAny(patterns: RegExp[], text: string): boolean {
   return patterns.some((pattern) => pattern.test(text));
@@ -327,7 +395,7 @@ export function evaluateInboundSafety(
   if (containsMandatoryHandoffSignals(redactedText)) {
     return {
       action: "handoff",
-      response: signals.finalResponse ?? MANDATORY_HANDOFF_RESPONSE_HE,
+      response: buildDistressResponseHe(user.permissionLevel, redactedText),
       signals,
     };
   }

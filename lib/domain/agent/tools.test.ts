@@ -1,6 +1,7 @@
 // Tests for tools.ts and guards.ts: exact tier validation, the policy engine,
 // the registry and invoke path, the six tools, the production registry, and
-// the live wiring (transactions, alerts, and retrieval are mocked).
+// the live wiring (transactions, the summary model, alerts, and retrieval are
+// mocked).
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -25,9 +26,9 @@ import {
   classificationCoversCaller,
   createOrganizationalRegistry,
   createToolRegistry,
-  decideLiveApproval,
   DISPLAY_NAME_MAX,
   escalateCrisisTool,
+  escalateDistress,
   evaluatePolicy,
   getLiveToolRegistry,
   ingestDocumentTool,
@@ -37,13 +38,11 @@ import {
   outranksManagedLevel,
   type PolicyDecision,
   type ProductionPorts,
-  recordDistressHandoff,
   REQUEST_ID_MAX,
   rolesForMaxPermission,
   SEARCH_QUERY_MAX,
   searchKnowledgeTool,
   staffSummaryTool,
-  sweepCrisisFallbacks,
   TOOL_NAMES,
   type ToolContext,
   type ToolName,
@@ -52,14 +51,15 @@ import {
   UPLOAD_JOB_ID_MAX,
   userHistoryTool,
 } from "@/lib/domain/agent/tools";
-import { canManagePermissionLevel } from "@/lib/domain/chat/agent";
+import { getLlmAdapter } from "@/lib/domain/chat/llm";
+import { fetchTodayChatHistoryForPhone, findUsersByDisplayName } from "@/lib/domain/chat/session/adminHistory";
 import {
   retrieveSimilarDocuments,
   retrieveSimilarDocumentsBypassRls,
 } from "@/lib/domain/ingestion/retrieval";
 import { enqueueHttpUploadJob } from "@/lib/domain/ingestion/worker";
 import { sendWhatsAppTextMessage } from "@/lib/domain/whatsapp/client";
-import { canClassifyAtLevel, listResponderPhones, lookupPhoneByUserId } from "@/lib/security/auth";
+import { canClassifyAtLevel, listResponderPhones } from "@/lib/security/auth";
 
 jest.mock("@/lib/core/db", () => ({
   ...jest.requireActual("@/lib/core/db"),
@@ -69,7 +69,6 @@ jest.mock("@/lib/core/db", () => ({
 jest.mock("@/lib/security/auth", () => ({
   ...jest.requireActual("@/lib/security/auth"),
   listResponderPhones: jest.fn(),
-  lookupPhoneByUserId: jest.fn(),
 }));
 jest.mock("@/lib/domain/whatsapp/client", () => ({
   ...jest.requireActual("@/lib/domain/whatsapp/client"),
@@ -81,8 +80,25 @@ jest.mock("@/lib/domain/ingestion/retrieval", () => ({
   retrieveSimilarDocumentsBypassRls: jest.fn(),
 }));
 jest.mock("@/lib/domain/ingestion/worker", () => ({ enqueueHttpUploadJob: jest.fn() }));
+jest.mock("@/lib/domain/chat/llm", () => ({
+  ...jest.requireActual("@/lib/domain/chat/llm"),
+  getLlmAdapter: jest.fn(),
+}));
+jest.mock("@/lib/domain/chat/session/adminHistory", () => ({
+  ...jest.requireActual("@/lib/domain/chat/session/adminHistory"),
+  findUsersByDisplayName: jest.fn(),
+  fetchTodayChatHistoryForPhone: jest.fn(),
+}));
 
 describe("agent guards", () => {
+  beforeEach(() => {
+    jest.spyOn(console, "log").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   const NOT_TIERS: unknown[] = [-1, 4, null, undefined, "0", 0.5, Number.NaN, true, [], {}];
 
   it("accepts exactly 0, 1, 2, and 3 as a tier", () => {
@@ -171,16 +187,32 @@ describe("policy engine", () => {
     return JSON.stringify(decision);
   }
 
-  it("uses the same comparisons as the live classification and management helpers", () => {
+  it("uses the same classification comparison as the live upload helper", () => {
     for (const caller of LEVELS) {
       for (const target of LEVELS) {
         expect(classificationCoversCaller(target, caller)).toBe(
           canClassifyAtLevel({ userId: "u", permissionLevel: caller, roleName: "r" }, target)
         );
-        expect(outranksManagedLevel(caller, target)).toBe(canManagePermissionLevel(caller, target));
-        if (target === 1 || target === 2 || target === 3) {
-          expect(target > caller).toBe(canManagePermissionLevel(caller, target));
-        }
+      }
+    }
+  });
+
+  it("is the one outranking rule: L0 manages L1–L3, an L1 never touches L0 or a peer L1", () => {
+    expect([0, 1, 2, 3].map((target) => outranksManagedLevel(0, target as AccessLevel))).toEqual([
+      false,
+      true,
+      true,
+      true,
+    ]);
+    expect([0, 1, 2, 3].map((target) => outranksManagedLevel(1, target as AccessLevel))).toEqual([
+      false,
+      false,
+      true,
+      true,
+    ]);
+    for (const requester of LEVELS) {
+      for (const target of LEVELS) {
+        if (target <= requester) expect(outranksManagedLevel(requester, target)).toBe(false);
       }
     }
   });
@@ -365,7 +397,12 @@ describe("policy engine", () => {
         ctx(0)
       ).reasonCode
     ).toBe("target_level_invalid");
-    expect(evaluatePolicy("manage_user", manageUserTool, { action: "list" }, ctx(1)).decision).toBe("allow");
+    expect(evaluatePolicy("manage_user", manageUserTool, { action: "list" }, ctx(0)).decision).toBe("allow");
+    expect(evaluatePolicy("manage_user", manageUserTool, { action: "list" }, ctx(1))).toEqual({
+      decision: "deny",
+      policyId: "manage_user.list",
+      reasonCode: "role_ceiling",
+    });
     expect(evaluatePolicy("manage_user", manageUserTool, { action: "delete", phone: SECRET_PHONE }, ctx(1))).toEqual({
       decision: "allow",
       policyId: "manage_user.delete",
@@ -433,7 +470,7 @@ describe("tool registry", () => {
     get_staff_summary: { date: "today" },
     get_user_history: { displayName: "Ada" },
     ingest_document: { uploadJobId: "job-1", classificationLevel: 3 },
-    manage_user: { action: "list" },
+    manage_user: { action: "add", displayName: "Ada", phone: "11111111", targetLevel: 3 },
     escalate_crisis: { reason: "distress" },
   };
 
@@ -898,6 +935,7 @@ describe("tool registry", () => {
     expect(line.message).toBe("Tool invocation finished.");
     expect(Object.keys(line.meta).sort()).toEqual([
       "decision",
+      "fault",
       "latencyMs",
       "outcome",
       "permissionLevel",
@@ -943,7 +981,7 @@ describe("tool registry", () => {
     });
     expect(await registry.invoke("get_user_history", { displayName: "Ada" }, caller(0))).toEqual({
       ok: true,
-      data: { matchCount: 0 },
+      data: { userFound: false, messageCount: 0 },
     });
     expect(
       await registry.invoke(
@@ -1185,42 +1223,54 @@ describe("tool registry", () => {
 describe("production organizational registry", () => {
   const USER_ID = "11111111-1111-4111-8111-111111111111";
   const SECRET_PHONE = "035550199";
-  const SECRET_TEXT = "OMEGA-7741 secret query";
+  const NOW = 1_700_000_100_000;
+  const MIDNIGHT = 1_700_000_000_000;
 
   function caller(level: 0 | 1 | 2 | 3): ToolContext {
     return { userId: USER_ID, permissionLevel: level, requestId: "req-1" };
   }
 
+  beforeEach(() => {
+    jest.spyOn(console, "log").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   function ports(overrides: Partial<ProductionPorts> = {}): ProductionPorts {
     return {
       retrieve: async () => 2,
-      loadTurns: async () => [
-        { userId: USER_ID, permissionLevel: 2, occurredAt: 1_700_000_000_000, content: SECRET_TEXT },
-      ],
-      historyCount: async () => 4,
+      loadStaffDay: async () => ({
+        windowStart: MIDNIGHT,
+        turns: [
+          { userId: USER_ID, permissionLevel: 2, occurredAt: MIDNIGHT + 10 },
+          { userId: "other", permissionLevel: 3, occurredAt: MIDNIGHT + 20 },
+        ],
+        transcript: "=== staff (L2) ===\n[user] hello",
+      }),
+      userHistory: async () => ({ userFound: false, messageCount: 0 }),
       listUsers: async () => [{ phone: SECRET_PHONE, displayName: "יעל", permissionLevel: 2 }],
       addUser: async () => true,
       deleteUser: async () => "deleted",
       acceptUpload: async () => undefined,
-      alertCrisis: async () => undefined,
       ...overrides,
     };
   }
 
-  it("advertises action-level approval without marking every call as required", () => {
+  it("advertises action-level approval only on the ingest tool", () => {
     expect(manageUserTool.requiresApproval).toBe(false);
     expect(ingestDocumentTool.requiresApproval).toBe(false);
-    expect(manageUserTool.approvalScope).toBe("action");
+    expect(manageUserTool.approvalScope).toBeUndefined();
     expect(ingestDocumentTool.approvalScope).toBe("action");
     const listed = createOrganizationalRegistry().listToolsForRole(0);
-    expect(listed.find((tool) => tool.name === "manage_user")?.approvalScope).toBe("action");
-    expect(listed.find((tool) => tool.name === "search_knowledge")?.approvalScope).toBeUndefined();
+    expect(listed.find((tool) => tool.name === "manage_user")?.approvalScope).toBeUndefined();
+    expect(listed.find((tool) => tool.name === "ingest_document")?.approvalScope).toBe("action");
   });
 
-  it("counts only RLS-scoped retrieval and drops message text from the report", async () => {
+  it("counts only RLS-scoped retrieval and never reaches the bypass path", async () => {
     const source = readFileSync(join(process.cwd(), "lib/domain/agent/tools.ts"), "utf8");
     expect(source).not.toContain("Bypass");
-    expect(source).not.toContain("querySimilarDocumentsBypassRls");
     let seenLevel = -1;
     const registry = buildProductionRegistry({
       ports: ports({
@@ -1229,42 +1279,129 @@ describe("production organizational registry", () => {
           return 3;
         },
       }),
-      reportNow: () => 1_700_000_100_000,
     });
-    const search = await registry.invoke("search_knowledge", { query: "hello" }, caller(2));
-    expect(search).toEqual({ ok: true, data: { matchCount: 3 } });
+    expect(await registry.invoke("search_knowledge", { query: "hello" }, caller(2))).toEqual({
+      ok: true,
+      data: { matchCount: 3 },
+    });
     expect(seenLevel).toBe(2);
-    const summary = await registry.invoke("get_staff_summary", { date: "today" }, caller(0));
-    expect(summary.ok).toBe(true);
-    expect(JSON.stringify(summary)).not.toContain(SECRET_TEXT);
-    const history = await registry.invoke("get_user_history", { displayName: "יעל" }, caller(0));
-    expect(history).toEqual({ ok: true, data: { matchCount: 4 } });
-    expect(JSON.stringify(history)).not.toContain(SECRET_PHONE);
   });
 
-  it("keeps a crisis handoff when the responder alert throws", async () => {
-    const registry = createOrganizationalRegistry({
-      crisis: new MemoryCrisisStore({ now: () => 1_700_000_000_000 }),
-      onCrisisOpen() {
-        throw new Error(`notify exploded ${SECRET_TEXT} ${SECRET_PHONE}`);
+  it("builds the staff summary and its transcript from one load, from local midnight", async () => {
+    const loads: number[] = [];
+    const registry = buildProductionRegistry({
+      ports: ports({
+        loadStaffDay: async (level) => {
+          loads.push(level);
+          return ports().loadStaffDay(level);
+        },
+      }),
+      reportNow: () => NOW,
+    });
+    const summary = await registry.invoke("get_staff_summary", { date: "today" }, caller(1));
+    expect(loads).toEqual([1]);
+    expect(summary).toEqual({
+      ok: true,
+      data: {
+        scope: "staff",
+        allowedLevels: [2, 3],
+        turnCount: 2,
+        activeUsersCount: 2,
+        byPermissionLevel: { "2": 1, "3": 1 },
+        windowStart: MIDNIGHT,
+        windowEnd: NOW,
+        generatedAt: NOW,
+        transcript: "=== staff (L2) ===\n[user] hello",
       },
     });
-    const opened = await registry.invoke("escalate_crisis", { reason: "distress" }, caller(3));
-    expect(opened).toMatchObject({ ok: true, data: { handedOff: true, fault: "notifier_fault" } });
-    expect(JSON.stringify(opened)).not.toContain(SECRET_TEXT);
-    expect(JSON.stringify(opened)).not.toContain(SECRET_PHONE);
-    expect(JSON.stringify(opened)).not.toContain("notify exploded");
+
+    const failing = buildProductionRegistry({
+      ports: ports({
+        loadStaffDay: async () => {
+          throw new Error(`db down ${SECRET_PHONE}`);
+        },
+      }),
+    });
+    const failed = await failing.invoke("get_staff_summary", { date: "today" }, caller(0));
+    expect(failed).toEqual({ ok: false, code: "HANDLER_FAILED" });
+    expect(JSON.stringify(failed)).not.toContain(SECRET_PHONE);
+  });
+
+  it("tells a missing user apart from a user who was silent today", async () => {
+    const statuses = [
+      { userFound: false, messageCount: 0 },
+      { userFound: true, messageCount: 0 },
+      { userFound: true, messageCount: 2, transcript: "[09:00] משתמש: שלום" },
+    ];
+    for (const status of statuses) {
+      const registry = buildProductionRegistry({ ports: ports({ userHistory: async () => status }) });
+      expect(await registry.invoke("get_user_history", { displayName: "יעל" }, caller(0))).toEqual({
+        ok: true,
+        data: status,
+      });
+    }
+  });
+
+  it("denies the directory to L1 in the policy, before the handler runs", async () => {
+    let listed = 0;
+    const registry = buildProductionRegistry({
+      ports: ports({
+        listUsers: async () => {
+          listed += 1;
+          return [{ phone: SECRET_PHONE, displayName: "יעל", permissionLevel: 2 }];
+        },
+      }),
+    });
+    expect(await registry.invoke("manage_user", { action: "list" }, caller(1))).toEqual({
+      ok: false,
+      code: "POLICY_DENIED",
+      policyId: "manage_user.list",
+      reasonCode: "role_ceiling",
+    });
+    expect(listed).toBe(0);
+    expect(await registry.invoke("manage_user", { action: "list" }, caller(0))).toMatchObject({
+      ok: true,
+      data: { outcome: "accepted", directory: [{ phone: SECRET_PHONE }] },
+    });
+  });
+
+  it("adds and deletes directly for L0 and L1 and reports each outcome", async () => {
+    const registry = buildProductionRegistry({
+      ports: ports({
+        addUser: async (phone) => phone !== SECRET_PHONE,
+        deleteUser: async (phone) => (phone === SECRET_PHONE ? "not_found" : "forbidden"),
+      }),
+    });
+    const add = { action: "add" as const, displayName: "Ada", phone: "0541234567", targetLevel: 2 as const };
+    for (const level of [0, 1] as const) {
+      expect(await registry.invoke("manage_user", add, caller(level))).toEqual({
+        ok: true,
+        data: { outcome: "accepted" },
+      });
+    }
+    expect(await registry.invoke("manage_user", { ...add, phone: SECRET_PHONE }, caller(0))).toEqual({
+      ok: true,
+      data: { outcome: "denied" },
+    });
+    expect(await registry.invoke("manage_user", { action: "delete", phone: SECRET_PHONE }, caller(1))).toEqual({
+      ok: true,
+      data: { outcome: "not_found" },
+    });
+    expect(await registry.invoke("manage_user", { action: "delete", phone: "0541234567" }, caller(1))).toEqual({
+      ok: true,
+      data: { outcome: "denied" },
+    });
   });
 });
 
 describe("live operations wiring", () => {
   const LIVE_USER = "11111111-1111-4111-8111-111111111111";
-  const LIVE_APPROVER = "22222222-2222-4222-8222-222222222222";
   const LIVE_ESCALATION = "44444444-4444-4444-8444-444444444444";
-  const LIVE_SWEEP_ACTOR = "00000000-0000-4000-8000-000000000001";
   const REQUESTER_PHONE = "972509999999";
-  const RESPONDER_PHONE = "972500000001";
-  const FALLBACK_BODY = "פניית מצוקה לא אושרה בתוך חמש דקות.";
+  const RESPONDER_PHONES = ["972500000001", "972500000002"];
+  const VERBATIM = "עושים לי חרם בעבודה, המספר שלי 0509999999";
+  const REDACTED = "עושים לי חרם בעבודה, המספר שלי [PHONE_REDACTED]";
+  const SUMMARY = "הפונה מתאר חרם בעבודה. אין סימן לסכנה מיידית.";
 
   type Handler = (text: string, params: unknown[]) => unknown[] | undefined;
 
@@ -1299,21 +1436,44 @@ describe("live operations wiring", () => {
     return opened;
   }
 
+  const insertsReceipt: Handler = (text) =>
+    text.includes("INSERT INTO crisis_escalations") ? [{ escalation_id: LIVE_ESCALATION, status: "open" }] : [];
+
+  function distress(level: 0 | 1 | 2 | 3, messageId: string | null = "wamid-1") {
+    return {
+      userId: LIVE_USER,
+      permissionLevel: level,
+      messageId,
+      phone: REQUESTER_PHONE,
+      displayName: "יעל לוינסקי",
+      verbatimText: VERBATIM,
+      redactedText: REDACTED,
+    };
+  }
+
   function liveCaller(level: 0 | 1 | 2 | 3, requestId = "req-live") {
     return { userId: LIVE_USER, permissionLevel: level, requestId };
   }
 
+  let generateText: jest.Mock;
   let errorSpy: jest.SpyInstance;
+
+  function errorLines(): Array<{ event: string; message: string; meta?: Record<string, unknown> }> {
+    return errorSpy.mock.calls.map((call) => JSON.parse(String(call[0])));
+  }
 
   beforeEach(() => {
     jest.mocked(withUserTransaction).mockReset();
     jest.mocked(withRlsTransaction).mockReset();
-    jest.mocked(listResponderPhones).mockReset().mockResolvedValue([RESPONDER_PHONE]);
-    jest.mocked(lookupPhoneByUserId).mockReset().mockResolvedValue(REQUESTER_PHONE);
+    jest.mocked(listResponderPhones).mockReset().mockResolvedValue([...RESPONDER_PHONES]);
     jest.mocked(sendWhatsAppTextMessage).mockReset().mockResolvedValue(undefined);
     jest.mocked(retrieveSimilarDocuments).mockReset().mockResolvedValue([]);
     jest.mocked(retrieveSimilarDocumentsBypassRls).mockReset();
     jest.mocked(enqueueHttpUploadJob).mockReset().mockResolvedValue("job");
+    jest.mocked(findUsersByDisplayName).mockReset();
+    jest.mocked(fetchTodayChatHistoryForPhone).mockReset();
+    generateText = jest.fn().mockResolvedValue(SUMMARY);
+    jest.mocked(getLlmAdapter).mockReset().mockReturnValue({ generateText } as never);
     jest.spyOn(console, "log").mockImplementation(() => undefined);
     errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined);
   });
@@ -1322,103 +1482,121 @@ describe("live operations wiring", () => {
     jest.restoreAllMocks();
   });
 
-  it("passes a safe message id through and hashes anything else to an opaque id", () => {
+  it("keeps a safe message id, hashes an unsafe one, and gives a missing id a fresh UUID", () => {
     expect(operationalRequestId("wamid_ABC-123")).toBe("wamid_ABC-123");
-    for (const unsafe of [`+${REQUESTER_PHONE}`, "a".repeat(65), "x y", "", null, undefined]) {
+    for (const unsafe of [`+${REQUESTER_PHONE}`, "a".repeat(65), "x y"]) {
       const id = operationalRequestId(unsafe);
       expect(id).toMatch(/^[0-9a-f]{32}$/);
       expect(id).not.toContain(REQUESTER_PHONE);
     }
     expect(operationalRequestId("x y")).toBe(operationalRequestId("x y"));
-    expect(operationalRequestId(null)).toBe(operationalRequestId(undefined));
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    for (const missing of [null, undefined, ""]) expect(operationalRequestId(missing)).toMatch(uuid);
+    expect(operationalRequestId(null)).not.toBe(operationalRequestId(null));
   });
 
-  it("opens the distress receipt inside the requester's user transaction with an opaque id", async () => {
-    const opened = routeTransactions((text) =>
-      text.includes("INSERT INTO crisis_escalations") ? [{ escalation_id: LIVE_ESCALATION, status: "open" }] : []
-    );
-    await recordDistressHandoff({ userId: LIVE_USER, permissionLevel: 3, messageId: "wamid-1" });
+  it("does not record or alert for an L0 or L1 requester", async () => {
+    const opened = routeTransactions(insertsReceipt);
+    for (const level of [0, 1] as const) {
+      expect(await escalateDistress(distress(level))).toBe("not_escalated");
+    }
+    expect(opened).toEqual([]);
+    expect(listResponderPhones).not.toHaveBeenCalled();
+    expect(sendWhatsAppTextMessage).not.toHaveBeenCalled();
+    expect(generateText).not.toHaveBeenCalled();
+  });
 
+  it("records one receipt as the requester and alerts every L0 and L1 once with name, phone, summary, and text", async () => {
+    const opened = routeTransactions(insertsReceipt);
+    expect(await escalateDistress(distress(3))).toBe("alerted");
+
+    expect(opened).toHaveLength(1);
     expect(opened[0]).toMatchObject({ userId: LIVE_USER, level: 3 });
-    expect(opened[0].params[0]).toEqual([LIVE_USER, 3, "wamid-1", 300]);
+    expect(opened[0].params[0]).toEqual([LIVE_USER, 3, "wamid-1"]);
     expect(JSON.stringify(opened.map((tx) => tx.params))).not.toContain(REQUESTER_PHONE);
-    expect(sendWhatsAppTextMessage).toHaveBeenCalledTimes(1);
-    expect(jest.mocked(sendWhatsAppTextMessage).mock.calls[0][0].to).toBe(RESPONDER_PHONE);
+
+    expect(generateText).toHaveBeenCalledTimes(1);
+    const prompt = JSON.stringify(generateText.mock.calls[0][0].messages);
+    expect(prompt).toContain("[PHONE_REDACTED]");
+    expect(prompt).not.toContain("0509999999");
+
+    const sends = jest.mocked(sendWhatsAppTextMessage).mock.calls.map((call) => call[0]);
+    expect(sends.map((send) => send.to).sort()).toEqual(RESPONDER_PHONES);
+    const body = sends[0].body;
+    expect(body).toContain("יעל לוינסקי");
+    expect(body).toContain(REQUESTER_PHONE);
+    expect(body).toContain(SUMMARY);
+    expect(body).toContain(VERBATIM);
+    expect(sends.every((send) => send.body === body)).toBe(true);
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain("0509999999");
   });
 
-  it("never throws from the distress path, and still hands off when the store fails", async () => {
-    jest.mocked(withUserTransaction).mockRejectedValue(new Error(`db down ${REQUESTER_PHONE}`));
-    await expect(
-      recordDistressHandoff({ userId: LIVE_USER, permissionLevel: 2, messageId: null })
-    ).resolves.toBeUndefined();
-    const result = await getLiveToolRegistry().invoke("escalate_crisis", { reason: "distress" }, liveCaller(2));
-    expect(result).toEqual({ ok: true, data: { handedOff: true, fault: "store_fault" } });
+  it("sends every alert in parallel rather than one after another", async () => {
+    routeTransactions(insertsReceipt);
+    const releases: Array<() => void> = [];
+    jest.mocked(sendWhatsAppTextMessage).mockImplementation(
+      () => new Promise<void>((resolve) => releases.push(resolve))
+    );
+    const pending = escalateDistress(distress(2));
+    for (let attempt = 0; attempt < 20 && releases.length < 2; attempt += 1) await Promise.resolve();
+    expect(releases).toHaveLength(2);
+    releases.forEach((release) => release());
+    expect(await pending).toBe("alerted");
+  });
+
+  it("does not alert twice for a retried message", async () => {
+    routeTransactions((text) =>
+      text.includes("WHERE request_id = $1") ? [{ escalation_id: LIVE_ESCALATION, status: "open" }] : []
+    );
+    expect(await escalateDistress(distress(3))).toBe("duplicate");
     expect(sendWhatsAppTextMessage).not.toHaveBeenCalled();
   });
 
-  it("hands off with notifier_fault when every responder send fails, and logs no raw phone", async () => {
-    routeTransactions((text) =>
-      text.includes("INSERT INTO crisis_escalations") ? [{ escalation_id: LIVE_ESCALATION, status: "open" }] : []
-    );
+  it("still alerts when the receipt cannot be stored, and logs crisis_store_failed", async () => {
+    jest.mocked(withUserTransaction).mockRejectedValue(new Error("db down"));
+    expect(await escalateDistress(distress(2, null))).toBe("alerted");
+    expect(sendWhatsAppTextMessage).toHaveBeenCalledTimes(2);
+    expect(errorLines().map((line) => line.event)).toContain("crisis_store_failed");
+    const result = await getLiveToolRegistry().invoke("escalate_crisis", { reason: "distress" }, liveCaller(2));
+    expect(result).toEqual({ ok: true, data: { handedOff: true, fault: "store_fault" } });
+  });
+
+  it("logs crisis_no_responders and sends nothing when no L0 or L1 phone exists", async () => {
+    routeTransactions(insertsReceipt);
+    jest.mocked(listResponderPhones).mockResolvedValue([]);
+    expect(await escalateDistress(distress(3))).toBe("no_responders");
+    expect(errorLines().map((line) => line.event)).toEqual(["crisis_no_responders"]);
+    expect(sendWhatsAppTextMessage).not.toHaveBeenCalled();
+  });
+
+  it("reports alert_failed when every send fails, without logging a raw phone", async () => {
+    routeTransactions(insertsReceipt);
     jest.mocked(sendWhatsAppTextMessage).mockRejectedValue(new Error("send failed"));
-    const result = await getLiveToolRegistry().invoke("escalate_crisis", { reason: "distress" }, liveCaller(3, "req-n"));
-    expect(result).toEqual({
-      ok: true,
-      data: { handedOff: true, escalationId: LIVE_ESCALATION, fault: "notifier_fault" },
-    });
-    const logged = errorSpy.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(logged).toContain("crisis_alert_send_failed");
-    expect(logged).not.toContain(RESPONDER_PHONE);
+    expect(await escalateDistress(distress(3))).toBe("alert_failed");
+    const events = errorLines().map((line) => line.event);
+    expect(events.filter((event) => event === "crisis_alert_send_failed")).toHaveLength(2);
+    expect(events).toContain("crisis_alert_failed");
+    const logged = JSON.stringify(errorSpy.mock.calls);
+    for (const phone of RESPONDER_PHONES) expect(logged).not.toContain(phone);
   });
 
-  it("sweeps as the fixed L0 actor and sends a fallback alert without the requester's phone", async () => {
-    const overdue = { escalation_id: LIVE_ESCALATION, requester_user_id: LIVE_USER, requester_permission_level: 2 };
-    const opened = routeTransactions((text) => {
-      if (text.includes("SET status = 'escalated_fallback'")) return [overdue];
-      if (text.trim().startsWith("SELECT") && text.includes("ack_deadline_at <= now()")) return [overdue];
-      return [];
-    });
-    await sweepCrisisFallbacks();
-
-    expect(opened.length).toBeGreaterThanOrEqual(3);
-    expect(opened.every((tx) => tx.userId === LIVE_SWEEP_ACTOR && tx.level === 0)).toBe(true);
-    expect(opened.some((tx) => tx.sql.some((text) => text.includes("SET fallback_notified_at = now()")))).toBe(true);
-    expect(sendWhatsAppTextMessage).toHaveBeenCalledWith({ to: RESPONDER_PHONE, body: FALLBACK_BODY });
-    expect(lookupPhoneByUserId).not.toHaveBeenCalled();
+  it("counts a partial delivery as alerted", async () => {
+    routeTransactions(insertsReceipt);
+    jest
+      .mocked(sendWhatsAppTextMessage)
+      .mockImplementation(async ({ to }) => (to === RESPONDER_PHONES[0] ? undefined : Promise.reject(new Error("x"))));
+    expect(await escalateDistress(distress(3))).toBe("alerted");
+    expect(errorLines().map((line) => line.event)).toEqual(["crisis_alert_send_failed"]);
   });
 
-  it("leaves a fallback unnotified when the alert fails so the next sweep retries it", async () => {
-    const overdue = { escalation_id: LIVE_ESCALATION, requester_user_id: LIVE_USER, requester_permission_level: 2 };
-    const opened = routeTransactions((text) => {
-      if (text.includes("SET status = 'escalated_fallback'")) return [overdue];
-      if (text.trim().startsWith("SELECT") && text.includes("ack_deadline_at <= now()")) return [overdue];
-      return [];
-    });
-    jest.mocked(sendWhatsAppTextMessage).mockRejectedValue(new Error("send failed"));
-    await expect(sweepCrisisFallbacks()).resolves.toBeUndefined();
-    expect(opened.some((tx) => tx.sql.some((text) => text.includes("SET fallback_notified_at = now()")))).toBe(false);
-  });
-
-  it("rejects an L1 approver before opening a transaction and decides as the L0 approver", async () => {
-    const opened = routeTransactions((text) =>
-      text.includes("SET status = $2") ? [{ approval_id: "a", status: "approved" }] : []
-    );
-    expect(
-      await decideLiveApproval("33333333-3333-4333-8333-333333333333", "approved", {
-        userId: LIVE_APPROVER,
-        permissionLevel: 1,
-      })
-    ).toEqual({ ok: false, code: "APPROVER_FORBIDDEN" });
-    expect(opened).toEqual([]);
-
-    expect(
-      await decideLiveApproval("33333333-3333-4333-8333-333333333333", "approved", {
-        userId: LIVE_APPROVER,
-        permissionLevel: 0,
-      })
-    ).toEqual({ ok: true, status: "approved" });
-    expect(opened).toHaveLength(1);
-    expect(opened[0]).toMatchObject({ userId: LIVE_APPROVER, level: 0 });
+  it("falls back to a fixed summary when the model fails, and still alerts", async () => {
+    routeTransactions(insertsReceipt);
+    generateText.mockRejectedValue(new Error("model down"));
+    expect(await escalateDistress(distress(3))).toBe("alerted");
+    const body = jest.mocked(sendWhatsAppTextMessage).mock.calls[0][0].body;
+    expect(body).toContain("לא ניתן היה להפיק סיכום אוטומטי");
+    expect(body).toContain(VERBATIM);
+    expect(errorLines().map((line) => line.event)).toContain("crisis_summary_failed");
   });
 
   it("counts search hits through RLS retrieval at the caller's tier and never the bypass path", async () => {
@@ -1429,20 +1607,69 @@ describe("live operations wiring", () => {
     expect(retrieveSimilarDocumentsBypassRls).not.toHaveBeenCalled();
   });
 
-  it("loads staff-summary turns inside an RLS transaction at the caller's own tier", async () => {
-    const opened = routeTransactions((text) =>
-      text.includes("FROM chat_history")
-        ? [
-            { user_id: "u-2", permission_level: 2, occurred_ms: String(Date.now() - 1000) },
-            { user_id: "u-3", permission_level: 3, occurred_ms: "not-a-number" },
-          ]
-        : []
-    );
+  it("loads the staff summary in one RLS transaction at the caller's tier, user turns from midnight", async () => {
+    const midnight = Date.now() - 60_000;
+    const opened = routeTransactions((text) => {
+      if (text.includes("AS window_start")) return [{ window_start: String(midnight) }];
+      if (text.includes("FROM chat_history")) {
+        return [
+          {
+            user_id: "u-2",
+            phone_number: "972500000002",
+            display_name: "Dana",
+            permission_level: 2,
+            role: "user",
+            content: "need help with the schedule",
+            occurred_at: new Date(midnight + 1_000),
+          },
+        ];
+      }
+      return [];
+    });
     const result = await getLiveToolRegistry().invoke("get_staff_summary", { date: "today" }, liveCaller(1));
     expect(opened).toHaveLength(1);
-    expect(withRlsTransaction).toHaveBeenCalledWith(1, expect.any(Function));
+    expect(opened[0]).toMatchObject({ level: 1 });
     expect(withUserTransaction).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ ok: true, data: { scope: "staff", turnCount: 1, activeUsersCount: 1 } });
+    const rowsSql = opened[0].sql.find((text) => text.includes("FROM chat_history")) ?? "";
+    expect(rowsSql).toContain("ch.role = 'user'");
+    expect(opened[0].params[1]?.[0]).toEqual([2, 3]);
+    expect(result).toMatchObject({
+      ok: true,
+      data: { scope: "staff", turnCount: 1, activeUsersCount: 1, windowStart: midnight },
+    });
+    expect(result.ok && (result.data as { transcript: string }).transcript).toContain("need help with the schedule");
+  });
+
+  it("returns user-history status and transcript from one lookup", async () => {
+    const registry = getLiveToolRegistry();
+    jest.mocked(findUsersByDisplayName).mockResolvedValueOnce([]);
+    expect(await registry.invoke("get_user_history", { displayName: "Ghost" }, liveCaller(0))).toEqual({
+      ok: true,
+      data: { userFound: false, messageCount: 0 },
+    });
+    expect(fetchTodayChatHistoryForPhone).not.toHaveBeenCalled();
+
+    const user = { userId: "u-9", phoneNumber: "972500000009", displayName: "Dana", permissionLevel: 2 as const };
+    jest.mocked(findUsersByDisplayName).mockResolvedValue([user]);
+    jest.mocked(fetchTodayChatHistoryForPhone).mockResolvedValueOnce([]);
+    expect(await registry.invoke("get_user_history", { displayName: "Dana" }, liveCaller(0))).toEqual({
+      ok: true,
+      data: { userFound: true, messageCount: 0 },
+    });
+
+    jest.mocked(fetchTodayChatHistoryForPhone).mockResolvedValueOnce([
+      {
+        phoneNumber: user.phoneNumber,
+        displayName: "Dana",
+        permissionLevel: 2,
+        role: "user",
+        content: "hello",
+        occurredAt: new Date().toISOString(),
+      },
+    ]);
+    const found = await registry.invoke("get_user_history", { displayName: "Dana" }, liveCaller(0));
+    expect(found).toMatchObject({ ok: true, data: { userFound: true, messageCount: 1 } });
+    expect(found.ok && (found.data as { transcript: string }).transcript).toContain("hello");
   });
 
   it("checks an upload job inside the caller's user transaction before it enqueues", async () => {

@@ -247,6 +247,11 @@ export interface IncomingMessageContext {
  * protected nothing. Everything that redaction actually exists for — chat
  * history, logs, traces, the safety gate, retrieval, the LLM — still runs on
  * `redactedText`/`queryText`.
+ *
+ * The one other reader is the L2/L3 distress alert (`escalateDistress`): the
+ * managers who must call the person back receive the message verbatim in a
+ * direct WhatsApp send. It is not persisted, logged, or given to the model,
+ * which summarizes `redactedText`.
  */
 interface SanitizedInbound {
   senderId: string;
@@ -256,8 +261,9 @@ interface SanitizedInbound {
   /** What retrieval/the LLM should answer — may be a de-identified rewrite. */
   queryText: string;
   /**
-   * Truncated but NOT redacted. Admin-command parsing only — must never be
-   * persisted, logged, traced, or sent to an LLM.
+   * Truncated but NOT redacted. Admin-command parsing and the verbatim line
+   * of the L2/L3 distress alert only — must never be persisted, logged,
+   * traced, or sent to an LLM.
    */
   commandText: string;
   buttonId?: string;
@@ -489,15 +495,25 @@ async function handleInboundMessage(
     "chat_history_inbound_persist_failed"
   );
 
-  if (safety.action === "handoff" || safety.action === "block") {
-    if (safety.action === "handoff") {
-      const { recordDistressHandoff } = await import("@/lib/domain/agent/tools");
-      await recordDistressHandoff({
-        userId: userContext.userId,
-        permissionLevel: userContext.permissionLevel,
-        messageId,
-      });
-    }
+  if (safety.action === "handoff") {
+    // The user's emergency reply goes first. Manager alerts (L2/L3 only) are
+    // sent after it, in parallel, and never throw, so they cannot delay or
+    // fail the reply.
+    const delivery = await replyAndPersist(inbound, safety.response, ctx);
+    const { escalateDistress } = await import("@/lib/domain/agent/tools");
+    await escalateDistress({
+      userId: userContext.userId,
+      permissionLevel: userContext.permissionLevel,
+      messageId,
+      phone: senderId,
+      displayName: userContext.displayName,
+      verbatimText: inbound.commandText,
+      redactedText: inbound.redactedText,
+    });
+    return delivery;
+  }
+
+  if (safety.action === "block") {
     return replyAndPersist(inbound, safety.response, ctx);
   }
 

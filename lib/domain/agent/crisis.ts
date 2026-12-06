@@ -1,5 +1,10 @@
-// Distress escalation: crisis receipts, acknowledgement and resolution, the
-// fallback SLA sweep, and the CrisisStore contract with memory and Postgres stores.
+// Distress escalation receipts: the CrisisStore contract, acknowledgement and
+// resolution, and the memory and Postgres stores.
+//
+// A receipt is opened once per inbound message (`request_id`) for an L2 or L3
+// requester. The manager alert itself is sent by `escalateDistress` in
+// `tools.ts`, once, right after the user's emergency reply. There is no
+// overdue sweep. Records keep an opaque users.id and never keep message text.
 
 import { randomUUID } from "node:crypto";
 import type { QueryResultRow } from "pg";
@@ -7,25 +12,18 @@ import type { QueryResultRow } from "pg";
 import { withUserTransaction } from "@/lib/core/db";
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
 import type { ApprovalQueryClient, ApprovalTransaction } from "@/lib/domain/agent/approvals";
-import { isAccessLevel, isThenable, readActor } from "@/lib/domain/agent/guards";
+import { isThenable, readActor } from "@/lib/domain/agent/guards";
 import { type AgentTelemetry, safeRecord } from "@/lib/domain/agent/observability";
 
 // ---------------------------------------------------------------------------
-// Crisis escalation: receipts, SLA, fallback sweep, in-memory store
+// Contract and responder actions
 // ---------------------------------------------------------------------------
 
-// Crisis receipt tracking. The live WhatsApp handoff records a row through
-// `recordDistressHandoff` in `tools.ts`, and the chat worker sweeps overdue
-// rows through `sweepCrisisFallbacks`. A valid escalate_crisis call still
-// returns handedOff when the store or the notifier throws. Records keep an
-// opaque user id and never keep message text.
-
-export const ACK_TIMEOUT_MS = 5 * 60 * 1000;
-
-export const CRISIS_FAULTS = ["store_fault", "notifier_fault", "policy_fault"] as const;
+/** Faults an escalate_crisis call can report while still handing off. */
+export const CRISIS_FAULTS = ["store_fault", "policy_fault"] as const;
 export type CrisisFault = (typeof CRISIS_FAULTS)[number];
 
-export type CrisisStatus = "open" | "acknowledged" | "escalated_fallback" | "resolved";
+export type CrisisStatus = "open" | "acknowledged" | "resolved";
 
 export interface CrisisRecord {
   escalationId: string;
@@ -35,21 +33,14 @@ export interface CrisisRecord {
   reason: "distress";
   status: CrisisStatus;
   openedAt: number;
-  ackDeadlineAt: number;
   acknowledgedAt?: number;
-  fallbackAt?: number;
-  fallbackNotifiedAt?: number;
   resolvedAt?: number;
   responderPermissionLevel?: AccessLevel;
 }
 
-export interface CrisisNotice {
-  requesterUserId: string;
-  escalationId: string;
-  requesterPermissionLevel: AccessLevel;
-}
 export interface CrisisOpenResult {
   escalationId: string;
+  /** True only when this request_id already has a receipt (a retried message). */
   deduped: boolean;
   status: CrisisStatus;
 }
@@ -66,15 +57,6 @@ export type CrisisActionCode =
 
 export type CrisisActionResult = { ok: true; status: CrisisStatus } | { ok: false; code: CrisisActionCode };
 
-export interface CrisisFallbackMark {
-  notify: boolean;
-  notice?: CrisisNotice;
-}
-
-export interface CrisisNotifier {
-  notifyFallback(notice: CrisisNotice): void | Promise<void>;
-}
-
 export interface CrisisStore {
   now(): number;
   open(binding: {
@@ -90,133 +72,79 @@ export interface CrisisStore {
     escalationId: string,
     responder: { userId: string; permissionLevel: AccessLevel }
   ): CrisisActionResult | Promise<CrisisActionResult>;
-  overdue(now: number): readonly CrisisNotice[] | Promise<readonly CrisisNotice[]>;
-  markFallback(escalationId: string, now: number): CrisisFallbackMark | Promise<CrisisFallbackMark>;
-  markNotified(escalationId: string, now: number): void | Promise<void>;
 }
 
-function forbidUnprivileged(responder: { permissionLevel: AccessLevel }): CrisisActionResult | null {
+type ResponderAction = "acknowledge" | "resolve";
+
+/** Shared body of acknowledgeCrisis and resolveCrisis. Only L0 and L1 may act. */
+async function runResponderAction(
+  action: ResponderAction,
+  store: CrisisStore,
+  escalationId: string,
+  responderCtx: unknown,
+  telemetry?: AgentTelemetry
+): Promise<CrisisActionResult> {
+  const responder = readActor(responderCtx);
+  if (!responder) return { ok: false, code: "INVALID_CONTEXT" };
   if (responder.permissionLevel > 1) return { ok: false, code: "RESPONDER_FORBIDDEN" };
-  return null;
-}
-
-export async function acknowledgeCrisis(
-  store: CrisisStore,
-  escalationId: string,
-  responderCtx: unknown,
-  telemetry?: AgentTelemetry
-): Promise<CrisisActionResult> {
-  const responder = readActor(responderCtx);
-  if (!responder) return { ok: false, code: "INVALID_CONTEXT" };
-  const forbidden = forbidUnprivileged(responder);
-  if (forbidden) return forbidden;
   try {
-    const acknowledged = store.acknowledge(escalationId, responder);
-    const result = isThenable(acknowledged) ? await acknowledged : acknowledged;
+    const pending = action === "acknowledge" ? store.acknowledge(escalationId, responder) : store.resolve(escalationId, responder);
+    const result = isThenable(pending) ? await pending : pending;
     if (result.ok) {
       safeRecord(telemetry, (recorder) =>
-        recorder.recordCrisis({ outcome: "acknowledged", permissionLevel: responder.permissionLevel })
+        recorder.recordCrisis({ outcome: result.status, permissionLevel: responder.permissionLevel })
       );
     }
     return result;
   } catch {
     safeRecord(telemetry, (recorder) =>
-      recorder.recordCrisis({
-        outcome: "fault",
-        permissionLevel: responder.permissionLevel,
-        fault: "store_fault",
-      })
+      recorder.recordCrisis({ outcome: "fault", permissionLevel: responder.permissionLevel, fault: "store_fault" })
     );
     return { ok: false, code: "CRISIS_ERROR" };
   }
 }
 
-export async function resolveCrisis(
+export function acknowledgeCrisis(
   store: CrisisStore,
   escalationId: string,
   responderCtx: unknown,
   telemetry?: AgentTelemetry
 ): Promise<CrisisActionResult> {
-  const responder = readActor(responderCtx);
-  if (!responder) return { ok: false, code: "INVALID_CONTEXT" };
-  const forbidden = forbidUnprivileged(responder);
-  if (forbidden) return forbidden;
-  try {
-    const resolved = store.resolve(escalationId, responder);
-    const result = isThenable(resolved) ? await resolved : resolved;
-    if (result.ok) {
-      safeRecord(telemetry, (recorder) =>
-        recorder.recordCrisis({ outcome: "resolved", permissionLevel: responder.permissionLevel })
-      );
-    }
-    return result;
-  } catch {
-    safeRecord(telemetry, (recorder) =>
-      recorder.recordCrisis({
-        outcome: "fault",
-        permissionLevel: responder.permissionLevel,
-        fault: "store_fault",
-      })
-    );
-    return { ok: false, code: "CRISIS_ERROR" };
-  }
+  return runResponderAction("acknowledge", store, escalationId, responderCtx, telemetry);
 }
 
-/**
- * Moves each overdue open row to escalated_fallback once, then asks the
- * notifier. A throw skips only that notification. The status is not rewritten
- * when the notifier finishes, and a later sweep retries rows that were never marked notified.
- */
-export async function escalateOverdueCrises(
+export function resolveCrisis(
   store: CrisisStore,
-  now: number,
-  notifier: CrisisNotifier,
+  escalationId: string,
+  responderCtx: unknown,
   telemetry?: AgentTelemetry
-): Promise<void> {
-  let batch: readonly CrisisNotice[] = [];
-  try {
-    const due = store.overdue(now);
-    batch = isThenable(due) ? await due : due;
-  } catch {
-    return;
-  }
-  for (const item of batch) {
-    let marked: CrisisFallbackMark;
-    try {
-      const fallback = store.markFallback(item.escalationId, now);
-      marked = isThenable(fallback) ? await fallback : fallback;
-    } catch {
-      continue;
-    }
-    if (!marked.notify || !marked.notice) continue;
-    const permissionLevel = marked.notice.requesterPermissionLevel;
-    safeRecord(telemetry, (recorder) => recorder.recordCrisis({ outcome: "fallback", permissionLevel }));
-    try {
-      await notifier.notifyFallback(marked.notice);
-    } catch {
-      safeRecord(telemetry, (recorder) =>
-        recorder.recordCrisis({ outcome: "notify_failed", permissionLevel, fault: "notifier_fault" })
-      );
-      continue;
-    }
-    try {
-      const noted = store.markNotified(item.escalationId, now);
-      if (isThenable(noted)) await noted;
-    } catch {
-      // The row stays unnotified, so the next sweep retries the notice.
-    }
-  }
+): Promise<CrisisActionResult> {
+  return runResponderAction("resolve", store, escalationId, responderCtx, telemetry);
 }
+
+/** Maps a row that an UPDATE did not change to the reason it was refused. */
+function classify(
+  row: { status?: string; requesterUserId?: string } | undefined,
+  responderUserId: string,
+  action: ResponderAction
+): CrisisActionResult {
+  if (!row) return { ok: false, code: "ESCALATION_NOT_FOUND" };
+  if (row.requesterUserId === responderUserId) return { ok: false, code: "RESPONDER_FORBIDDEN" };
+  if (row.status === "resolved") return { ok: false, code: "ALREADY_RESOLVED" };
+  if (action === "resolve") return { ok: false, code: "CRISIS_NOT_ACKNOWLEDGED" };
+  if (row.status === "acknowledged") return { ok: false, code: "ALREADY_ACKNOWLEDGED" };
+  return { ok: false, code: "CRISIS_NOT_OPEN" };
+}
+
+// ---------------------------------------------------------------------------
+// In-memory store
+// ---------------------------------------------------------------------------
 
 export class MemoryCrisisStore implements CrisisStore {
   private readonly records = new Map<string, CrisisRecord>();
-  private readonly ackTimeoutMs: number;
   private readonly clock: () => number;
 
-  constructor(options?: { ackTimeoutMs?: number; now?: () => number }) {
-    const timeout = options?.ackTimeoutMs;
-    this.ackTimeoutMs =
-      typeof timeout === "number" && Number.isFinite(timeout) && timeout >= 0 ? timeout : ACK_TIMEOUT_MS;
+  constructor(options?: { now?: () => number }) {
     this.clock = options?.now ?? Date.now;
   }
 
@@ -244,12 +172,6 @@ export class MemoryCrisisStore implements CrisisStore {
         return { escalationId: row.escalationId, deduped: true, status: row.status };
       }
     }
-    for (const row of this.records.values()) {
-      if (row.requesterUserId === binding.requesterUserId && row.status !== "resolved") {
-        return { escalationId: row.escalationId, deduped: true, status: row.status };
-      }
-    }
-    const now = this.now();
     const row: CrisisRecord = {
       escalationId: randomUUID(),
       requesterUserId: binding.requesterUserId,
@@ -257,78 +179,41 @@ export class MemoryCrisisStore implements CrisisStore {
       requestId: binding.requestId,
       reason: "distress",
       status: "open",
-      openedAt: now,
-      ackDeadlineAt: now + this.ackTimeoutMs,
+      openedAt: this.now(),
     };
     this.records.set(row.escalationId, row);
     return { escalationId: row.escalationId, deduped: false, status: "open" };
   }
 
   acknowledge(escalationId: string, responder: { userId: string; permissionLevel: AccessLevel }): CrisisActionResult {
-    if (responder.permissionLevel > 1) return { ok: false, code: "RESPONDER_FORBIDDEN" };
-    const row = this.records.get(escalationId);
-    if (!row) return { ok: false, code: "ESCALATION_NOT_FOUND" };
-    if (row.requesterUserId === responder.userId) return { ok: false, code: "RESPONDER_FORBIDDEN" };
-    if (row.status === "acknowledged") return { ok: false, code: "ALREADY_ACKNOWLEDGED" };
-    if (row.status === "resolved") return { ok: false, code: "ALREADY_RESOLVED" };
-    if (row.status !== "open") return { ok: false, code: "CRISIS_NOT_OPEN" };
-    row.status = "acknowledged";
-    row.acknowledgedAt = this.now();
-    row.responderPermissionLevel = responder.permissionLevel;
-    return { ok: true, status: "acknowledged" };
+    return this.transition(escalationId, responder, "acknowledge");
   }
 
   resolve(escalationId: string, responder: { userId: string; permissionLevel: AccessLevel }): CrisisActionResult {
+    return this.transition(escalationId, responder, "resolve");
+  }
+
+  private transition(
+    escalationId: string,
+    responder: { userId: string; permissionLevel: AccessLevel },
+    action: ResponderAction
+  ): CrisisActionResult {
     if (responder.permissionLevel > 1) return { ok: false, code: "RESPONDER_FORBIDDEN" };
     const row = this.records.get(escalationId);
-    if (!row) return { ok: false, code: "ESCALATION_NOT_FOUND" };
-    if (row.requesterUserId === responder.userId) return { ok: false, code: "RESPONDER_FORBIDDEN" };
-    if (row.status === "resolved") return { ok: false, code: "ALREADY_RESOLVED" };
-    if (row.status !== "acknowledged" && row.status !== "escalated_fallback") {
-      return { ok: false, code: "CRISIS_NOT_ACKNOWLEDGED" };
+    const from: CrisisStatus = action === "acknowledge" ? "open" : "acknowledged";
+    if (!row || row.requesterUserId === responder.userId || row.status !== from) {
+      return classify(row, responder.userId, action);
     }
-    row.status = "resolved";
-    row.resolvedAt = this.now();
+    const now = this.now();
+    if (action === "acknowledge") {
+      row.status = "acknowledged";
+      row.acknowledgedAt = now;
+    } else {
+      row.status = "resolved";
+      row.resolvedAt = now;
+    }
     row.responderPermissionLevel = responder.permissionLevel;
-    return { ok: true, status: "resolved" };
-  }
-
-  overdue(now: number): readonly CrisisNotice[] {
-    const notices: CrisisNotice[] = [];
-    for (const row of this.records.values()) {
-      const dueOpen = row.status === "open" && now >= row.ackDeadlineAt;
-      const unnotified = row.status === "escalated_fallback" && row.fallbackNotifiedAt === undefined;
-      if (!dueOpen && !unnotified) continue;
-      notices.push({
-        requesterUserId: row.requesterUserId,
-        escalationId: row.escalationId,
-        requesterPermissionLevel: row.requesterPermissionLevel,
-      });
-    }
-    return notices;
-  }
-
-  markFallback(escalationId: string, now: number): CrisisFallbackMark {
-    const row = this.records.get(escalationId);
-    if (!row) return { notify: false };
-    const notice = {
-      escalationId: row.escalationId,
-      requesterUserId: row.requesterUserId,
-      requesterPermissionLevel: row.requesterPermissionLevel,
-    };
-    if (row.status === "escalated_fallback") {
-      return { notify: row.fallbackNotifiedAt === undefined, notice };
-    }
-    if (row.status !== "open" || now < row.ackDeadlineAt) return { notify: false };
-    row.status = "escalated_fallback";
-    row.fallbackAt = now;
-    return { notify: true, notice };
-  }
-
-  markNotified(escalationId: string, now: number): void {
-    const row = this.records.get(escalationId);
-    if (!row || row.status !== "escalated_fallback" || row.fallbackNotifiedAt !== undefined) return;
-    row.fallbackNotifiedAt = now;
+    return { ok: true, status: row.status };
   }
 }
 
@@ -336,20 +221,18 @@ export class MemoryCrisisStore implements CrisisStore {
 // Postgres crisis store
 // ---------------------------------------------------------------------------
 
-// Postgres CrisisStore. Open, acknowledge, resolve, and the fallback sweep all
-// run as scholaragent_app. The sweep actor is an L0 GUC, not a person. A notice
-// carries the opaque users.id and the permission level, never a phone or message text.
-
-/** Level-0 operational identity for the overdue sweep. Not a users row and not a phone. */
-const CRISIS_SWEEP_ACTOR_ID = "00000000-0000-4000-8000-000000000001";
+// Every call runs in withUserTransaction (GUC first, then SET LOCAL ROLE
+// scholaragent_app). Rows store users.id and the tier, never a phone or text.
+// Migration 012 drops the one-open-row-per-requester index, so request_id is
+// the only dedupe key.
 
 const OPEN_SQL = `
 INSERT INTO crisis_escalations (
-  requester_user_id, requester_permission_level, request_id, reason, status, ack_deadline_at
+  requester_user_id, requester_permission_level, request_id, reason, status
 ) VALUES (
-  $1::uuid, $2, $3, 'distress', 'open', now() + make_interval(secs => $4)
+  $1::uuid, $2, $3, 'distress', 'open'
 )
-ON CONFLICT DO NOTHING
+ON CONFLICT (request_id) DO NOTHING
 RETURNING escalation_id, status
 `;
 
@@ -357,9 +240,6 @@ const FIND_SQL = `
 SELECT escalation_id, status, requester_user_id
   FROM crisis_escalations
  WHERE request_id = $1
-    OR (requester_user_id = $2::uuid AND status <> 'resolved')
- ORDER BY opened_at ASC
- LIMIT 1
 `;
 
 const ACK_SQL = `
@@ -379,70 +259,48 @@ UPDATE crisis_escalations
        resolved_at = now(),
        responder_permission_level = $2
  WHERE escalation_id = $1::uuid
-   AND status IN ('acknowledged', 'escalated_fallback')
+   AND status = 'acknowledged'
    AND requester_user_id <> $3::uuid
 RETURNING escalation_id
 `;
 
 const READ_SQL = `
-SELECT escalation_id, status, requester_user_id, requester_permission_level, fallback_notified_at
+SELECT escalation_id, status, requester_user_id
   FROM crisis_escalations
  WHERE escalation_id = $1::uuid
-`;
-
-const OVERDUE_SQL = `
-SELECT escalation_id, requester_user_id, requester_permission_level
-  FROM crisis_escalations
- WHERE (status = 'open' AND ack_deadline_at <= now())
-    OR (status = 'escalated_fallback' AND fallback_notified_at IS NULL)
-`;
-
-const FALLBACK_SQL = `
-UPDATE crisis_escalations
-   SET status = 'escalated_fallback',
-       fallback_at = now()
- WHERE escalation_id = $1::uuid
-   AND status = 'open'
-   AND ack_deadline_at <= now()
-RETURNING escalation_id, requester_user_id, requester_permission_level
-`;
-
-const NOTIFIED_SQL = `
-UPDATE crisis_escalations
-   SET fallback_notified_at = now()
- WHERE escalation_id = $1::uuid
-   AND status = 'escalated_fallback'
-   AND fallback_notified_at IS NULL
 `;
 
 interface IdRow extends QueryResultRow {
   escalation_id: string;
   status?: string;
   requester_user_id?: string;
-  requester_permission_level?: number;
-  fallback_notified_at?: Date | string | null;
 }
 
-function toNotice(row: IdRow): CrisisNotice | undefined {
-  if (typeof row.requester_user_id !== "string" || row.requester_user_id.length === 0) return undefined;
-  if (!isAccessLevel(row.requester_permission_level)) return undefined;
-  return {
-    escalationId: row.escalation_id,
-    requesterUserId: row.requester_user_id,
-    requesterPermissionLevel: row.requester_permission_level,
-  };
+function asStatus(value: string | undefined): CrisisStatus {
+  return value === "acknowledged" || value === "resolved" ? value : "open";
 }
 
 export function createPgCrisisStore(options?: { transaction?: ApprovalTransaction }): CrisisStore {
   const transaction = options?.transaction ?? (withUserTransaction as ApprovalTransaction);
-  const timeoutSeconds = Math.floor(ACK_TIMEOUT_MS / 1000);
 
-  async function read(
-    client: ApprovalQueryClient,
-    escalationId: string
-  ): Promise<IdRow | undefined> {
-    const existing = await client.query<IdRow>(READ_SQL, [escalationId]);
-    return existing.rows[0];
+  async function act(
+    action: ResponderAction,
+    escalationId: string,
+    responder: { userId: string; permissionLevel: AccessLevel }
+  ): Promise<CrisisActionResult> {
+    return transaction(responder.userId, responder.permissionLevel, async (client: ApprovalQueryClient) => {
+      const sql = action === "acknowledge" ? ACK_SQL : RESOLVE_SQL;
+      const updated = await client.query(sql, [escalationId, responder.permissionLevel, responder.userId]);
+      if ((updated.rowCount ?? updated.rows.length) > 0) {
+        return { ok: true as const, status: action === "acknowledge" ? ("acknowledged" as const) : ("resolved" as const) };
+      }
+      const existing = (await client.query<IdRow>(READ_SQL, [escalationId])).rows[0];
+      return classify(
+        existing ? { status: existing.status, requesterUserId: existing.requester_user_id } : undefined,
+        responder.userId,
+        action
+      );
+    });
   }
 
   return {
@@ -454,79 +312,18 @@ export function createPgCrisisStore(options?: { transaction?: ApprovalTransactio
           binding.requesterUserId,
           binding.requesterPermissionLevel,
           binding.requestId,
-          timeoutSeconds,
         ]);
         const created = inserted.rows[0];
-        if (created) {
-          return { escalationId: created.escalation_id, deduped: false, status: "open" as const };
-        }
-        const found = await client.query<IdRow>(FIND_SQL, [binding.requestId, binding.requesterUserId]);
-        const row = found.rows[0];
-        if (!row?.status) throw new Error("crisis insert rejected");
-        return {
-          escalationId: row.escalation_id,
-          deduped: true,
-          status: row.status as CrisisStatus,
-        };
+        if (created) return { escalationId: created.escalation_id, deduped: false, status: "open" as const };
+        const row = (await client.query<IdRow>(FIND_SQL, [binding.requestId])).rows[0];
+        if (!row) throw new Error("crisis insert rejected");
+        return { escalationId: row.escalation_id, deduped: true, status: asStatus(row.status) };
       });
     },
 
-    async acknowledge(escalationId, responder): Promise<CrisisActionResult> {
-      return transaction(responder.userId, responder.permissionLevel, async (client) => {
-        const updated = await client.query(ACK_SQL, [escalationId, responder.permissionLevel, responder.userId]);
-        if ((updated.rowCount ?? updated.rows.length) > 0) return { ok: true as const, status: "acknowledged" as const };
-        return classify(await read(client, escalationId), responder.userId, "open");
-      });
-    },
-
-    async resolve(escalationId, responder): Promise<CrisisActionResult> {
-      return transaction(responder.userId, responder.permissionLevel, async (client) => {
-        const updated = await client.query(RESOLVE_SQL, [escalationId, responder.permissionLevel, responder.userId]);
-        if ((updated.rowCount ?? updated.rows.length) > 0) return { ok: true as const, status: "resolved" as const };
-        return classify(await read(client, escalationId), responder.userId, "resolve");
-      });
-    },
-
-    async overdue(): Promise<readonly CrisisNotice[]> {
-      const listed = await transaction(CRISIS_SWEEP_ACTOR_ID, 0, (client) => client.query<IdRow>(OVERDUE_SQL));
-      return listed.rows.flatMap((row) => {
-        const notice = toNotice(row);
-        return notice ? [notice] : [];
-      });
-    },
-
-    async markFallback(escalationId): Promise<CrisisFallbackMark> {
-      return transaction(CRISIS_SWEEP_ACTOR_ID, 0, async (client) => {
-        const updated = await client.query<IdRow>(FALLBACK_SQL, [escalationId]);
-        const created = updated.rows[0] ? toNotice(updated.rows[0]) : undefined;
-        if (created) return { notify: true, notice: created };
-        const existing = await read(client, escalationId);
-        const notice = existing ? toNotice(existing) : undefined;
-        if (!existing || !notice || existing.status !== "escalated_fallback" || existing.fallback_notified_at != null) {
-          return { notify: false };
-        }
-        return { notify: true, notice };
-      });
-    },
-
-    async markNotified(escalationId): Promise<void> {
-      await transaction(CRISIS_SWEEP_ACTOR_ID, 0, (client) => client.query(NOTIFIED_SQL, [escalationId]));
-    },
+    acknowledge: (escalationId, responder) => act("acknowledge", escalationId, responder),
+    resolve: (escalationId, responder) => act("resolve", escalationId, responder),
   };
 }
 
-function classify(row: IdRow | undefined, responderUserId: string, kind: "open" | "resolve"): CrisisActionResult {
-  if (!row) return { ok: false, code: "ESCALATION_NOT_FOUND" };
-  if (row.requester_user_id === responderUserId) return { ok: false, code: "RESPONDER_FORBIDDEN" };
-  if (kind === "resolve") {
-    if (row.status === "resolved") return { ok: false, code: "ALREADY_RESOLVED" };
-    return { ok: false, code: "CRISIS_NOT_ACKNOWLEDGED" };
-  }
-  if (row.status === "acknowledged") return { ok: false, code: "ALREADY_ACKNOWLEDGED" };
-  if (row.status === "resolved") return { ok: false, code: "ALREADY_RESOLVED" };
-  if (row.status !== "open") return { ok: false, code: "CRISIS_NOT_OPEN" };
-  return { ok: false, code: "ESCALATION_NOT_FOUND" };
-}
-
 export const crisisOpenSql = OPEN_SQL;
-export const crisisFallbackSql = FALLBACK_SQL;

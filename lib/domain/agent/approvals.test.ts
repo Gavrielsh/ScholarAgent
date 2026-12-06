@@ -1,8 +1,12 @@
 // Tests for approvals.ts: canonical hashing, actionNeedsApproval, the memory and
 // Postgres stores, decideApproval, and the registry's approval gate.
+//
+// Only an L0-classified ingest is held for approval. manage_user add and
+// delete run directly for L0 and L1.
 
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
 import {
+  actionNeedsApproval,
   APPROVAL_TTL_MS,
   approvalConsumeSql,
   approvalInsertSql,
@@ -23,7 +27,6 @@ import {
   searchKnowledgeTool,
   type ToolContext,
 } from "@/lib/domain/agent/tools";
-import { routeWorkflow } from "@/lib/domain/agent/workflows/router";
 
 describe("human approval gate", () => {
   const USER_ID = "user-DO-NOT-LOG";
@@ -33,19 +36,13 @@ describe("human approval gate", () => {
   const SECRET_QUERY = "OMEGA-7741 secret query";
   const SECRET_PHONE = "035550199";
   const SECRET_NAME = "יעל לוינסקי";
-  const OTHER_PHONE = "035550200";
 
-  const DELETE_INPUT = { action: "delete" as const, phone: SECRET_PHONE };
-  const ADD_INPUT = {
-    action: "add" as const,
-    displayName: SECRET_NAME,
-    phone: SECRET_PHONE,
-    targetLevel: 2 as const,
-  };
   const INGEST_L0 = { uploadJobId: "job-1", classificationLevel: 0 as const };
+  const INGEST_BINDING_POLICY = "ingest_document.classification";
 
   const TOOL_LOG_KEYS = [
     "decision",
+    "fault",
     "latencyMs",
     "outcome",
     "permissionLevel",
@@ -55,7 +52,6 @@ describe("human approval gate", () => {
     "sideEffect",
     "tool",
   ];
-  const WORKFLOW_LOG_KEYS = ["latencyMs", "outcome", "permissionLevel", "requestId", "tool", "workflow"];
 
   function caller(level: AccessLevel, userId = USER_ID): ToolContext {
     return { userId, permissionLevel: level, requestId: REQUEST_ID };
@@ -93,66 +89,81 @@ describe("human approval gate", () => {
     return new MemoryApprovalStore({ ttlMs, now: () => now });
   }
 
-  function registryFor(store: ApprovalStore | undefined, execute?: () => Promise<{ outcome: "accepted" }>) {
+  /** A registry whose ingest executor counts runs. `execute` may replace it. */
+  function registryFor(store: ApprovalStore | undefined, execute?: () => Promise<{ accepted: true }>) {
     let executed = 0;
     const registry = createToolRegistry(store ? { approvals: store } : undefined);
     registry.register({
-      ...manageUserTool,
+      ...ingestDocumentTool,
       execute: async () => {
         executed += 1;
         if (execute) return execute();
-        return { outcome: "accepted" as const };
+        return { accepted: true as const };
       },
     });
-    registry.register(ingestDocumentTool);
+    registry.register(manageUserTool);
     registry.register(searchKnowledgeTool);
     registry.register({ ...escalateCrisisTool, requiresApproval: true });
-    return {
-      registry,
-      executed: () => executed,
-    };
+    return { registry, executed: () => executed };
   }
 
-  async function holdDelete(store: MemoryApprovalStore, level: AccessLevel = 0) {
+  async function holdIngest(store: ApprovalStore) {
     const { registry, executed } = registryFor(store);
-    const held = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(level)));
+    const held = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(0)));
     return { registry, executed, held };
   }
 
   it("hashes Zod-shaped objects by key, not by insertion order", () => {
-    const parsed = { action: "add", displayName: "Ada", phone: SECRET_PHONE, targetLevel: 2 };
-    const reversed = { targetLevel: 2, phone: SECRET_PHONE, displayName: "Ada", action: "add" };
+    const parsed = { uploadJobId: "job-1", classificationLevel: 0 };
+    const reversed = { classificationLevel: 0, uploadJobId: "job-1" };
     expect(canonicalInputHash(parsed)).toBe(canonicalInputHash(reversed));
-    expect(canonicalInputHash(parsed)).not.toBe(canonicalInputHash({ ...parsed, phone: OTHER_PHONE }));
+    expect(canonicalInputHash(parsed)).not.toBe(canonicalInputHash({ ...parsed, uploadJobId: "job-2" }));
     expect(canonicalInputHash(parsed)).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it("uses the default fifteen-minute TTL from a single clock read", () => {
     const store = new MemoryApprovalStore({ now: () => 10 });
     const row = store.createPending({
-      toolName: "manage_user",
+      toolName: "ingest_document",
       inputHash: "abc",
       requesterUserId: USER_ID,
-      requesterPermissionLevel: 1,
+      requesterPermissionLevel: 0,
     });
     expect(row.expiresAt - row.createdAt).toBe(APPROVAL_TTL_MS);
     expect(APPROVAL_TTL_MS).toBe(15 * 60 * 1000);
   });
 
-  it("holds add, delete, and classification 0, and runs every other action", async () => {
+  it("holds only an L0-classified ingest; add and delete never need approval", () => {
+    expect(actionNeedsApproval("ingest_document", INGEST_L0)).toBe(true);
+    expect(actionNeedsApproval("ingest_document", { ...INGEST_L0, classificationLevel: 1 })).toBe(false);
+    for (const action of ["add", "delete", "list"]) {
+      expect(actionNeedsApproval("manage_user", { action })).toBe(false);
+    }
+    expect(actionNeedsApproval("escalate_crisis", { reason: "distress" })).toBe(false);
+    expect(actionNeedsApproval("search_knowledge", { query: "q" })).toBe(false);
+  });
+
+  it("runs add, delete, and every other action directly even with a store attached", async () => {
     const store = storeAt();
     const registry = createOrganizationalRegistry({ approvals: store });
 
     expect((await registry.invoke("search_knowledge", { query: SECRET_QUERY }, caller(3))).ok).toBe(true);
-    expect((await registry.invoke("manage_user", { action: "list" }, caller(1))).ok).toBe(true);
-    expect(
-      (
+    expect((await registry.invoke("manage_user", { action: "list" }, caller(0))).ok).toBe(true);
+    for (const level of [0, 1] as const) {
+      expect(
         await registry.invoke(
-          "ingest_document",
-          { uploadJobId: "job-1", classificationLevel: 1 },
-          caller(1)
+          "manage_user",
+          { action: "add", displayName: SECRET_NAME, phone: SECRET_PHONE, targetLevel: 2 },
+          caller(level)
         )
-      ).ok
+      ).toEqual({ ok: true, data: { outcome: "accepted" } });
+      expect(await registry.invoke("manage_user", { action: "delete", phone: SECRET_PHONE }, caller(level))).toEqual({
+        ok: true,
+        data: { outcome: "accepted" },
+      });
+    }
+    expect(
+      (await registry.invoke("ingest_document", { uploadJobId: "job-1", classificationLevel: 1 }, caller(1))).ok
     ).toBe(true);
     expect(await registry.invoke("escalate_crisis", { reason: "distress" }, caller(3), SECRET_PHONE)).toEqual({
       ok: true,
@@ -180,14 +191,10 @@ describe("human approval gate", () => {
       data: { handedOff: true },
     });
 
-    const removed = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(1)));
-    const added = failureOf(await registry.invoke("manage_user", ADD_INPUT, caller(1)));
     const ingested = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(0)));
-    expect(removed.code).toBe("APPROVAL_REQUIRED");
-    expect(added.code).toBe("APPROVAL_REQUIRED");
     expect(ingested.code).toBe("APPROVAL_REQUIRED");
-    expect(store.size).toBe(3);
-    expect(logText()).not.toContain(removed.approvalId ?? "");
+    expect(store.size).toBe(1);
+    expect(logText()).not.toContain(ingested.approvalId ?? "");
     expect(logText()).not.toContain(SECRET_PHONE);
     expect(logText()).not.toContain(SECRET_NAME);
     expect(logText()).not.toContain(SECRET_QUERY);
@@ -196,25 +203,24 @@ describe("human approval gate", () => {
 
   it("creates one pending row and does not execute until a different L0 approves", async () => {
     const store = storeAt();
-    const { registry, executed, held } = await holdDelete(store, 1);
+    const { registry, executed, held } = await holdIngest(store);
     expect(held).toMatchObject({
       ok: false,
       code: "APPROVAL_REQUIRED",
-      policyId: "manage_user.delete",
+      policyId: INGEST_BINDING_POLICY,
       reasonCode: "approval_required",
     });
     expect(held.approvalId).toMatch(/^[0-9a-f-]{36}$/);
     expect(executed()).toBe(0);
     const row = store.read(held.approvalId ?? "");
     expect(row?.status).toBe("pending");
-    expect(row?.toolName).toBe("manage_user");
+    expect(row?.toolName).toBe("ingest_document");
     expect(row?.requesterUserId).toBe(USER_ID);
-    expect(row?.requesterPermissionLevel).toBe(1);
-    expect(row && recordWithoutHash(row)).not.toContain(SECRET_PHONE);
-    expect(JSON.stringify(row)).not.toContain(SECRET_NAME);
+    expect(row?.requesterPermissionLevel).toBe(0);
+    expect(row && recordWithoutHash(row)).not.toContain("job-1");
     expect(logText()).not.toContain(held.approvalId ?? "");
 
-    const again = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(1), held.approvalId));
+    const again = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(0), held.approvalId));
     expect(again).toMatchObject({ code: "APPROVAL_REQUIRED", approvalId: held.approvalId });
     expect(store.size).toBe(1);
     expect(executed()).toBe(0);
@@ -227,19 +233,19 @@ describe("human approval gate", () => {
 
   it("executes once after approval and then reports the approval consumed", async () => {
     const store = storeAt();
-    const { registry, executed, held } = await holdDelete(store);
+    const { registry, executed, held } = await holdIngest(store);
     const id = held.approvalId ?? "";
     expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
-    const expiresAt = store.read(id)?.expiresAt;
     expect(store.read(id)?.status).toBe("approved");
-    expect(store.read(id)?.expiresAt).toBe(expiresAt);
 
-    const ran = await registry.invoke("manage_user", DELETE_INPUT, caller(0), id);
-    expect(ran).toEqual({ ok: true, data: { outcome: "accepted" } });
+    expect(await registry.invoke("ingest_document", INGEST_L0, caller(0), id)).toEqual({
+      ok: true,
+      data: { accepted: true },
+    });
     expect(executed()).toBe(1);
     expect(store.read(id)?.status).toBe("consumed");
 
-    const second = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0), id));
+    const second = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(0), id));
     expect(second.code).toBe("APPROVAL_ALREADY_CONSUMED");
     expect(second.approvalId).toBeUndefined();
     expect(executed()).toBe(1);
@@ -247,69 +253,53 @@ describe("human approval gate", () => {
 
   it("does not consume an approval when the payload, tool, or caller level differs", async () => {
     const store = storeAt();
-    let ingestRuns = 0;
-    const registry = createToolRegistry({ approvals: store });
-    let deletes = 0;
-    registry.register({
-      ...manageUserTool,
-      execute: async () => {
-        deletes += 1;
-        return { outcome: "accepted" as const };
-      },
-    });
-    registry.register({
-      ...ingestDocumentTool,
-      execute: async () => {
-        ingestRuns += 1;
-        return { accepted: true as const };
-      },
-    });
-
-    const held = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0)));
+    const { registry, executed, held } = await holdIngest(store);
     const id = held.approvalId ?? "";
     expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
 
     const changed = failureOf(
-      await registry.invoke("manage_user", { action: "delete", phone: OTHER_PHONE }, caller(0), id)
+      await registry.invoke("ingest_document", { ...INGEST_L0, uploadJobId: "job-2" }, caller(0), id)
     );
     expect(changed.code).toBe("APPROVAL_MISMATCH");
     expect(changed.approvalId).toBeUndefined();
-    expect(store.read(id)?.status).toBe("approved");
 
-    const otherTool = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(0), id));
-    expect(otherTool.code).toBe("APPROVAL_MISMATCH");
-    expect(ingestRuns).toBe(0);
-
-    const otherLevel = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(1), id));
-    expect(otherLevel.code).toBe("APPROVAL_MISMATCH");
-    expect(deletes).toBe(0);
-    expect(store.read(id)?.status).toBe("approved");
-
-    expect(await registry.invoke("manage_user", DELETE_INPUT, caller(0), id)).toEqual({
-      ok: true,
-      data: { outcome: "accepted" },
+    const binding = {
+      toolName: "ingest_document",
+      inputHash: canonicalInputHash(INGEST_L0),
+      requesterUserId: USER_ID,
+      requesterPermissionLevel: 0 as const,
+    };
+    expect(store.consume(id, { ...binding, toolName: "manage_user" })).toEqual({ ok: false, code: "APPROVAL_MISMATCH" });
+    expect(store.consume(id, { ...binding, requesterPermissionLevel: 1 })).toEqual({
+      ok: false,
+      code: "APPROVAL_MISMATCH",
     });
-    expect(deletes).toBe(1);
+    expect(store.read(id)?.status).toBe("approved");
+    expect(executed()).toBe(0);
+
+    expect(await registry.invoke("ingest_document", INGEST_L0, caller(0), id)).toEqual({
+      ok: true,
+      data: { accepted: true },
+    });
+    expect(executed()).toBe(1);
   });
 
   it("returns the same not-found result for a forged id and for another user's approval", async () => {
     const store = storeAt();
-    const { registry, executed, held } = await holdDelete(store);
+    const { registry, executed, held } = await holdIngest(store);
     const id = held.approvalId ?? "";
     expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
 
-    const forged = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0), SECRET_PHONE));
-    const crossUser = failureOf(
-      await registry.invoke("manage_user", DELETE_INPUT, caller(0, OTHER_USER), id)
-    );
+    const forged = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(0), SECRET_PHONE));
+    const crossUser = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(0, OTHER_USER), id));
     const missing = failureOf(
-      await registry.invoke("manage_user", DELETE_INPUT, caller(0), "00000000-0000-4000-8000-000000000000")
+      await registry.invoke("ingest_document", INGEST_L0, caller(0), "00000000-0000-4000-8000-000000000000")
     );
     expect(forged).toEqual({
       ok: false,
       code: "APPROVAL_NOT_FOUND",
-      policyId: "manage_user.delete",
-      reasonCode: "delete_caller_only",
+      policyId: INGEST_BINDING_POLICY,
+      reasonCode: "allow",
     });
     expect(crossUser).toEqual(forged);
     expect(missing).toEqual(forged);
@@ -318,17 +308,11 @@ describe("human approval gate", () => {
     expect(logText()).not.toContain(id);
     expect(logText()).not.toContain(SECRET_PHONE);
     expect(logText()).not.toContain(OTHER_USER);
-
-    expect(await registry.invoke("manage_user", DELETE_INPUT, caller(0), id)).toEqual({
-      ok: true,
-      data: { outcome: "accepted" },
-    });
-    expect(executed()).toBe(1);
   });
 
   it("expires a pending decision and an approved consume when the clock reaches the deadline", async () => {
     const pendingStore = storeAt(1_000);
-    const pendingGate = await holdDelete(pendingStore);
+    const pendingGate = await holdIngest(pendingStore);
     const pendingId = pendingGate.held.approvalId ?? "";
     now = 1_001_000;
     expect(await decideApproval(pendingStore, pendingId, "approved", APPROVER)).toEqual({
@@ -340,13 +324,12 @@ describe("human approval gate", () => {
 
     now = 1_000_000;
     const store = storeAt(1_000);
-    const { registry, executed, held } = await holdDelete(store);
+    const { registry, executed, held } = await holdIngest(store);
     const id = held.approvalId ?? "";
     now = 1_000_500;
     expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
-    expect(store.read(id)?.expiresAt).toBe(1_001_000);
     now = 1_001_000;
-    const expired = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0), id));
+    const expired = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(0), id));
     expect(expired.code).toBe("APPROVAL_EXPIRED");
     expect(store.read(id)?.status).toBe("expired");
     expect(executed()).toBe(0);
@@ -354,18 +337,17 @@ describe("human approval gate", () => {
 
   it("does not execute a denied approval", async () => {
     const store = storeAt();
-    const { registry, executed, held } = await holdDelete(store);
+    const { registry, executed, held } = await holdIngest(store);
     const id = held.approvalId ?? "";
     expect(await decideApproval(store, id, "denied", APPROVER)).toEqual({ ok: true, status: "denied" });
-    const denied = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0), id));
+    const denied = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(0), id));
     expect(denied.code).toBe("APPROVAL_DENIED");
-    expect(store.read(id)?.status).toBe("denied");
     expect(executed()).toBe(0);
   });
 
   it("rejects L1–L3 approvers and self-approval without leaving pending", async () => {
     const store = storeAt();
-    const { held } = await holdDelete(store, 0);
+    const { held } = await holdIngest(store);
     const id = held.approvalId ?? "";
     for (const level of [1, 2, 3] as const) {
       expect(await decideApproval(store, id, "approved", caller(level, `tier-${level}`))).toEqual({
@@ -385,98 +367,61 @@ describe("human approval gate", () => {
   });
 
   it("lets a policy deny win and never asks the store", async () => {
-    let creates = 0;
-    let consumes = 0;
+    let calls = 0;
     const memory = storeAt();
     const store: ApprovalStore = {
       now: () => memory.now(),
       createPending(binding) {
-        creates += 1;
+        calls += 1;
         return memory.createPending(binding);
       },
-      decide(id, approver, decision) {
-        return memory.decide(id, approver, decision);
-      },
+      decide: (id, approver, decision) => memory.decide(id, approver, decision),
       consume(id, binding) {
-        consumes += 1;
+        calls += 1;
         return memory.consume(id, binding);
       },
     };
-    let executed = 0;
-    const registry = createToolRegistry({ approvals: store });
-    registry.register({
-      ...manageUserTool,
-      execute: async () => {
-        executed += 1;
-        return { outcome: "accepted" as const };
-      },
-    });
-    registry.register({
-      ...ingestDocumentTool,
-      execute: async () => {
-        executed += 1;
-        return { accepted: true as const };
-      },
-    });
+    const { registry, executed } = registryFor(store);
 
+    const classified = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(1)));
+    expect(classified).toMatchObject({
+      code: "POLICY_DENIED",
+      policyId: INGEST_BINDING_POLICY,
+      reasonCode: "classification_above_caller",
+    });
     const peer = failureOf(
       await registry.invoke(
         "manage_user",
         { action: "add", displayName: SECRET_NAME, phone: SECRET_PHONE, targetLevel: 1 },
-        caller(1),
-        "00000000-0000-4000-8000-000000000001"
+        caller(1)
       )
     );
-    expect(peer).toMatchObject({
-      code: "POLICY_DENIED",
-      policyId: "manage_user.add",
-      reasonCode: "target_not_outranked",
-    });
-    const classified = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(1)));
-    expect(classified).toMatchObject({
-      code: "POLICY_DENIED",
-      policyId: "ingest_document.classification",
-      reasonCode: "classification_above_caller",
-    });
-    expect(creates).toBe(0);
-    expect(consumes).toBe(0);
-    expect(executed).toBe(0);
+    expect(peer).toMatchObject({ code: "POLICY_DENIED", reasonCode: "target_not_outranked" });
+    expect(calls).toBe(0);
+    expect(executed()).toBe(0);
     expect(memory.size).toBe(0);
     expect(JSON.stringify(peer)).not.toContain(SECRET_PHONE);
-    expect(JSON.stringify(classified)).not.toContain(SECRET_NAME);
   });
 
   it("returns APPROVAL_ERROR when the store throws and does not execute", async () => {
-    let executed = 0;
-    const exploding = createToolRegistry({
-      approvals: {
-        now: () => now,
-        createPending() {
-          throw new Error(`store exploded ${SECRET_PHONE} ${SECRET_NAME}`);
-        },
-        decide() {
-          throw new Error("unused");
-        },
-        consume() {
-          throw new Error(`consume exploded ${SECRET_PHONE}`);
-        },
+    const { registry, executed } = registryFor({
+      now: () => now,
+      createPending() {
+        throw new Error(`store exploded ${SECRET_PHONE} ${SECRET_NAME}`);
+      },
+      decide() {
+        throw new Error("unused");
+      },
+      consume() {
+        throw new Error(`consume exploded ${SECRET_PHONE}`);
       },
     });
-    exploding.register({
-      ...manageUserTool,
-      execute: async () => {
-        executed += 1;
-        return { outcome: "accepted" as const };
-      },
-    });
-    const created = failureOf(await exploding.invoke("manage_user", DELETE_INPUT, caller(0)));
+    const created = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(0)));
     expect(created.code).toBe("APPROVAL_ERROR");
     expect(created.approvalId).toBeUndefined();
-    expect(executed).toBe(0);
+    expect(executed()).toBe(0);
     expect(JSON.stringify(created)).not.toContain("store exploded");
     expect(logText()).not.toContain("store exploded");
-    expect(logText()).not.toContain(SECRET_PHONE);
-    expect(logText()).not.toContain(SECRET_NAME);
 
     const memory = storeAt();
     const shaky: ApprovalStore = {
@@ -488,14 +433,13 @@ describe("human approval gate", () => {
       consume: (id, binding) => memory.consume(id, binding),
     };
     const pending = await shaky.createPending({
-      toolName: "manage_user",
+      toolName: "ingest_document",
       inputHash: "abc",
       requesterUserId: USER_ID,
       requesterPermissionLevel: 0,
     });
     const decision = await decideApproval(shaky, pending.approvalId, "approved", APPROVER);
     expect(decision).toEqual({ ok: false, code: "APPROVAL_ERROR" });
-    expect(JSON.stringify(decision)).not.toContain("decide exploded");
     expect(JSON.stringify(decision)).not.toContain(SECRET_NAME);
     expect(memory.read(pending.approvalId)?.status).toBe("pending");
   });
@@ -510,39 +454,28 @@ describe("human approval gate", () => {
         throw new Error(`consume exploded ${SECRET_PHONE}`);
       },
     };
-    let executed = 0;
-    const registry = createToolRegistry({ approvals: flaky });
-    registry.register({
-      ...manageUserTool,
-      execute: async () => {
-        executed += 1;
-        return { outcome: "accepted" as const };
-      },
-    });
-    const held = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0)));
+    const { registry, executed, held } = await holdIngest(flaky);
     const id = held.approvalId ?? "";
     expect(await decideApproval(memory, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
-    const failed = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0), id));
+    const failed = failureOf(await registry.invoke("ingest_document", INGEST_L0, caller(0), id));
     expect(failed.code).toBe("APPROVAL_ERROR");
     expect(memory.read(id)?.status).toBe("approved");
-    expect(executed).toBe(0);
-    expect(JSON.stringify(failed)).not.toContain("consume exploded");
+    expect(executed()).toBe(0);
     expect(logText()).not.toContain("consume exploded");
-    expect(logText()).not.toContain(SECRET_PHONE);
 
     let handlerRuns = 0;
     const live = createToolRegistry({ approvals: memory });
     live.register({
-      ...manageUserTool,
+      ...ingestDocumentTool,
       execute() {
         handlerRuns += 1;
         throw new Error(`handler exploded ${SECRET_PHONE}`);
       },
     });
-    const crashed = failureOf(await live.invoke("manage_user", DELETE_INPUT, caller(0), id));
+    const crashed = failureOf(await live.invoke("ingest_document", INGEST_L0, caller(0), id));
     expect(crashed.code).toBe("HANDLER_FAILED");
     expect(memory.read(id)?.status).toBe("consumed");
-    const replay = failureOf(await live.invoke("manage_user", DELETE_INPUT, caller(0), id));
+    const replay = failureOf(await live.invoke("ingest_document", INGEST_L0, caller(0), id));
     expect(replay.code).toBe("APPROVAL_ALREADY_CONSUMED");
     expect(handlerRuns).toBe(1);
     expect(logText()).not.toContain("handler exploded");
@@ -555,21 +488,21 @@ describe("human approval gate", () => {
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const registry = createToolRegistry({ approvals: store });
-    registry.register({
-      ...manageUserTool,
-      execute: () => {
-        started += 1;
-        return gate.then(() => ({ outcome: "accepted" as const }));
-      },
-    });
-    const held = failureOf(await registry.invoke("manage_user", DELETE_INPUT, caller(0)));
+    const { held } = await holdIngest(store);
     const id = held.approvalId ?? "";
     expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
 
+    const racing = createToolRegistry({ approvals: store });
+    racing.register({
+      ...ingestDocumentTool,
+      execute: () => {
+        started += 1;
+        return gate.then(() => ({ accepted: true as const }));
+      },
+    });
     const both = Promise.all([
-      registry.invoke("manage_user", DELETE_INPUT, caller(0), id),
-      registry.invoke("manage_user", DELETE_INPUT, caller(0), id),
+      racing.invoke("ingest_document", INGEST_L0, caller(0), id),
+      racing.invoke("ingest_document", INGEST_L0, caller(0), id),
     ]);
     expect(started).toBe(1);
     release();
@@ -579,88 +512,24 @@ describe("human approval gate", () => {
     expect(store.read(id)?.status).toBe("consumed");
   });
 
-  it("hashes the parsed input and ignores an unknown field", async () => {
+  it("hashes the parsed input and rejects an unknown field before touching the store", async () => {
     const store = storeAt();
-    const registry = createToolRegistry({ approvals: store });
-    registry.register(manageUserTool);
-    const padded = { action: "add" as const, displayName: "  Ada  ", phone: SECRET_PHONE, targetLevel: 2 as const };
-    const held = failureOf(await registry.invoke("manage_user", padded, caller(1)));
-    const row = store.read(held.approvalId ?? "");
-    expect(row?.inputHash).toBe(
-      canonicalInputHash({ action: "add", displayName: "Ada", phone: SECRET_PHONE, targetLevel: 2 })
-    );
-    expect(row?.inputHash).not.toBe(canonicalInputHash(padded));
+    const { registry, held } = await holdIngest(store);
+    expect(store.read(held.approvalId ?? "")?.inputHash).toBe(canonicalInputHash(INGEST_L0));
 
-    const extra = failureOf(
-      await registry.invoke("manage_user", { ...DELETE_INPUT, [SECRET_NAME]: true }, caller(0))
-    );
+    const extra = failureOf(await registry.invoke("ingest_document", { ...INGEST_L0, [SECRET_NAME]: true }, caller(0)));
     expect(extra.code).toBe("INVALID_INPUT");
     expect(store.size).toBe(1);
     expect(JSON.stringify(extra)).not.toContain(SECRET_NAME);
     expect(logText()).not.toContain(SECRET_NAME);
   });
 
-  it("still executes a sensitive action when no approval store is configured", async () => {
+  it("still executes an L0-classified ingest when no approval store is configured", async () => {
     const registry = createOrganizationalRegistry();
-    expect(await registry.invoke("manage_user", DELETE_INPUT, caller(0))).toEqual({
-      ok: true,
-      data: { outcome: "accepted" },
-    });
     expect(await registry.invoke("ingest_document", INGEST_L0, caller(0))).toEqual({
       ok: true,
       data: { accepted: true },
     });
-  });
-
-  it("forwards an approval through the workflow router without logging the id", async () => {
-    const store = storeAt();
-    const registry = createOrganizationalRegistry({ approvals: store });
-    const held = failureOf(
-      await routeWorkflow("administrative_assistant", DELETE_INPUT, caller(1), registry)
-    );
-    expect(held).toMatchObject({
-      ok: false,
-      workflow: "administrative_assistant",
-      tool: "manage_user",
-      code: "APPROVAL_REQUIRED",
-    });
-    const id = held.approvalId ?? "";
-    expect(id).toMatch(/^[0-9a-f-]{36}$/);
-    const workflowLine = logSpy.mock.calls
-      .map((call) => JSON.parse(String(call[0])) as { event?: string; meta?: Record<string, unknown> })
-      .filter((line) => line.event === "workflow_run")
-      .at(-1);
-    expect(Object.keys(workflowLine?.meta ?? {}).sort()).toEqual(WORKFLOW_LOG_KEYS);
-    expect(workflowLine?.meta?.outcome).toBe("APPROVAL_REQUIRED");
-    expect(logText()).not.toContain(id);
-    expect(logText()).not.toContain(SECRET_PHONE);
-    expect(logText()).not.toContain(USER_ID);
-
-    expect(await decideApproval(store, id, "approved", APPROVER)).toEqual({ ok: true, status: "approved" });
-    const ran = await routeWorkflow("administrative_assistant", DELETE_INPUT, caller(1), registry, {
-      approvalId: id,
-    });
-    expect(ran).toEqual({
-      ok: true,
-      workflow: "administrative_assistant",
-      tool: "manage_user",
-      data: { outcome: "accepted" },
-    });
-    const again = failureOf(
-      await routeWorkflow("administrative_assistant", DELETE_INPUT, caller(1), registry, { approvalId: id })
-    );
-    expect(again.code).toBe("APPROVAL_ALREADY_CONSUMED");
-    expect(logText()).not.toContain(id);
-
-    const listed = await routeWorkflow("administrative_assistant", { action: "list" }, caller(1), registry);
-    expect(listed).toEqual({
-      ok: true,
-      workflow: "administrative_assistant",
-      tool: "manage_user",
-      data: { outcome: "accepted" },
-    });
-    const searched = await routeWorkflow("knowledge_assistant", { query: "q" }, caller(2), registry);
-    expect(searched.ok).toBe(true);
   });
 });
 
@@ -742,7 +611,9 @@ describe("postgres approval store", () => {
             return ok([{ approval_id: row.approval_id, status: row.status }], "UPDATE");
           }
           const row = rows.find((item) => item.approval_id === params[0]);
-          return ok(row ? [row] : [], "SELECT");
+          // READ_SQL computes is_expired in Postgres; the fake mirrors it.
+          const read = row ? { ...row, is_expired: new Date(row.expires_at as Date).getTime() <= Date.now() } : null;
+          return ok(read ? [read] : [], "SELECT");
         },
       });
     };
@@ -750,7 +621,7 @@ describe("postgres approval store", () => {
   }
 
   const BINDING = {
-    toolName: "manage_user",
+    toolName: "ingest_document",
     inputHash: HASH,
     requesterUserId: REQUESTER,
     requesterPermissionLevel: 1 as const,

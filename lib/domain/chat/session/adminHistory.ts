@@ -43,7 +43,11 @@ const REPORT_TIMEZONE = process.env.CHAT_REPORT_TIMEZONE ?? "Asia/Jerusalem";
  * became 00:00 UTC — 02:00 or 03:00 in Jerusalem — so a report run overnight
  * dropped everything said before then.
  */
-const LOCAL_MIDNIGHT_SQL = "(date_trunc('day', now() AT TIME ZONE $2) AT TIME ZONE $2)";
+function localMidnightSql(timezoneParam: string): string {
+  return `(date_trunc('day', now() AT TIME ZONE ${timezoneParam}) AT TIME ZONE ${timezoneParam})`;
+}
+
+const LOCAL_MIDNIGHT_SQL = localMidnightSql("$2");
 
 /**
  * Row shape of the two chat-history reports below. They select the same columns
@@ -110,6 +114,47 @@ async function fetchTodayStaffChatHistories(
     return result.rows.map(toStaffChatRow);
   } catch (err) {
     logError("admin_history_fetch_staff_failed", err, { requesterPermissionLevel, levels });
+    throw err;
+  }
+}
+
+export interface StaffDayRow extends StaffChatRow {
+  userId: string;
+}
+
+/**
+ * The daily staff summary's single read: today's in-scope **user** turns
+ * (assistant and system rows excluded) plus local midnight, in one RLS
+ * transaction at the requester's own tier. Scope follows resolveReportLevels.
+ */
+export async function loadTodayStaffDay(
+  requesterPermissionLevel: PermissionLevel
+): Promise<{ windowStart: number; rows: StaffDayRow[]; formatted: string }> {
+  const levels = resolveReportLevels(requesterPermissionLevel);
+  try {
+    const { windowStart, rows } = await withRlsTransaction(requesterPermissionLevel, async (client) => {
+      const start = await client.query<{ window_start: string | number }>(
+        `SELECT (extract(epoch FROM ${localMidnightSql("$1")}) * 1000)::bigint AS window_start`,
+        [REPORT_TIMEZONE]
+      );
+      const turns = await client.query<StaffChatQueryRow & { user_id: string }>(
+        `SELECT u.id::text AS user_id, u.phone_number, u.display_name, u.permission_level,
+                ch.role, ch.content, ch.occurred_at
+           FROM chat_history ch
+           INNER JOIN users u ON u.phone_number = ch.sender_id
+          WHERE u.permission_level = ANY($1::int[])
+            AND ch.role = 'user'
+            AND ch.occurred_at >= ${LOCAL_MIDNIGHT_SQL}
+          ORDER BY u.display_name NULLS LAST, u.phone_number, ch.occurred_at ASC`,
+        [levels, REPORT_TIMEZONE]
+      );
+      return { windowStart: Number(start.rows[0]?.window_start), rows: turns.rows };
+    });
+    if (!Number.isSafeInteger(windowStart)) throw new Error("local midnight unavailable");
+    const mapped = rows.map((row) => ({ ...toStaffChatRow(row), userId: row.user_id }));
+    return { windowStart, rows: mapped, formatted: formatStaffRowsForLlm(mapped, requesterPermissionLevel) };
+  } catch (err) {
+    logError("admin_history_fetch_staff_day_failed", err, { requesterPermissionLevel, levels });
     throw err;
   }
 }

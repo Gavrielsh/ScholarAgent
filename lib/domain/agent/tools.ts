@@ -1,10 +1,10 @@
 // Tool runtime: the policy engine, the typed registry and its invoke path, the
 // six organizational tools, and the live production wiring.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 
-import { withRlsTransaction, withUserTransaction } from "@/lib/core/db";
+import { withUserTransaction } from "@/lib/core/db";
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
 import { logError, logInfo } from "@/lib/core/logger";
 import {
@@ -12,14 +12,12 @@ import {
   type ApprovalStore,
   canonicalInputHash,
   createPgApprovalStore,
-  decideApproval,
 } from "@/lib/domain/agent/approvals";
 import {
   createPgCrisisStore,
   CRISIS_FAULTS,
   type CrisisFault,
   type CrisisStore,
-  escalateOverdueCrises,
 } from "@/lib/domain/agent/crisis";
 import {
   isAccessLevel,
@@ -34,7 +32,6 @@ import {
   type CrisisTelemetryEvent,
   MemoryAgentTelemetry,
   type ReportDataProvider,
-  type ReportQuery,
   type ReportTurn,
   safeRecord,
   windowPairIsValid,
@@ -44,7 +41,6 @@ import {
   getAllManagedUsers,
   insertAdminManagedUser,
   listResponderPhones,
-  lookupPhoneByUserId,
   redactPhone,
 } from "@/lib/security/auth";
 
@@ -134,8 +130,9 @@ export function classificationCoversCaller(
 }
 
 /**
- * Same comparison as `canManagePermissionLevel`. L0 manages L1–L3. Every
- * other tier manages only a strictly less privileged level.
+ * The one outranking rule for user management. L0 manages L1–L3. Every other
+ * tier manages only a strictly less privileged level, so an L1 cannot touch a
+ * peer L1. The delete SQL in `deleteAdminManagedUser` repeats it atomically.
  */
 export function outranksManagedLevel(caller: AccessLevel, targetLevel: AccessLevel): boolean {
   return caller === 0 ? targetLevel >= 1 : caller < targetLevel;
@@ -251,6 +248,8 @@ function evaluateManageUser(input: unknown, caller: AccessLevel): PolicyDecision
   }
 
   if (input.action === "list") {
+    // The directory spans every tier, so only L0 may read it.
+    if (caller !== 0) return decide("deny", "manage_user.list", "role_ceiling");
     if (!hasOnlyKeys(input, ["action"])) return decide("deny", "manage_user.list", "unexpected_field");
     return decide("allow", "manage_user.list", "allow");
   }
@@ -269,7 +268,7 @@ function evaluateManageUser(input: unknown, caller: AccessLevel): PolicyDecision
     if (!isManagedTarget(input.targetLevel)) {
       return decide("deny", "manage_user.add", "target_level_invalid");
     }
-    if (!(input.targetLevel > caller)) {
+    if (!outranksManagedLevel(caller, input.targetLevel)) {
       return decide("deny", "manage_user.add", "target_not_outranked");
     }
     return decide("allow", "manage_user.add", "allow");
@@ -415,21 +414,12 @@ export interface PolicyEvaluator {
 export interface ToolRegistryOptions {
   /** Test seam. `createOrganizationalRegistry` does not accept one. */
   evaluate?: PolicyEvaluator;
-  /** When set, add, delete, and classification-0 ingest wait for approval. */
+  /** When set, a classification-0 ingest waits for a second L0's approval. */
   approvals?: ApprovalStore;
   /** When set, escalate_crisis records a receipt row. The handoff still returns without one. */
   crisis?: CrisisStore;
   /** When set, invoke records a sanitized tool span. A throw here is discarded. */
   telemetry?: AgentTelemetry;
-  /**
-   * After a new crisis row is stored. Deduped opens and store failures do not
-   * call it. A throw becomes `notifier_fault` and still returns `handedOff`.
-   */
-  onCrisisOpen?: (event: {
-    escalationId: string;
-    requesterUserId: string;
-    requesterPermissionLevel: AccessLevel;
-  }) => void | Promise<void>;
 }
 
 export interface ToolRegistry {
@@ -532,7 +522,6 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
   const approvals = options?.approvals;
   const crisisStore = options?.crisis;
   const telemetry = options?.telemetry;
-  const onCrisisOpen = options?.onCrisisOpen;
   const evaluate = options?.evaluate ?? ((toolMeta, parsedInput, ctx) => evaluatePolicy(toolMeta.name, toolMeta, parsedInput, ctx));
 
   return {
@@ -709,30 +698,21 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
               requestId: parsedCtx.ctx.requestId,
             });
             const opened = isThenable(openedRaw) ? await openedRaw : openedRaw;
-            let fault = crisisFault;
-            if (!opened.deduped && onCrisisOpen) {
-              try {
-                await onCrisisOpen({
-                  escalationId: opened.escalationId,
-                  requesterUserId: parsedCtx.ctx.userId,
-                  requesterPermissionLevel: parsedCtx.ctx.permissionLevel,
-                });
-              } catch {
-                fault = fault ?? "notifier_fault";
-              }
-            }
             const data = {
               handedOff: true as const,
               escalationId: opened.escalationId,
               ...(opened.deduped ? { deduped: true as const } : {}),
-              ...(fault ? { fault } : {}),
+              ...(crisisFault ? { fault: crisisFault } : {}),
             };
             const parsedCrisis = registered.outputSchema.safeParse(data);
             if (!parsedCrisis.success) {
+              logError("crisis_store_failed", new Error("crisis receipt rejected by the output schema"), { requestId });
               return finish({ ok: true, data: { handedOff: true, fault: "store_fault" } });
             }
             return finish({ ok: true, data: parsedCrisis.data });
-          } catch {
+          } catch (err) {
+            // The handoff still returns. The receipt is lost, so say so loudly.
+            logError("crisis_store_failed", err, { requestId, permissionLevel });
             return finish({ ok: true, data: { handedOff: true, fault: "store_fault" } });
           }
         }
@@ -768,6 +748,7 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
           policyId,
           decision,
           reasonCode,
+          fault: recordedFault ?? null,
         });
         safeRecord(telemetry, (recorder) => {
           recorder.recordTool({
@@ -816,13 +797,14 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
 // The six organizational tools. The exported executors stay side-effect free so
 // unit tests and `scripts/evaluate_runner.ts` do not touch Postgres or WhatsApp.
 // `createOrganizationalRegistry({ executors })` is how the live orchestrator
-// replaces a stub. `requiresApproval` stays false: add, delete, and an L0
-// ingest are gated per action by `actionNeedsApproval`, which `approvalScope`
-// advertises to `listToolsForRole`.
+// replaces a stub. `requiresApproval` stays false: an L0-classified ingest is
+// gated per action by `actionNeedsApproval`, which `approvalScope` advertises
+// to `listToolsForRole`. manage_user is never held for approval.
 
 export const SEARCH_QUERY_MAX = 500;
 export const DISPLAY_NAME_MAX = 80;
 export const UPLOAD_JOB_ID_MAX = 64;
+export const TRANSCRIPT_MAX = 200_000;
 
 const idToken = (max: number) => z.string().min(1).max(max).regex(/^[A-Za-z0-9_-]+$/);
 const phoneDigits = z.string().regex(/^\d{8,15}$/);
@@ -855,14 +837,6 @@ export const staffSummaryInput = z
   })
   .superRefine(rejectBadWindow);
 
-export const staffSummaryWorkflowInput = z
-  .strictObject({
-    report: z.literal("staff_summary"),
-    date: z.literal("today"),
-    ...reportWindowShape,
-  })
-  .superRefine(rejectBadWindow);
-
 const staffSummaryStubOutput = z.strictObject({
   scope: z.enum(["all", "staff"]),
   turnCount: z.number().int().nonnegative(),
@@ -878,6 +852,8 @@ const staffSummaryReportOutput = z
     windowStart: z.number().int().safe(),
     windowEnd: z.number().int().safe(),
     generatedAt: z.number().int().safe(),
+    /** Today's in-scope user turns, formatted for the narrative summary. Never logged. */
+    transcript: z.string().max(TRANSCRIPT_MAX).optional(),
   })
   .superRefine((value, ctx) => {
     const expected = value.scope === "organization" ? ["0", "1", "2", "3"] : ["2", "3"];
@@ -894,8 +870,11 @@ export const staffSummaryOutput = z.union([staffSummaryStubOutput, staffSummaryR
 export const userHistoryInput = z.strictObject({
   displayName: z.string().min(1).max(DISPLAY_NAME_MAX),
 });
+/** userFound=false: no such user. userFound=true, messageCount=0: exists, silent today. */
 export const userHistoryOutput = z.strictObject({
-  matchCount: z.number().int().nonnegative(),
+  userFound: z.boolean(),
+  messageCount: z.number().int().nonnegative(),
+  transcript: z.string().max(TRANSCRIPT_MAX).optional(),
 });
 
 export const ingestDocumentInput = z.strictObject({
@@ -982,7 +961,7 @@ export const userHistoryTool = define({
   requiresApproval: false,
   inputSchema: userHistoryInput,
   outputSchema: userHistoryOutput,
-  execute: async () => ({ matchCount: 0 }),
+  execute: async () => ({ userFound: false, messageCount: 0 }),
 });
 
 export const ingestDocumentTool = define({
@@ -1003,10 +982,9 @@ export const manageUserTool = define({
   sideEffect: "write",
   maxPermissionLevel: 1,
   requiresApproval: false,
-  approvalScope: "action",
   inputSchema: manageUserInput,
   outputSchema: manageUserOutput,
-  execute: async () => ({ outcome: "accepted" as const }),
+  execute: async (): Promise<z.infer<typeof manageUserOutput>> => ({ outcome: "accepted" }),
 });
 
 export const escalateCrisisTool = define({
@@ -1054,18 +1032,12 @@ export function createOrganizationalRegistry(options?: {
   reports?: ReportDataProvider;
   reportNow?: () => number;
   telemetry?: AgentTelemetry;
-  onCrisisOpen?: (event: {
-    escalationId: string;
-    requesterUserId: string;
-    requesterPermissionLevel: 0 | 1 | 2 | 3;
-  }) => void | Promise<void>;
   executors?: Partial<Record<ToolName, (input: unknown, ctx: ToolContext) => Promise<unknown>>>;
 }): ToolRegistry {
   const registry = createToolRegistry({
     approvals: options?.approvals,
     crisis: options?.crisis,
     telemetry: options?.telemetry,
-    onCrisisOpen: options?.onCrisisOpen,
   });
   const executors = options?.executors;
   const reports = options?.reports;
@@ -1094,6 +1066,7 @@ function bindExecutor<TInput, TOutput>(
   };
 }
 
+
 // ---------------------------------------------------------------------------
 // Production registry
 // ---------------------------------------------------------------------------
@@ -1105,22 +1078,29 @@ function bindExecutor<TInput, TOutput>(
 // search_knowledge counts RLS-scoped hits. It does not call the bypass retrieval
 // path, and it does not replace `runBaselineRagCore`.
 
-export interface CrisisAlert {
-  escalationId: string;
-  requesterUserId: string;
-  requesterPermissionLevel: AccessLevel;
-  kind: "open" | "fallback";
+/** One RLS-scoped read of today's user turns (from local midnight). */
+export interface StaffDay {
+  /** Local midnight in the report timezone, epoch ms. */
+  windowStart: number;
+  turns: readonly ReportTurn[];
+  /** The same rows, formatted for the narrative summary. */
+  transcript: string;
+}
+
+export interface UserHistoryLookup {
+  userFound: boolean;
+  messageCount: number;
+  transcript?: string;
 }
 
 export interface ProductionPorts {
   retrieve(query: string, permissionLevel: AccessLevel): Promise<number>;
-  loadTurns(query: ReportQuery, permissionLevel: AccessLevel): Promise<readonly ReportTurn[]>;
-  historyCount(displayName: string, permissionLevel: AccessLevel): Promise<number>;
+  loadStaffDay(permissionLevel: AccessLevel): Promise<StaffDay>;
+  userHistory(displayName: string, permissionLevel: AccessLevel): Promise<UserHistoryLookup>;
   listUsers(): Promise<readonly { phone: string; displayName: string; permissionLevel: AccessLevel }[]>;
   addUser(phone: string, displayName: string, targetLevel: number): Promise<boolean>;
   deleteUser(phone: string, requesterLevel: AccessLevel): Promise<"deleted" | "not_found" | "forbidden">;
   acceptUpload(uploadJobId: string, classificationLevel: AccessLevel, ctx: ToolContext): Promise<void>;
-  alertCrisis(alert: CrisisAlert): Promise<void>;
 }
 
 export function buildProductionRegistry(options: {
@@ -1131,33 +1111,34 @@ export function buildProductionRegistry(options: {
   reportNow?: () => number;
 }): ToolRegistry {
   const { ports } = options;
-  const reports: ReportDataProvider = {
-    loadTurns(query) {
-      const permissionLevel: AccessLevel = query.allowedLevels.includes(0) ? 0 : 1;
-      return ports.loadTurns(query, permissionLevel);
-    },
-  };
+  const reportNow = options.reportNow ?? Date.now;
   return createOrganizationalRegistry({
     approvals: options.approvals,
     crisis: options.crisis,
     telemetry: options.telemetry,
-    onCrisisOpen: (event) =>
-      ports.alertCrisis({
-        escalationId: event.escalationId,
-        requesterUserId: event.requesterUserId,
-        requesterPermissionLevel: event.requesterPermissionLevel,
-        kind: "open",
-      }),
     executors: {
       search_knowledge: async (input, ctx) => {
         const query = readString(input, "query");
         return { matchCount: await ports.retrieve(query, ctx.permissionLevel) };
       },
-      get_staff_summary: (input, ctx) =>
-        executeStaffSummary(input, ctx, reports, options.reportNow ?? Date.now),
-      get_user_history: async (input, ctx) => ({
-        matchCount: await ports.historyCount(readString(input, "displayName"), ctx.permissionLevel),
-      }),
+      // "today" means local midnight to now. A caller-supplied window is not
+      // used here: the report and the transcript come from the same rows.
+      get_staff_summary: async (_input, ctx) => {
+        const day = await ports.loadStaffDay(ctx.permissionLevel);
+        const now = reportNow();
+        let windowEnd = Math.max(now, day.windowStart + 1);
+        for (const turn of day.turns) {
+          if (typeof turn.occurredAt === "number" && turn.occurredAt >= windowEnd) windowEnd = turn.occurredAt + 1;
+        }
+        const report = await executeStaffSummary(
+          { windowStart: day.windowStart, windowEnd },
+          ctx,
+          { loadTurns: () => day.turns },
+          () => now
+        );
+        return { ...(report as Record<string, unknown>), transcript: day.transcript };
+      },
+      get_user_history: (input, ctx) => ports.userHistory(readString(input, "displayName"), ctx.permissionLevel),
       ingest_document: async (input, ctx) => {
         const uploadJobId = readString(input, "uploadJobId");
         const classificationLevel = readLevel(input, "classificationLevel");
@@ -1217,16 +1198,21 @@ function readLevel(value: unknown, key: string): AccessLevel {
 // retrieveSimilarDocuments; runBaselineRagCore is not involved.
 
 const MESSAGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const CRISIS_SUMMARY_TIMEOUT_MS = 15_000;
+const CRISIS_SUMMARY_MAX = 600;
 
 const telemetry = new MemoryAgentTelemetry();
 let registry: ToolRegistry | undefined;
 
+/**
+ * A request id the registry accepts. A safe message id is kept, any other id
+ * is hashed, and a missing id gets a fresh UUID so two id-less calls never
+ * share a crisis receipt.
+ */
 export function operationalRequestId(messageId: string | null | undefined): string {
-  if (messageId && MESSAGE_ID_PATTERN.test(messageId)) return messageId;
-  return createHash("sha256")
-    .update(messageId ?? "operational")
-    .digest("hex")
-    .slice(0, 32);
+  if (!messageId) return randomUUID();
+  if (MESSAGE_ID_PATTERN.test(messageId)) return messageId;
+  return createHash("sha256").update(messageId).digest("hex").slice(0, 32);
 }
 
 export function getLiveToolRegistry(): ToolRegistry {
@@ -1241,13 +1227,37 @@ export function getLiveToolRegistry(): ToolRegistry {
   return registry;
 }
 
-export async function recordDistressHandoff(input: {
+export type DistressEscalationOutcome = "not_escalated" | "duplicate" | "alerted" | "alert_failed" | "no_responders";
+
+export interface DistressEscalationInput {
   userId: string;
   permissionLevel: AccessLevel;
   messageId: string | null;
-}): Promise<void> {
+  /** The requester's own phone, as WhatsApp delivered it. */
+  phone: string;
+  displayName?: string;
+  /**
+   * Exactly what the user sent. It goes only into the managers' WhatsApp
+   * message: never logged, persisted, traced, or sent to the summary model.
+   */
+  verbatimText: string;
+  /** PII-redacted text. The only form the summary model sees. */
+  redactedText: string;
+}
+
+/**
+ * The single distress escalation path. Call it after the user's emergency
+ * reply has been sent. It never throws.
+ *
+ * L0 and L1 are not escalated: they are the responders. For L2 and L3 it
+ * records one receipt per inbound message, then alerts every L0 and L1 once,
+ * in parallel, with the requester's name and phone, a short model summary,
+ * and the verbatim message. A store failure still alerts.
+ */
+export async function escalateDistress(input: DistressEscalationInput): Promise<DistressEscalationOutcome> {
+  if (input.permissionLevel <= 1) return "not_escalated";
   try {
-    await getLiveToolRegistry().invoke(
+    const recorded = await getLiveToolRegistry().invoke(
       "escalate_crisis",
       { reason: "distress" },
       {
@@ -1256,35 +1266,104 @@ export async function recordDistressHandoff(input: {
         requestId: operationalRequestId(input.messageId),
       }
     );
-  } catch {
-    // The Hebrew handoff is still sent. A store failure must not hide it.
+    if (recorded.ok && isRecord(recorded.data) && recorded.data.deduped === true) return "duplicate";
+
+    const outcome = await alertManagers(input);
+    safeRecord(telemetry, (recorder) =>
+      recorder.recordCrisis({
+        outcome,
+        permissionLevel: input.permissionLevel,
+        ...(outcome === "alerted" ? {} : { fault: "notifier_fault" }),
+      })
+    );
+    return outcome;
+  } catch (err) {
+    logError("crisis_escalation_failed", err, { permissionLevel: input.permissionLevel });
+    return "alert_failed";
   }
 }
 
-export async function sweepCrisisFallbacks(): Promise<void> {
-  await escalateOverdueCrises(
-    createPgCrisisStore(),
-    Date.now(),
-    {
-      notifyFallback(notice) {
-        return livePorts.alertCrisis({
-          kind: "fallback",
-          escalationId: notice.escalationId,
-          requesterUserId: notice.requesterUserId,
-          requesterPermissionLevel: notice.requesterPermissionLevel,
-        });
-      },
-    },
-    telemetry
-  );
+async function alertManagers(
+  input: DistressEscalationInput
+): Promise<"alerted" | "alert_failed" | "no_responders"> {
+  let responders: string[];
+  try {
+    responders = await listResponderPhones();
+  } catch (err) {
+    logError("crisis_responders_lookup_failed", err);
+    return "alert_failed";
+  }
+  if (responders.length === 0) {
+    logError(
+      "crisis_no_responders",
+      new Error("No L0 or L1 phone number is registered, so no manager received the distress alert."),
+      { permissionLevel: input.permissionLevel }
+    );
+    return "no_responders";
+  }
+
+  const summary = await summarizeDistress(input.redactedText);
+  const body = formatManagerAlert(input, summary);
+  const { sendWhatsAppTextMessage } = await import("@/lib/domain/whatsapp/client");
+  const sent = await Promise.allSettled(responders.map((to) => sendWhatsAppTextMessage({ to, body })));
+
+  let delivered = 0;
+  sent.forEach((result, index) => {
+    if (result.status === "fulfilled") {
+      delivered += 1;
+      return;
+    }
+    logError("crisis_alert_send_failed", result.reason, { phone: redactPhone(responders[index] ?? "") });
+  });
+  if (delivered === 0) {
+    logError("crisis_alert_failed", new Error("No manager received the distress alert."), {
+      responders: responders.length,
+    });
+    return "alert_failed";
+  }
+  return "alerted";
 }
 
-export async function decideLiveApproval(
-  approvalId: string,
-  decision: "approved" | "denied",
-  approver: { userId: string; permissionLevel: AccessLevel }
-) {
-  return decideApproval(createPgApprovalStore(), approvalId, decision, approver, telemetry);
+const CRISIS_SUMMARY_PROMPT =
+  "אתה מסכם פנייה רגישה עבור מנהלים בארגון חינוכי. כתוב בעברית שניים עד שלושה משפטים קצרים: " +
+  "מה הפונה מתאר, האם יש סימן לסכנה מיידית לחיים או לפגיעה גופנית, ועד כמה הפנייה דחופה. " +
+  "אל תמציא פרטים, אל תאבחן, ואל תוסיף המלצות טיפוליות.";
+
+const CRISIS_SUMMARY_UNAVAILABLE = "לא ניתן היה להפיק סיכום אוטומטי. יש לקרוא את ההודעה המקורית שלמטה.";
+
+async function summarizeDistress(redactedText: string): Promise<string> {
+  try {
+    const { getLlmAdapter, resolveFastModel } = await import("@/lib/domain/chat/llm");
+    const answer = await getLlmAdapter().generateText({
+      model: resolveFastModel(),
+      temperature: 0,
+      signal: AbortSignal.timeout(CRISIS_SUMMARY_TIMEOUT_MS),
+      messages: [
+        { role: "system", content: CRISIS_SUMMARY_PROMPT },
+        { role: "user", content: redactedText },
+      ],
+    });
+    const trimmed = answer.trim();
+    if (trimmed) return trimmed.slice(0, CRISIS_SUMMARY_MAX);
+  } catch (err) {
+    logError("crisis_summary_failed", err);
+  }
+  return CRISIS_SUMMARY_UNAVAILABLE;
+}
+
+function formatManagerAlert(input: DistressEscalationInput, summary: string): string {
+  const name = input.displayName?.trim() || "שם לא רשום";
+  return [
+    "התראת מצוקה: נדרשת פנייה אנושית",
+    `פונה: ${name} | טלפון: ${input.phone} | רמת הרשאה: L${input.permissionLevel}`,
+    "",
+    `סיכום: ${summary}`,
+    "",
+    "ההודעה המקורית:",
+    input.verbatimText,
+    "",
+    "המשתמש קיבל הפניה לקווי החירום. נא ליצור איתו קשר בהקדם.",
+  ].join("\n");
 }
 
 const livePorts: ProductionPorts = {
@@ -1294,37 +1373,31 @@ const livePorts: ProductionPorts = {
     return documents.length;
   },
 
-  async loadTurns(query, permissionLevel) {
-    const result = await withRlsTransaction(permissionLevel, (client) =>
-      client.query<{ user_id: string; permission_level: number; occurred_ms: string | number }>(
-        `SELECT u.id::text AS user_id,
-                u.permission_level,
-                (EXTRACT(EPOCH FROM ch.occurred_at) * 1000)::bigint AS occurred_ms
-           FROM chat_history ch
-           INNER JOIN users u ON u.phone_number = ch.sender_id
-          WHERE ch.occurred_at >= to_timestamp($1 / 1000.0)
-            AND ch.occurred_at < to_timestamp($2 / 1000.0)`,
-        [query.windowStart, query.windowEnd]
-      )
-    );
+  async loadStaffDay(permissionLevel) {
+    const { loadTodayStaffDay } = await import("@/lib/domain/chat/session/adminHistory");
+    const day = await loadTodayStaffDay(permissionLevel);
     const turns: ReportTurn[] = [];
-    for (const row of result.rows) {
-      const occurredAt = typeof row.occurred_ms === "number" ? row.occurred_ms : Number(row.occurred_ms);
+    for (const row of day.rows) {
+      const occurredAt = Date.parse(row.occurredAt);
       if (!Number.isFinite(occurredAt)) continue;
-      turns.push({ userId: row.user_id, permissionLevel: row.permission_level, occurredAt });
+      turns.push({ userId: row.userId, permissionLevel: row.permissionLevel, occurredAt });
     }
-    return turns;
+    return { windowStart: day.windowStart, turns, transcript: day.formatted };
   },
 
-  async historyCount(displayName, permissionLevel) {
-    const { fetchTodayChatHistoryForPhone, findUsersByDisplayName } = await import(
+  async userHistory(displayName, permissionLevel) {
+    const { fetchTodayChatHistoryForPhone, findUsersByDisplayName, formatStaffRowsAsDirectReport } = await import(
       "@/lib/domain/chat/session/adminHistory"
     );
-    const matches = await findUsersByDisplayName(displayName, permissionLevel);
-    const first = matches[0];
-    if (!first) return 0;
-    const rows = await fetchTodayChatHistoryForPhone(first.phoneNumber, permissionLevel);
-    return rows.length;
+    const user = (await findUsersByDisplayName(displayName, permissionLevel))[0];
+    if (!user) return { userFound: false, messageCount: 0 };
+    const rows = await fetchTodayChatHistoryForPhone(user.phoneNumber, permissionLevel);
+    if (rows.length === 0) return { userFound: true, messageCount: 0 };
+    return {
+      userFound: true,
+      messageCount: rows.length,
+      transcript: formatStaffRowsAsDirectReport(rows, user.displayName ?? user.phoneNumber),
+    };
   },
 
   async listUsers() {
@@ -1363,37 +1436,4 @@ const livePorts: ProductionPorts = {
     const { enqueueHttpUploadJob } = await import("@/lib/domain/ingestion/worker");
     await enqueueHttpUploadJob(uploadJobId);
   },
-
-  async alertCrisis(alert: CrisisAlert) {
-    const responders = await listResponderPhones();
-    const body = await crisisAlertBody(alert);
-    let delivered = 0;
-    const { sendWhatsAppTextMessage } = await import("@/lib/domain/whatsapp/client");
-    for (const to of responders) {
-      try {
-        await sendWhatsAppTextMessage({ to, body });
-        delivered += 1;
-      } catch {
-        logError("crisis_alert_send_failed", new Error("crisis notify failed"), {
-          phone: redactPhone(to),
-        });
-      }
-    }
-    if (responders.length > 0 && delivered === 0) {
-      throw new Error("crisis notify failed");
-    }
-  },
 };
-
-async function crisisAlertBody(alert: CrisisAlert): Promise<string> {
-  if (alert.kind === "fallback") {
-    return "פניית מצוקה לא אושרה בתוך חמש דקות.";
-  }
-  try {
-    const phone = await lookupPhoneByUserId(alert.requesterUserId);
-    if (!phone) return "פניית מצוקה חדשה ממתינה למענה אנושי.";
-    return `פניית מצוקה חדשה ממתינה למענה אנושי. הפונה: ${phone}`;
-  } catch {
-    return "פניית מצוקה חדשה ממתינה למענה אנושי.";
-  }
-}

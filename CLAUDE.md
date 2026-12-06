@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 629 tests across 46 suites, no DB or network needed
+npm test                # jest — 613 tests across 45 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -96,16 +96,16 @@ lib/security/                Cross-cutting, enforced independently of any domain
   extractUser.ts             JWT proves identity (`sub`) only; tier comes from `users`
 
 lib/domain/
-  agent/    approvals.ts (input hash, approval rules, decideApproval, memory + Postgres stores;
-              single-use approved -> consumed; hash and users.id only),
-            crisis.ts (receipt, acknowledge/resolve, fallback SLA sweep, memory + Postgres stores),
-            observability.ts (in-process spans, not lib/core/telemetry.ts and not an exporter;
-              operational snapshot; opt-in aggregate for staff summary),
-            tools.ts (policy engine, typed registry + invoke, six tools, production registry,
-              live wiring; RAG baseline stays in rag.ts). Dependency flow is one-way:
-              guards <- observability <- approvals <- crisis <- tools,
-            guards.ts (exact 0..3 tier check, record and thenable predicates),
-            workflows/ (five deterministic workflows; not imported by the chat path)
+  agent/    approvals.ts (input hash, decideApproval, memory + Postgres stores; only an
+              L0-classified ingest is held; single-use approved -> consumed; hash and users.id only),
+            crisis.ts (one receipt per request_id, acknowledge/resolve, memory + Postgres stores;
+              no overdue sweep),
+            observability.ts (in-process spans capped at the last 100, not lib/core/telemetry.ts
+              and not an exporter; operational snapshot; aggregate for the staff summary),
+            tools.ts (policy engine, outranksManagedLevel, typed registry + invoke, six tools,
+              production registry, live wiring incl. escalateDistress; RAG baseline stays in
+              rag.ts). Dependency flow is one-way: guards <- observability <- approvals <- crisis <- tools,
+            guards.ts (exact 0..3 tier check, readActor, USER_ID_MAX, POLICY_ID_PATTERN)
   chat/     agent.ts (lexical intent routing + bounded admin handlers),
             rag.ts (baseline RAG), llm.ts (all four providers, token usage),
             rerank.ts (benchmark arm R4 only — the LLM pointwise judge),
@@ -120,7 +120,9 @@ lib/domain/
 
 migrations/                  001 identities, 002 corpus, 003 users/chat/ops,
                              004 RLS policies/grants, 005 chat/memory hardening,
-                             006 whatsapp_inbox, 007 whatsapp_outbox, run.ts
+                             006 whatsapp_inbox, 007 whatsapp_outbox, 008 upload_jobs,
+                             009 embedding identity, 010 Hebrew lexical, 011 agent operations,
+                             012 crisis request dedupe, run.ts
 scripts/                     Operational entry points, snake_case, via `node --import tsx`
 local_data/eval_corpus/      15-document L0/L1/L2 synthetic corpus for the thesis
 docs/                        Research proposals, AI-contribution plan, empirical results
@@ -348,7 +350,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **629 tests, 46 suites, all passing**, in roughly
+`npm test` is the baseline: **613 tests, 45 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -357,9 +359,9 @@ external dependency is faked. Keep it that way; a test that needs
 lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterativeScan, hebrewLexical, db.parentChunks (incl. reconcile backfill),
                       irMetrics, queue, workerLease, telemetry (incl. cost pricing + metadata-only traces),
                       logger (redaction), http/readBodyWithLimit
-lib/security/         auth, crypto, guardrails
+lib/security/         auth, crypto, guardrails (incl. the tiered distress reply)
 lib/domain/agent/     approvals (incl. Postgres store), crisis (incl. Postgres store), observability,
-                      tools (incl. guards and live wiring), workflows/workflows
+                      tools (incl. guards, distress alerts, and live wiring)
 lib/domain/chat/      agent, knowledgeGaps, rag, groundedness, promptFence, generationLeakage, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
                       parseIsolate, uploadJob, worker, rerankProvider
@@ -409,6 +411,10 @@ module boundaries on purpose.
   cantillation come off, Hebrew punctuation folds, and one clitic (a second
   only after ו) is stored at weight D beside the surface form at weight A.
   The chunk text that generation reads is not rewritten. Plurals are not stemmed.
+  `011` adds `approval_records` and `crisis_escalations` (FORCE RLS, `app.user_id` +
+  tier GUCs, no runtime DML). `012` drops the one-open-row-per-requester index, so a
+  crisis receipt is unique per `request_id` only and `ack_deadline_at` may be NULL.
+  011 is applied wherever it ran; change it only through a new migration.
 - **Cost telemetry is metadata-only in Langfuse.** Adapters report provider token usage through
   `GenerateTextInput.onUsage`; `computeLlmCost` / `estimateLlmCostUsd` in
   `lib/core/telemetry.ts` price it from a per-model list-price table and return
@@ -428,9 +434,27 @@ module boundaries on purpose.
   before `JSON.stringify`. Read numeric env vars only through
   `parsePositiveInt` / `parseNonNegativeInt` (`lib/core/env.ts`) —
   `Number(process.env.X ?? n)` turns a blank `X=` into `0`.
-- **WhatsApp user management is strictly hierarchical.** `canManagePermissionLevel`
-  lets a tier act only on tiers below it; L1 cannot touch a peer L1, and L0
-  accounts are not provisioned or removed over WhatsApp.
+- **WhatsApp user management is strictly hierarchical.** `outranksManagedLevel`
+  (`tools.ts`) is the one rule: a tier acts only on tiers below it, L1 cannot
+  touch a peer L1, and L0 accounts are not provisioned or removed over WhatsApp.
+  The chat handler, the `manage_user` policy, and the delete SQL all apply it.
+  Add and delete run directly for L0 and L1 (no approval round-trip) and the
+  manager gets an explicit result: added, removed, already registered, not
+  found, outranked, invalid input, or a storage error. The directory (`list`)
+  is L0 only in the chat handler, the policy, and the executor, and a failed
+  list fails closed.
+- **Distress handoff is one flow.** The webhook pipeline sends the user's
+  emergency reply first (`buildDistressResponseHe` in `guardrails.ts`: Israeli
+  hotlines, immediate safety steps, and coping guidance for verbal-only distress
+  from L2/L3). Then `escalateDistress` (`tools.ts`) runs, and it never throws.
+  L0 and L1 are the responders and are not escalated. For L2/L3 it records one
+  `crisis_escalations` row per inbound message and alerts every L0/L1 once, in
+  parallel, with the requester's name and phone, a fast-model summary of the
+  **redacted** text, and the verbatim message. A store failure still alerts and
+  logs `crisis_store_failed`. No responders logs `crisis_no_responders`, and
+  every send failing logs `crisis_alert_failed`. There is no overdue sweep. The
+  verbatim text is `commandText`: it goes only into that direct WhatsApp send,
+  never into a log, a row, or the model.
 - **Retrieval arms share one code path.** R1–R5 in
   `lib/domain/ingestion/retrievalArms.ts` go through the same `executeRetrieval`
   in `lib/core/db.ts`. R1–R3 differ by `strategy`; R4 and R5 share hybrid
@@ -455,8 +479,12 @@ module boundaries on purpose.
 - **Routing is lexical, not agentic.** `processBaselineQuery` in `agent.ts`
   routes on regex/heuristics; the model never picks a tool or retrieves twice.
   The only LLM calls besides the single RAG generation are in the L0/L1 admin
-  handlers (analytics classification, history Q&A, daily summary) and the
-  background memory summariser. The LLM pointwise judge (`rerank.ts`) is
+  handlers (analytics classification, history Q&A, daily summary), the
+  background memory summariser, and the L2/L3 distress alert summary
+  (`escalateDistress`, redacted text only). The daily summary is one
+  `get_staff_summary` call: one RLS query from local midnight, user turns only,
+  and the chat handler formats its data. `get_user_history` reports whether
+  the user exists and how many messages they sent today. The LLM pointwise judge (`rerank.ts`) is
   benchmark arm R4. The cross-encoder (`rerankProvider.ts`) is arm R5 and is
   off on the chat path unless `RERANK_PROVIDER` is set.
 - **Default models**: `claude-sonnet-4-6` (`DEFAULT_MODEL` in `llm.ts`) and

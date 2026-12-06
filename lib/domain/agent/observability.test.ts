@@ -1,14 +1,10 @@
-// Tests for observability.ts: sanitized spans, safeRecord, nearestRank and the
-// operational snapshot, and the scoped organizational report.
+// Tests for observability.ts: sanitized spans, the 100-span ring buffer,
+// safeRecord, nearestRank and the operational snapshot, and the scoped
+// organizational report.
 
 import type { AccessLevel } from "@/lib/core/db/accessLevel";
 import { decideApproval, MemoryApprovalStore } from "@/lib/domain/agent/approvals";
-import {
-  acknowledgeCrisis,
-  escalateOverdueCrises,
-  MemoryCrisisStore,
-  resolveCrisis,
-} from "@/lib/domain/agent/crisis";
+import { acknowledgeCrisis, MemoryCrisisStore, resolveCrisis } from "@/lib/domain/agent/crisis";
 import {
   AGENT_ATTRIBUTE_KEYS,
   type AgentTelemetry,
@@ -23,18 +19,18 @@ import {
   type ReportQuery,
   type ReportTurn,
   resolveReportScope,
+  TELEMETRY_SPAN_LIMIT,
 } from "@/lib/domain/agent/observability";
 import {
   createOrganizationalRegistry,
   createToolRegistry,
   escalateCrisisTool,
   evaluatePolicy,
-  manageUserTool,
+  ingestDocumentTool,
   searchKnowledgeTool,
   staffSummaryTool,
   type ToolContext,
 } from "@/lib/domain/agent/tools";
-import { routeWorkflow } from "@/lib/domain/agent/workflows/router";
 import { resolveReportLevels } from "@/lib/domain/chat/session/adminHistory";
 
 describe("agent telemetry", () => {
@@ -45,10 +41,11 @@ describe("agent telemetry", () => {
   const SECRET_PHONE = "035550199";
   const SECRET_NAME = "יעל לוינסקי";
   const NOW = 1_700_000_000_000;
-  const DELETE_INPUT = { action: "delete" as const, phone: SECRET_PHONE };
+  const INGEST_L0 = { uploadJobId: "job-1", classificationLevel: 0 as const };
 
   const TOOL_LOG_KEYS = [
     "decision",
+    "fault",
     "latencyMs",
     "outcome",
     "permissionLevel",
@@ -58,7 +55,6 @@ describe("agent telemetry", () => {
     "sideEffect",
     "tool",
   ];
-  const WORKFLOW_LOG_KEYS = ["latencyMs", "outcome", "permissionLevel", "requestId", "tool", "workflow"];
 
   function caller(level: AccessLevel, userId = USER_ID, requestId = REQUEST_ID): ToolContext {
     return { userId, permissionLevel: level, requestId };
@@ -66,6 +62,12 @@ describe("agent telemetry", () => {
 
   function spanText(telemetry: MemoryAgentTelemetry): string {
     return JSON.stringify(telemetry.spans());
+  }
+
+  function escalationIdOf(result: Awaited<ReturnType<ReturnType<typeof createToolRegistry>["invoke"]>>): string {
+    return result.ok && result.data && typeof result.data === "object" && "escalationId" in result.data
+      ? String((result.data as { escalationId: unknown }).escalationId)
+      : "";
   }
 
   let logSpy: jest.SpyInstance;
@@ -90,7 +92,7 @@ describe("agent telemetry", () => {
       .join("\n");
   }
 
-  it("records sanitized tool, workflow, policy, approval, and crisis spans", async () => {
+  it("records sanitized tool, policy, approval, crisis, and alert spans", async () => {
     const telemetry = new MemoryAgentTelemetry();
     const denied = createToolRegistry({
       telemetry,
@@ -100,46 +102,22 @@ describe("agent telemetry", () => {
     const denial = await denied.invoke("search_knowledge", { query: SECRET_QUERY }, caller(1));
     expect(denial).toMatchObject({ ok: false, code: "POLICY_DENIED" });
 
-    const workflowOnly = new MemoryAgentTelemetry();
-    await routeWorkflow(
-      "knowledge_assistant",
-      { query: "hello" },
-      caller(2),
-      createOrganizationalRegistry(),
-      { telemetry: workflowOnly }
-    );
-    expect(workflowOnly.spans().map((span) => span.name)).toEqual(["agent.workflow"]);
-
-    const shared = new MemoryAgentTelemetry();
-    const tools = createOrganizationalRegistry({ telemetry: shared });
-    const ran = await routeWorkflow("knowledge_assistant", { query: "hello" }, caller(2), tools, { telemetry: shared });
-    expect(ran).toMatchObject({ ok: true, tool: "search_knowledge" });
-    expect(shared.spans().map((span) => span.name).sort()).toEqual(["agent.tool", "agent.workflow"]);
-
     const approvals = new MemoryApprovalStore({ now: () => NOW });
     const gated = createToolRegistry({ approvals, telemetry });
-    gated.register(manageUserTool);
-    const held = await gated.invoke("manage_user", DELETE_INPUT, caller(0));
+    gated.register(ingestDocumentTool);
+    const held = await gated.invoke("ingest_document", INGEST_L0, caller(0));
     expect(held).toMatchObject({ ok: false, code: "APPROVAL_REQUIRED" });
     const approvalId = "approvalId" in held && typeof held.approvalId === "string" ? held.approvalId : "";
     expect(await decideApproval(approvals, approvalId, "approved", caller(0, APPROVER_ID), telemetry)).toEqual({
       ok: true,
       status: "approved",
     });
-    expect(await gated.invoke("manage_user", DELETE_INPUT, caller(0), approvalId)).toMatchObject({
-      ok: true,
-      data: { outcome: "accepted" },
-    });
+    expect(await gated.invoke("ingest_document", INGEST_L0, caller(0), approvalId)).toMatchObject({ ok: true });
 
     const crises = new MemoryCrisisStore({ now: () => NOW });
     const crisisTools = createToolRegistry({ crisis: crises, telemetry });
     crisisTools.register(escalateCrisisTool);
-    const opened = await crisisTools.invoke("escalate_crisis", { reason: "distress" }, caller(3));
-    expect(opened).toMatchObject({ ok: true, data: { handedOff: true } });
-    const escalationId =
-      opened.ok && opened.data && typeof opened.data === "object" && "escalationId" in opened.data
-        ? String((opened.data as { escalationId: unknown }).escalationId)
-        : "";
+    const escalationId = escalationIdOf(await crisisTools.invoke("escalate_crisis", { reason: "distress" }, caller(3)));
     expect(await acknowledgeCrisis(crises, escalationId, caller(0, APPROVER_ID), telemetry)).toEqual({
       ok: true,
       status: "acknowledged",
@@ -148,21 +126,9 @@ describe("agent telemetry", () => {
       ok: true,
       status: "resolved",
     });
-
-    const overdue = new MemoryCrisisStore({ now: () => NOW });
-    const overdueTools = createToolRegistry({ crisis: overdue, telemetry });
-    overdueTools.register(escalateCrisisTool);
-    await overdueTools.invoke("escalate_crisis", { reason: "distress" }, caller(2, "volunteer-user", "req-overdue"));
-    await escalateOverdueCrises(
-      overdue,
-      NOW + 5 * 60 * 1000,
-      {
-        notifyFallback() {
-          throw new Error(`notify exploded ${SECRET_QUERY}`);
-        },
-      },
-      telemetry
-    );
+    telemetry.recordCrisis({ outcome: "alerted", permissionLevel: 3 });
+    telemetry.recordCrisis({ outcome: "alert_failed", permissionLevel: 2, fault: "notifier_fault" });
+    telemetry.recordCrisis({ outcome: "no_responders", permissionLevel: 2, fault: "notifier_fault" });
 
     const names = telemetry.spans().map((span) => `${span.name}:${span.attributes["agent.outcome"]}`);
     expect(names).toEqual(
@@ -176,8 +142,9 @@ describe("agent telemetry", () => {
         "agent.crisis:open",
         "agent.crisis:acknowledged",
         "agent.crisis:resolved",
-        "agent.crisis:fallback",
-        "agent.crisis:notify_failed",
+        "agent.crisis:alerted",
+        "agent.crisis:alert_failed",
+        "agent.crisis:no_responders",
       ])
     );
     const deniedSpan = telemetry.spans().find((span) => span.attributes["agent.outcome"] === "POLICY_DENIED");
@@ -192,39 +159,26 @@ describe("agent telemetry", () => {
     const toolLine = logSpy.mock.calls
       .map((call) => JSON.parse(String(call[0])) as { event?: string; meta?: Record<string, unknown> })
       .find((line) => line.event === "tool_registry_invoke");
-    const workflowLine = logSpy.mock.calls
-      .map((call) => JSON.parse(String(call[0])) as { event?: string; meta?: Record<string, unknown> })
-      .find((line) => line.event === "workflow_run");
     expect(Object.keys(toolLine?.meta ?? {}).sort()).toEqual(TOOL_LOG_KEYS);
-    expect(Object.keys(workflowLine?.meta ?? {}).sort()).toEqual(WORKFLOW_LOG_KEYS);
 
     const snapshot = buildOperationalSnapshot(telemetry, NOW);
-    expect(snapshot.approvals).toEqual({
-      required: 1,
-      approved: 1,
-      denied: 0,
-      consumed: 1,
-      expired: 0,
-      error: 0,
+    expect(snapshot.approvals).toEqual({ required: 1, approved: 1, denied: 0, consumed: 1, expired: 0, error: 0 });
+    expect(snapshot.crisis).toMatchObject({
+      open: 1,
+      acknowledged: 1,
+      resolved: 1,
+      alerted: 1,
+      alertFailed: 1,
+      noResponders: 1,
     });
-    expect(snapshot.crisis.open).toBe(2);
-    expect(snapshot.crisis.acknowledged).toBe(1);
-    expect(snapshot.crisis.resolved).toBe(1);
-    expect(snapshot.crisis.fallback).toBe(1);
-    expect(snapshot.crisis.faults.notifier_fault).toBe(1);
+    expect(snapshot.crisis.faults.notifier_fault).toBe(2);
     expect(snapshot.tools.policyDenies).toBe(1);
-    expect(snapshot.workflows.calls).toBe(0);
-    expect(shared.spans().some((span) => span.name === "agent.workflow")).toBe(true);
-    expect(shared.spans().some((span) => span.name === "agent.tool")).toBe(true);
   });
 
-  it("keeps a throwing recorder from breaking invoke, workflows, approval, and crisis", async () => {
+  it("keeps a throwing recorder from breaking invoke, approval, and crisis", async () => {
     const exploding: AgentTelemetry = {
       recordTool() {
         throw new Error(`telemetry exploded ${SECRET_QUERY} ${SECRET_PHONE} ${SECRET_NAME}`);
-      },
-      recordWorkflow() {
-        throw new Error(`telemetry exploded ${SECRET_QUERY} ${USER_ID}`);
       },
       recordApproval() {
         throw new Error(`telemetry exploded ${SECRET_PHONE}`);
@@ -238,51 +192,23 @@ describe("agent telemetry", () => {
     tools.register(escalateCrisisTool);
     const opened = await tools.invoke("escalate_crisis", { reason: "distress" }, caller(3));
     expect(opened).toMatchObject({ ok: true, data: { handedOff: true } });
-    const escalationId =
-      opened.ok && opened.data && typeof opened.data === "object" && "escalationId" in opened.data
-        ? String((opened.data as { escalationId: unknown }).escalationId)
-        : "";
-    const workflow = await routeWorkflow("safety_crisis", { reason: "distress" }, caller(1), tools, {
-      telemetry: exploding,
-    });
-    expect(workflow).toMatchObject({ ok: true, data: { handedOff: true } });
+    const escalationId = escalationIdOf(opened);
     expect(await acknowledgeCrisis(crises, escalationId, caller(0, APPROVER_ID), exploding)).toEqual({
       ok: true,
       status: "acknowledged",
     });
     expect(crises.read(escalationId)?.status).toBe("acknowledged");
-    const second = new MemoryCrisisStore({ now: () => NOW });
-    const swept = second.open({
-      requesterUserId: "responder-target",
-      requesterPermissionLevel: 3,
-      requestId: "req-sweep",
-    });
-    await expect(
-      escalateOverdueCrises(
-        second,
-        NOW + 5 * 60 * 1000,
-        {
-          notifyFallback() {
-            throw new Error(`notify exploded ${SECRET_PHONE}`);
-          },
-        },
-        exploding
-      )
-    ).resolves.toBeUndefined();
-    expect(second.read(swept.escalationId)?.status).toBe("escalated_fallback");
-    expect(second.read(swept.escalationId)?.fallbackNotifiedAt).toBeUndefined();
 
     const approvals = new MemoryApprovalStore({ now: () => NOW });
     const gated = createToolRegistry({ approvals, telemetry: exploding });
-    gated.register(manageUserTool);
-    const held = await gated.invoke("manage_user", DELETE_INPUT, caller(0));
+    gated.register(ingestDocumentTool);
+    const held = await gated.invoke("ingest_document", INGEST_L0, caller(0));
     const approvalId = "approvalId" in held && typeof held.approvalId === "string" ? held.approvalId : "";
     expect(await decideApproval(approvals, approvalId, "approved", caller(0, APPROVER_ID), exploding)).toEqual({
       ok: true,
       status: "approved",
     });
     expect(JSON.stringify(opened)).not.toContain("telemetry exploded");
-    expect(JSON.stringify(workflow)).not.toContain("telemetry exploded");
     expect(logText()).not.toContain("telemetry exploded");
     expect(logText()).not.toContain(SECRET_QUERY);
     expect(logText()).not.toContain(SECRET_PHONE);
@@ -310,11 +236,9 @@ describe("agent telemetry", () => {
       evaluate: () => ({ decision: "deny", policyId: SECRET_PHONE, reasonCode: "role_ceiling" }),
     });
     crisisTools.register(escalateCrisisTool);
-    const opened = await crisisTools.invoke("escalate_crisis", { reason: "distress" }, caller(3, USER_ID, REQUEST_ID));
-    const escalationId =
-      opened.ok && opened.data && typeof opened.data === "object" && "escalationId" in opened.data
-        ? String((opened.data as { escalationId: unknown }).escalationId)
-        : "";
+    const escalationId = escalationIdOf(
+      await crisisTools.invoke("escalate_crisis", { reason: "distress" }, caller(3, USER_ID, REQUEST_ID))
+    );
     expect(escalationId).not.toBe("");
     const snapshot = buildOperationalSnapshot(telemetry, NOW);
     const recorded = `${spanText(telemetry)}\n${JSON.stringify(snapshot)}`;
@@ -328,16 +252,45 @@ describe("agent telemetry", () => {
     expect(Object.prototype.hasOwnProperty.call(telemetry.spans()[0]?.attributes ?? {}, "requestId")).toBe(false);
   });
 
+  it("keeps only the most recent 100 spans", () => {
+    expect(TELEMETRY_SPAN_LIMIT).toBe(100);
+    const telemetry = new MemoryAgentTelemetry();
+    for (let index = 0; index < 150; index += 1) {
+      telemetry.recordTool({
+        tool: "search_knowledge",
+        permissionLevel: 1,
+        outcome: "ok",
+        policyId: "search_knowledge.allow",
+        decision: "allow",
+        reasonCode: "allow",
+        latencyMs: index,
+      });
+    }
+    const spans = telemetry.spans();
+    expect(spans).toHaveLength(100);
+    expect(spans[0]?.latencyMs).toBe(50);
+    expect(spans.at(-1)?.latencyMs).toBe(149);
+    telemetry.recordCrisis({ outcome: "alerted", permissionLevel: 2 });
+    expect(telemetry.spans()).toHaveLength(100);
+    expect(telemetry.spans().at(-1)?.name).toBe("agent.crisis");
+    expect(buildOperationalSnapshot(telemetry, NOW).tools.calls).toBe(99);
+  });
+
   it("returns zeros for an empty collector and nearest-rank percentiles without mutating samples", () => {
     const empty = buildOperationalSnapshot(new MemoryAgentTelemetry(), NOW);
     expect(empty.generatedAt).toBe(NOW);
     expect(empty.tools).toMatchObject({ calls: 0, errors: 0, errorRate: 0, policyDenies: 0, p50: 0, p95: 0, p99: 0 });
-    expect(empty.workflows).toMatchObject({ calls: 0, errors: 0, errorRate: 0, policyDenies: 0, p50: 0, p95: 0, p99: 0 });
     expect(empty.approvals).toEqual({ required: 0, approved: 0, denied: 0, consumed: 0, expired: 0, error: 0 });
-    expect(empty.crisis.faults).toEqual({ store_fault: 0, notifier_fault: 0, policy_fault: 0 });
+    expect(empty.crisis).toEqual({
+      open: 0,
+      acknowledged: 0,
+      resolved: 0,
+      alerted: 0,
+      alertFailed: 0,
+      noResponders: 0,
+      faults: { store_fault: 0, notifier_fault: 0, policy_fault: 0 },
+    });
     expect(JSON.stringify(empty)).not.toContain("NaN");
-    expect(Number.isNaN(empty.tools.p99)).toBe(false);
-    expect(Number.isNaN(empty.workflows.errorRate)).toBe(false);
 
     const samples = [10, 20, 30, 40, 100];
     const frozen = [...samples];
@@ -359,20 +312,11 @@ describe("agent telemetry", () => {
         latencyMs,
       });
     }
-    telemetry.recordWorkflow({
-      workflow: "knowledge_assistant",
-      tool: "search_knowledge",
-      permissionLevel: 1,
-      outcome: "ok",
-      latencyMs: 1000,
-    });
     const before = spanText(telemetry);
     const snapshot = buildOperationalSnapshot(telemetry, NOW);
     expect(snapshot.tools.p50).toBe(30);
     expect(snapshot.tools.p95).toBe(100);
     expect(snapshot.tools.p99).toBe(100);
-    expect(snapshot.workflows.p50).toBe(1000);
-    expect(snapshot.workflows.p95).toBe(1000);
     expect(snapshot.tools.byTool.search_knowledge?.p50).toBe(30);
     expect(spanText(telemetry)).toBe(before);
   });
@@ -388,6 +332,7 @@ describe("organizational reports", () => {
 
   const TOOL_LOG_KEYS = [
     "decision",
+    "fault",
     "latencyMs",
     "outcome",
     "permissionLevel",
@@ -461,7 +406,7 @@ describe("organizational reports", () => {
     });
     expect(await tools.invoke("get_user_history", { displayName: "Ada" }, caller(0))).toEqual({
       ok: true,
-      data: { matchCount: 0 },
+      data: { userFound: false, messageCount: 0 },
     });
     expect(await tools.invoke("get_user_history", { displayName: "Ada" }, caller(1))).toEqual({
       ok: false,
@@ -611,13 +556,6 @@ describe("organizational reports", () => {
     );
     expect(injected).toMatchObject({ ok: false, code: "INVALID_INPUT" });
     expect(JSON.stringify(injected)).not.toContain("organization");
-    const workflow = await routeWorkflow(
-      "organizational_intelligence",
-      { report: "staff_summary", date: "today", scope: "organization" },
-      caller(1),
-      tools
-    );
-    expect(workflow).toMatchObject({ ok: false, code: "INVALID_WORKFLOW_INPUT", tool: null });
     expect(calls).toBe(0);
   });
 
@@ -651,13 +589,6 @@ describe("organizational reports", () => {
       });
       expect(JSON.stringify(decision)).not.toContain(String(oversizedEnd));
     }
-    const workflow = await routeWorkflow(
-      "organizational_intelligence",
-      { report: "staff_summary", date: "today", windowStart: 20, windowEnd: 10 },
-      caller(0),
-      tools
-    );
-    expect(workflow).toMatchObject({ ok: false, code: "INVALID_WORKFLOW_INPUT", tool: null });
     expect(calls).toBe(0);
 
     const exact = await tools.invoke(
@@ -755,18 +686,6 @@ describe("organizational reports", () => {
     expect(JSON.stringify(first)).not.toContain(SECRET_QUERY);
     await registry(provider).invoke("get_staff_summary", { date: "today" }, ctx);
     expect(ctx).toEqual(ctxSnapshot);
-
-    const forwarded = await routeWorkflow(
-      "organizational_intelligence",
-      { report: "staff_summary", date: "today", windowStart: NOW - 1_000, windowEnd: NOW },
-      caller(0),
-      registry(provider)
-    );
-    expect(forwarded).toMatchObject({
-      ok: true,
-      tool: "get_staff_summary",
-      data: { scope: "organization", windowStart: NOW - 1_000, windowEnd: NOW, generatedAt: NOW },
-    });
   });
 
   it("leaves per-user history as a stub even when a report provider is attached", async () => {
@@ -780,7 +699,7 @@ describe("organizational reports", () => {
     const tools = registry(provider);
     expect(await tools.invoke("get_user_history", { displayName: SECRET_NAME }, caller(0))).toEqual({
       ok: true,
-      data: { matchCount: 0 },
+      data: { userFound: false, messageCount: 0 },
     });
     expect(await tools.invoke("get_user_history", { displayName: "Ada" }, caller(1))).toEqual({
       ok: false,

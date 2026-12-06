@@ -11,7 +11,6 @@
 import { z } from "zod";
 import { CLAUDE_FAST_MODEL, getLlmAdapter, resolveFastModel } from "@/lib/domain/chat/llm";
 import {
-  getAllManagedUsers,
   isAdminRole,
   isElevatedRole,
   isManagerRole,
@@ -20,12 +19,7 @@ import {
   type PermissionLevel,
   type UserContext,
 } from "@/lib/security/auth";
-import {
-  fetchTodayChatHistoryForPhone,
-  findUsersByDisplayName,
-  formatStaffRowsAsDirectReport,
-  loadTodayStaffContext,
-} from "@/lib/domain/chat/session/adminHistory";
+import { loadTodayStaffContext } from "@/lib/domain/chat/session/adminHistory";
 import {
   enterAdminAnalyticsMode,
   exitAdminAnalyticsMode,
@@ -61,15 +55,13 @@ export {
 import type { ChatMessage } from "@/lib/domain/chat/state";
 import { runBaselineRagCore, type BaselineRagCoreResult } from "@/lib/domain/chat/rag";
 import {
-  decideLiveApproval,
+  escalateDistress,
   getLiveToolRegistry,
   operationalRequestId,
-  recordDistressHandoff,
+  outranksManagedLevel,
+  type ToolResult,
 } from "@/lib/domain/agent/tools";
-import {
-  containsMandatoryHandoffSignals,
-  MANDATORY_HANDOFF_RESPONSE_HE,
-} from "@/lib/security/guardrails";
+import { buildDistressResponseHe, containsMandatoryHandoffSignals } from "@/lib/security/guardrails";
 
 // -------------------------------------------------------------------------
 // Intent routing
@@ -400,15 +392,42 @@ async function summarizeStaffDay(
   return formatWhatsAppMarkdown(answer);
 }
 
-export async function runL1DailyStaffSummary(
+const STAFF_SUMMARY_DENIED_MESSAGE = "פעולה זו זמינה למנהלים בלבד.";
+const STAFF_SUMMARY_FAILED_MESSAGE = "לא הצלחתי להפיק את סיכום היום. נסה שוב בעוד מספר דקות.";
+
+/**
+ * The daily staff summary. get_staff_summary is the single read: one RLS
+ * query from local midnight, user turns only, at the requester's own tier.
+ * This only formats what it returns, adding the narrative over its transcript.
+ * Any tool failure fails closed with a message, never a second query.
+ */
+async function runDailyStaffSummary(
+  requesterUserId: string,
   requesterPermissionLevel: PermissionLevel,
+  messageId: string | null,
   signal?: AbortSignal | null
 ): Promise<string> {
-  // Report scope (L0 → all tiers, everyone else → L2/L3) is resolved inside
-  // fetchTodayStaffChatHistories from this trusted, DB-derived level - never from
-  // an externally-supplied filter.
-  const { formatted } = await loadTodayStaffContext(requesterPermissionLevel);
-  return summarizeStaffDay(formatted, requesterPermissionLevel, signal);
+  const gated = await getLiveToolRegistry().invoke(
+    "get_staff_summary",
+    { date: "today" },
+    operationalContext(requesterUserId, requesterPermissionLevel, messageId)
+  );
+  if (!gated.ok) {
+    return gated.code === "FORBIDDEN" || gated.code === "POLICY_DENIED"
+      ? STAFF_SUMMARY_DENIED_MESSAGE
+      : STAFF_SUMMARY_FAILED_MESSAGE;
+  }
+  const data = isRecord(gated.data) ? gated.data : {};
+  const turnCount = typeof data.turnCount === "number" ? data.turnCount : 0;
+  const activeUsers = typeof data.activeUsersCount === "number" ? data.activeUsersCount : 0;
+  const transcript = typeof data.transcript === "string" ? data.transcript : "";
+  if (turnCount === 0 || !transcript) {
+    return isAdminRole(requesterPermissionLevel)
+      ? "אין הודעות היום מאף אחד מהמשתמשים."
+      : "אין הודעות היום ממשתמשי L2 או L3.";
+  }
+  const narrative = await summarizeStaffDay(transcript, requesterPermissionLevel, signal);
+  return `סיכום היום: ${turnCount} הודעות מ-${activeUsers} משתמשים.\n\n${narrative}`;
 }
 
 async function sendL0HistoryMenu(
@@ -429,15 +448,7 @@ async function fulfillDailySummary(
   messageId: string | null
 ): Promise<{ type: "text"; answer: string }> {
   await clearAdminSession(adminPhone);
-  const gated = await getLiveToolRegistry().invoke(
-    "get_staff_summary",
-    { date: "today" },
-    operationalContext(requesterUserId, requesterPermissionLevel, messageId)
-  );
-  if (!gated.ok && gated.code === "FORBIDDEN") {
-    return { type: "text", answer: LIST_USERS_DENIED_MESSAGE };
-  }
-  const answer = await runL1DailyStaffSummary(requesterPermissionLevel, signal);
+  const answer = await runDailyStaffSummary(requesterUserId, requesterPermissionLevel, messageId, signal);
   await enterAdminAnalyticsMode(adminPhone);
   return { type: "text", answer };
 }
@@ -460,19 +471,19 @@ async function handleL0SpecificUserName(
     { displayName: nameInput },
     operationalContext(requesterUserId, requesterPermissionLevel, messageId)
   );
-  if (!gated.ok) return "אין הרשאה לצפות בהיסטוריה הזו.";
-  if (isRecord(gated.data) && gated.data.matchCount === 0) {
-    return `לא נמצא משתמש בשם "${nameInput}". נסה שם מדויק יותר.`;
+  if (!gated.ok) {
+    return gated.code === "FORBIDDEN" || gated.code === "POLICY_DENIED"
+      ? "אין הרשאה לצפות בהיסטוריה הזו."
+      : "לא הצלחתי לטעון את ההיסטוריה. נסה שוב בעוד מספר דקות.";
   }
-  const matches = await findUsersByDisplayName(nameInput, requesterPermissionLevel);
-  if (matches.length === 0) {
-    return `לא נמצא משתמש בשם "${nameInput}". נסה שם מדויק יותר.`;
+  const data = isRecord(gated.data) ? gated.data : {};
+  if (data.userFound !== true) {
+    return `המשתמש "${nameInput}" אינו קיים במערכת, ולכן אין לו היסטוריית שיחות.`;
   }
-
-  const user = matches[0];
-  const label = user.displayName ?? user.phoneNumber;
-  const rows = await fetchTodayChatHistoryForPhone(user.phoneNumber, requesterPermissionLevel);
-  return formatStaffRowsAsDirectReport(rows, label);
+  if (data.messageCount === 0 || typeof data.transcript !== "string") {
+    return `המשתמש "${nameInput}" קיים במערכת, אך לא שוחח עם הסוכן היום.`;
+  }
+  return data.transcript;
 }
 
 export async function resolveL0AdminFlow(input: {
@@ -600,13 +611,36 @@ export const DELETE_USER_PROMPT =
 export const HIERARCHY_DENIED_MESSAGE =
   "אין לך את ההרשאה להוסיף או למחוק רמת הרשאה מעלייך";
 export const SELF_DELETE_DENIED_MESSAGE = "אינך יכול למחוק את עצמך";
-export const USER_ADDED_MESSAGE = "המשתמש נוסף בהצלחה";
-export const USER_DELETED_MESSAGE = "המשתמש הוסר בהצלחה";
-export const USER_ACTION_FAILED_MESSAGE = "לא הצלחתי לבצע את הפעולה. נסה שוב.";
-export const APPROVAL_WAITING_MESSAGE = "הבקשה ממתינה לאישור של מנהל על אחר. מספר בקשה:";
-export const APPROVAL_APPROVED_MESSAGE = "הבקשה אושרה.";
-export const APPROVAL_DENIED_MESSAGE = "הבקשה נדחתה.";
-export const APPROVAL_UNCHANGED_MESSAGE = "לא ניתן לעדכן את הבקשה.";
+
+export function userAddedMessage(name: string, phone: string, level: PermissionLevel): string {
+  return `המשתמש ${name} (${phone}) נוסף בהצלחה ברמת הרשאה L${level}.`;
+}
+
+export function userDeletedMessage(phone: string): string {
+  return `המשתמש עם המספר ${phone} הוסר מהמערכת בהצלחה.`;
+}
+
+export function userExistsMessage(phone: string): string {
+  return `המספר ${phone} כבר רשום במערכת, ולכן לא נוסף משתמש חדש.`;
+}
+
+export function userNotFoundMessage(phone: string): string {
+  return `לא נמצא משתמש עם המספר ${phone}, ולכן לא בוצעה מחיקה.`;
+}
+
+/** The exact reason a manage_user call failed, in the manager's words. */
+export function userActionFailedMessage(action: "add" | "delete", result: ToolResult): string {
+  const verb = action === "add" ? "נוסף" : "הוסר";
+  if (result.ok) return `המשתמש לא ${verb}.`;
+  if (result.code === "FORBIDDEN" || (result.code === "POLICY_DENIED" && result.reasonCode === "role_ceiling")) {
+    return `אין לך הרשאה לנהל משתמשים, ולכן המשתמש לא ${verb}.`;
+  }
+  if (result.code === "POLICY_DENIED") return HIERARCHY_DENIED_MESSAGE;
+  if (result.code === "INVALID_INPUT") {
+    return `הפרטים שהוזנו אינם תקינים (שם, מספר טלפון בן 8 עד 15 ספרות, ורמת הרשאה 1 עד 3), ולכן המשתמש לא ${verb}.`;
+  }
+  return `אירעה שגיאה בשמירת השינוי במערכת, ולכן המשתמש לא ${verb}. נסה שוב בעוד מספר דקות.`;
+}
 
 export const ADD_FORMAT_RETRY =
   "פורמט לא תקין. אנא נסה שוב לפי הפורמט:\nשם משתמש מספר טלפון רמת הרשאה";
@@ -622,8 +656,6 @@ export const ADD_MISSING_NAME_MESSAGE =
 const DELETE_FORMAT_RETRY =
   "פורמט לא תקין. אנא נסה שוב לפי הפורמט:\nשם משתמש מספר טלפון";
 const LIST_USERS_DENIED_MESSAGE = "פעולה זו זמינה למנהלי מערכת בלבד";
-const USER_EXISTS_MESSAGE = "המשתמש כבר קיים במערכת. נסה מספר טלפון אחר.";
-const USER_NOT_FOUND_MESSAGE = "המשתמש לא נמצא במערכת. בדוק את מספר הטלפון ונסה שוב.";
 const EMPTY_USER_TABLE_MESSAGE = "לא נמצאו משתמשים במערכת.";
 const USER_TABLE_HEADER = "רמת הרשאה | שם משתמש | מספר טלפון";
 const UNKNOWN_BUTTON_MESSAGE =
@@ -714,25 +746,6 @@ export function isUserManagementButtonId(buttonId: string | undefined): boolean 
     buttonId === ADMIN_ACTION_DELETE_USER ||
     buttonId === ADMIN_ACTION_LIST_USERS
   );
-}
-
-/**
- * Whether the requester may add or remove an account at `targetLevel`.
- *
- * Strictly outranking, never "equal or lower": a Manager (L1) cannot create,
- * modify or remove a peer Manager, so one compromised or careless L1 account
- * cannot mint more of itself or purge the rest. L0 sits above every managed
- * tier (L1–L3). Admin accounts themselves are not provisioned over WhatsApp.
- *
- * The delete path does not rely on this function alone: the same rule is part
- * of the SQL in `deleteAdminManagedUser` (`permission_level > requester`), which
- * is what makes the decision atomic with the write.
- */
-export function canManagePermissionLevel(
-  requesterLevel: PermissionLevel,
-  targetLevel: PermissionLevel
-): boolean {
-  return requesterLevel === 0 ? targetLevel >= 1 : requesterLevel < targetLevel;
 }
 
 function isPermissionLevel(value: number): value is PermissionLevel {
@@ -931,16 +944,6 @@ function operationalContext(
   return { userId, permissionLevel, requestId: operationalRequestId(messageId) };
 }
 
-export function parseApprovalCommand(
-  raw: string
-): { decision: "approved" | "denied"; approvalId: string } | null {
-  const match = raw
-    .trim()
-    .match(/^(אשר|דחה)\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
-  if (!match?.[1] || !match[2]) return null;
-  return { decision: match[1] === "אשר" ? "approved" : "denied", approvalId: match[2].toLowerCase() };
-}
-
 async function sendUserManagementMenu(
   to: string,
   userLevel: PermissionLevel,
@@ -1002,25 +1005,22 @@ async function handleAddUserInput(
 
   const { name, phone, level } = parsed.data;
 
-  if (!canManagePermissionLevel(requesterLevel, level)) {
+  // Same rule as the manage_user policy (outranksManagedLevel), checked here
+  // first so the manager gets the hierarchy reason without a tool call.
+  if (!outranksManagedLevel(requesterLevel, level)) {
     return clearSessionAndReply(adminPhone, HIERARCHY_DENIED_MESSAGE);
   }
 
   const result = await getLiveToolRegistry().invoke(
     "manage_user",
     { action: "add", displayName: name, phone, targetLevel: level },
-    operationalContext(userId, requesterLevel, messageId),
-    session.pendingApprovalId
+    operationalContext(userId, requesterLevel, messageId)
   );
-  if (!result.ok && result.code === "APPROVAL_REQUIRED" && result.approvalId) {
-    await setAdminSession(adminPhone, "AWAITING_ADD_USER_DETAILS", session.invalidAttempts, result.approvalId);
-    return { type: "text", answer: `${APPROVAL_WAITING_MESSAGE} ${result.approvalId}` };
-  }
-  if (!result.ok) return clearSessionAndReply(adminPhone, USER_ACTION_FAILED_MESSAGE);
+  if (!result.ok) return clearSessionAndReply(adminPhone, userActionFailedMessage("add", result));
   if (!isRecord(result.data) || result.data.outcome !== "accepted") {
-    return clearSessionAndReply(adminPhone, USER_EXISTS_MESSAGE);
+    return clearSessionAndReply(adminPhone, userExistsMessage(phone));
   }
-  return clearSessionAndReply(adminPhone, USER_ADDED_MESSAGE);
+  return clearSessionAndReply(adminPhone, userAddedMessage(name, phone, level));
 }
 
 async function handleDeleteUserInput(
@@ -1057,18 +1057,13 @@ async function handleDeleteUserInput(
   const result = await getLiveToolRegistry().invoke(
     "manage_user",
     { action: "delete", phone: parsed.phone },
-    operationalContext(userId, requesterLevel, messageId),
-    session.pendingApprovalId
+    operationalContext(userId, requesterLevel, messageId)
   );
-  if (!result.ok && result.code === "APPROVAL_REQUIRED" && result.approvalId) {
-    await setAdminSession(adminPhone, "AWAITING_DELETE_USER_DETAILS", session.invalidAttempts, result.approvalId);
-    return { type: "text", answer: `${APPROVAL_WAITING_MESSAGE} ${result.approvalId}` };
-  }
-  if (!result.ok) return clearSessionAndReply(adminPhone, USER_ACTION_FAILED_MESSAGE);
+  if (!result.ok) return clearSessionAndReply(adminPhone, userActionFailedMessage("delete", result));
   const outcome = isRecord(result.data) ? result.data.outcome : "denied";
-  if (outcome === "not_found") return clearSessionAndReply(adminPhone, USER_NOT_FOUND_MESSAGE);
+  if (outcome === "not_found") return clearSessionAndReply(adminPhone, userNotFoundMessage(parsed.phone));
   if (outcome !== "accepted") return clearSessionAndReply(adminPhone, HIERARCHY_DENIED_MESSAGE);
-  return clearSessionAndReply(adminPhone, USER_DELETED_MESSAGE);
+  return clearSessionAndReply(adminPhone, userDeletedMessage(parsed.phone));
 }
 
 async function applyUserManagementChoice(
@@ -1105,8 +1100,10 @@ async function applyUserManagementChoice(
       const directory =
         listed.ok && isRecord(listed.data) && Array.isArray(listed.data.directory) ? listed.data.directory : null;
       if (!directory) {
-        const users = await getAllManagedUsers();
-        return { type: "text", answer: formatUserTable(users) };
+        return {
+          type: "text",
+          answer: listed.ok ? LIST_USERS_DENIED_MESSAGE : "לא הצלחתי לטעון את טבלת המשתמשים. נסה שוב בעוד מספר דקות.",
+        };
       }
       const users = directory.flatMap((row) => {
         if (!isRecord(row) || typeof row.phone !== "string" || typeof row.permissionLevel !== "number") return [];
@@ -1324,41 +1321,36 @@ export async function processBaselineQuery(
   // caller. If distress text ever arrives here it means the gate was bypassed —
   // fail closed with the handoff and log loudly rather than calling an LLM.
   if (containsMandatoryHandoffSignals(query)) {
-    await recordDistressHandoff({
-      userId: userContext.userId,
-      permissionLevel: userContext.permissionLevel,
-      messageId,
-    });
     logError(
       "safety_gate_bypassed",
       new Error("Distress signals reached the orchestrator"),
       { senderPhone: redactPhone(senderPhone), permissionLevel: userContext.permissionLevel }
     );
+    const handoff = buildDistressResponseHe(userContext.permissionLevel, query);
+    // The caller sends the reply. The alert is not awaited so it cannot delay
+    // it, and escalateDistress never throws. No phone means no live sender.
+    if (senderPhone) {
+      void escalateDistress({
+        userId: userContext.userId,
+        permissionLevel: userContext.permissionLevel,
+        messageId,
+        phone: senderPhone,
+        displayName: userContext.displayName,
+        verbatimText: commandText ?? query,
+        redactedText: query,
+      });
+    }
     return {
       kind: "text",
-      answer: MANDATORY_HANDOFF_RESPONSE_HE,
+      answer: handoff,
       ragMetrics: {
-        answer: MANDATORY_HANDOFF_RESPONSE_HE,
+        answer: handoff,
         retrievedChunks: [],
         dls: { ...EMPTY_DLS },
         latencyMs: 0,
       },
       intent: "RAG_INQUIRY",
     };
-  }
-
-  const approvalCommand = parseApprovalCommand(query);
-  if (approvalCommand && userContext.permissionLevel === 0) {
-    const decided = await decideLiveApproval(approvalCommand.approvalId, approvalCommand.decision, {
-      userId: userContext.userId,
-      permissionLevel: 0,
-    });
-    const answer = !decided.ok
-      ? APPROVAL_UNCHANGED_MESSAGE
-      : decided.status === "approved"
-        ? APPROVAL_APPROVED_MESSAGE
-        : APPROVAL_DENIED_MESSAGE;
-    return { kind: "text", answer, ragMetrics: null, intent: "CHAT_HISTORY" };
   }
 
   let adminSession = isElevatedRole(userContext.permissionLevel)
@@ -1471,15 +1463,7 @@ export async function processBaselineQuery(
   }
 
   if (isManagerRole(userContext.permissionLevel) && intent === "CHAT_HISTORY") {
-    const gated = await getLiveToolRegistry().invoke(
-      "get_staff_summary",
-      { date: "today" },
-      operationalContext(userContext.userId, userContext.permissionLevel, messageId)
-    );
-    if (!gated.ok && gated.code === "FORBIDDEN") {
-      return { kind: "text", answer: LIST_USERS_DENIED_MESSAGE, ragMetrics: null, intent };
-    }
-    const answer = await runL1DailyStaffSummary(userContext.permissionLevel, signal);
+    const answer = await runDailyStaffSummary(userContext.userId, userContext.permissionLevel, messageId, signal);
     return { kind: "text", answer, ragMetrics: null, intent };
   }
 

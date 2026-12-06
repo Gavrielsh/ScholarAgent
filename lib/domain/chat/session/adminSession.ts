@@ -23,8 +23,6 @@ export interface AdminSession {
   mode: AdminSessionMode;
   updatedAt: number;
   invalidAttempts: number;
-  /** Set while an add or delete is waiting for a different L0. Never a phone. */
-  pendingApprovalId?: string;
 }
 
 export const MAX_INVALID_ATTEMPTS = 3;
@@ -75,16 +73,10 @@ export async function getAdminSession(adminPhone: string): Promise<AdminSession 
       mode?: unknown;
       updatedAt?: unknown;
       invalidAttempts?: unknown;
-      pendingApprovalId?: unknown;
     };
     if (!isAdminSessionMode(parsed.mode)) {
       return null;
     }
-    const pendingApprovalId =
-      typeof parsed.pendingApprovalId === "string" &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parsed.pendingApprovalId)
-        ? parsed.pendingApprovalId
-        : undefined;
     return {
       mode: parsed.mode,
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
@@ -92,7 +84,6 @@ export async function getAdminSession(adminPhone: string): Promise<AdminSession 
         typeof parsed.invalidAttempts === "number" && parsed.invalidAttempts > 0
           ? parsed.invalidAttempts
           : 0,
-      ...(pendingApprovalId ? { pendingApprovalId } : {}),
     };
   } catch {
     return null;
@@ -102,14 +93,12 @@ export async function getAdminSession(adminPhone: string): Promise<AdminSession 
 export async function setAdminSession(
   adminPhone: string,
   mode: AdminSessionMode,
-  invalidAttempts = 0,
-  pendingApprovalId?: string
+  invalidAttempts = 0
 ): Promise<void> {
   const session: AdminSession = {
     mode,
     updatedAt: Date.now(),
     invalidAttempts,
-    ...(pendingApprovalId ? { pendingApprovalId } : {}),
   };
   await setSessionValue(sessionKey(adminPhone), JSON.stringify(session), ttlForMode(mode));
 }

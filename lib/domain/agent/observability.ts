@@ -14,7 +14,6 @@ import { isAccessLevel, POLICY_ID_PATTERN } from "@/lib/domain/agent/guards";
 // discarded by `safeRecord` and never becomes the caller's result.
 
 export const AGENT_ATTRIBUTE_KEYS = [
-  "agent.workflow",
   "agent.tool",
   "agent.permission_level",
   "agent.outcome",
@@ -33,14 +32,6 @@ const TOOLS: ReadonlySet<string> = new Set([
   "ingest_document",
   "manage_user",
   "escalate_crisis",
-]);
-
-const WORKFLOWS: ReadonlySet<string> = new Set([
-  "knowledge_assistant",
-  "organizational_intelligence",
-  "knowledge_management",
-  "safety_crisis",
-  "administrative_assistant",
 ]);
 
 const DECISIONS: ReadonlySet<string> = new Set(["allow", "deny", "require_approval"]);
@@ -81,11 +72,6 @@ const OUTCOMES: ReadonlySet<string> = new Set([
   "APPROVAL_DENIED",
   "APPROVAL_ERROR",
   "APPROVAL_NOT_FOUND",
-  "UNKNOWN_WORKFLOW",
-  "TOOL_NOT_IN_WORKFLOW",
-  "WORKFLOW_STEP_LIMIT",
-  "INVALID_WORKFLOW_INPUT",
-  "WORKFLOW_FAILED",
   "required",
   "approved",
   "denied",
@@ -95,13 +81,13 @@ const OUTCOMES: ReadonlySet<string> = new Set([
   "open",
   "acknowledged",
   "resolved",
-  "fallback",
-  "notify_failed",
+  "alerted",
+  "alert_failed",
+  "no_responders",
   "fault",
 ]);
 
-
-export type AgentSpanName = "agent.tool" | "agent.workflow" | "agent.approval" | "agent.crisis";
+export type AgentSpanName = "agent.tool" | "agent.approval" | "agent.crisis";
 
 export interface AgentSpan {
   name: AgentSpanName;
@@ -120,14 +106,6 @@ export interface ToolTelemetryEvent {
   latencyMs: number;
 }
 
-export interface WorkflowTelemetryEvent {
-  workflow: string | null;
-  tool: string | null;
-  permissionLevel: number | null;
-  outcome: string;
-  latencyMs: number;
-}
-
 export interface ApprovalTelemetryEvent {
   outcome: string;
   permissionLevel: number | null;
@@ -142,7 +120,6 @@ export interface CrisisTelemetryEvent {
 
 export interface AgentTelemetry {
   recordTool(event: ToolTelemetryEvent): void;
-  recordWorkflow(event: WorkflowTelemetryEvent): void;
   recordApproval(event: ApprovalTelemetryEvent): void;
   recordCrisis(event: CrisisTelemetryEvent): void;
 }
@@ -197,8 +174,16 @@ function span(
   return Object.freeze(recorded);
 }
 
+/** Spans kept by MemoryAgentTelemetry. Older spans are dropped first. */
+export const TELEMETRY_SPAN_LIMIT = 100;
+
 export class MemoryAgentTelemetry implements AgentTelemetry, AgentSpanSource {
   private readonly items: AgentSpan[] = [];
+
+  private keep(item: AgentSpan): void {
+    this.items.push(item);
+    if (this.items.length > TELEMETRY_SPAN_LIMIT) this.items.splice(0, this.items.length - TELEMETRY_SPAN_LIMIT);
+  }
 
   spans(): readonly AgentSpan[] {
     return this.items.map((item) =>
@@ -213,7 +198,7 @@ export class MemoryAgentTelemetry implements AgentTelemetry, AgentSpanSource {
   recordTool(event: ToolTelemetryEvent): void {
     const latencyMs = latencySample(event.latencyMs);
     const fault = typeof event.fault === "string" && FAULTS.has(event.fault) ? event.fault : undefined;
-    this.items.push(
+    this.keep(
       span(
         "agent.tool",
         {
@@ -230,24 +215,8 @@ export class MemoryAgentTelemetry implements AgentTelemetry, AgentSpanSource {
     );
   }
 
-  recordWorkflow(event: WorkflowTelemetryEvent): void {
-    const latencyMs = latencySample(event.latencyMs);
-    this.items.push(
-      span(
-        "agent.workflow",
-        {
-          "agent.workflow": closed(event.workflow, WORKFLOWS),
-          "agent.tool": closed(event.tool, TOOLS),
-          "agent.permission_level": permissionLevel(event.permissionLevel),
-          "agent.outcome": closed(event.outcome, OUTCOMES),
-        },
-        latencyMs
-      )
-    );
-  }
-
   recordApproval(event: ApprovalTelemetryEvent): void {
-    this.items.push(
+    this.keep(
       span("agent.approval", {
         "agent.tool": event.tool ? closed(event.tool, TOOLS) : "unknown",
         "agent.permission_level": permissionLevel(event.permissionLevel),
@@ -258,7 +227,7 @@ export class MemoryAgentTelemetry implements AgentTelemetry, AgentSpanSource {
 
   recordCrisis(event: CrisisTelemetryEvent): void {
     const fault = typeof event.fault === "string" && FAULTS.has(event.fault) ? event.fault : undefined;
-    this.items.push(
+    this.keep(
       span("agent.crisis", {
         "agent.permission_level": permissionLevel(event.permissionLevel),
         "agent.outcome": closed(event.outcome, OUTCOMES),
@@ -272,8 +241,8 @@ export class MemoryAgentTelemetry implements AgentTelemetry, AgentSpanSource {
 // Operational snapshot
 // ---------------------------------------------------------------------------
 
-// Read-only rollup of in-process agent spans. Tool latency and workflow
-// latency stay in separate series. An empty collector yields zeros, never NaN.
+// Read-only rollup of in-process agent spans. An empty collector yields
+// zeros, never NaN.
 
 export interface SeriesStats {
   calls: number;
@@ -289,7 +258,6 @@ export interface OperationalSnapshot {
   version: 1;
   generatedAt: number;
   tools: SeriesStats & { byTool: Readonly<Record<string, SeriesStats>> };
-  workflows: SeriesStats & { byWorkflow: Readonly<Record<string, SeriesStats>> };
   approvals: {
     required: number;
     approved: number;
@@ -302,7 +270,9 @@ export interface OperationalSnapshot {
     open: number;
     acknowledged: number;
     resolved: number;
-    fallback: number;
+    alerted: number;
+    alertFailed: number;
+    noResponders: number;
     faults: { store_fault: number; notifier_fault: number; policy_fault: number };
   };
 }
@@ -364,13 +334,14 @@ function emptySnapshot(generatedAt: number): OperationalSnapshot {
     version: 1,
     generatedAt,
     tools: { ...series, byTool: Object.freeze({}) },
-    workflows: { ...series, byWorkflow: Object.freeze({}) },
     approvals: { required: 0, approved: 0, denied: 0, consumed: 0, expired: 0, error: 0 },
     crisis: {
       open: 0,
       acknowledged: 0,
       resolved: 0,
-      fallback: 0,
+      alerted: 0,
+      alertFailed: 0,
+      noResponders: 0,
       faults: { store_fault: 0, notifier_fault: 0, policy_fault: 0 },
     },
   };
@@ -386,15 +357,15 @@ export function buildOperationalSnapshot(collector: AgentSpanSource, now: number
   }
 
   const tools = blankBucket();
-  const workflows = blankBucket();
   const byTool = new Map<string, Bucket>();
-  const byWorkflow = new Map<string, Bucket>();
   const approvals = { required: 0, approved: 0, denied: 0, consumed: 0, expired: 0, error: 0 };
   const crisis = {
     open: 0,
     acknowledged: 0,
     resolved: 0,
-    fallback: 0,
+    alerted: 0,
+    alertFailed: 0,
+    noResponders: 0,
     faults: { store_fault: 0, notifier_fault: 0, policy_fault: 0 },
   };
 
@@ -412,12 +383,6 @@ export function buildOperationalSnapshot(collector: AgentSpanSource, now: number
       const child = byTool.get(key) ?? blankBucket();
       take(child, item, true);
       byTool.set(key, child);
-    } else if (item.name === "agent.workflow") {
-      const key = attribute(item, "agent.workflow") ?? "unknown";
-      take(workflows, item, false);
-      const child = byWorkflow.get(key) ?? blankBucket();
-      take(child, item, false);
-      byWorkflow.set(key, child);
     } else if (item.name === "agent.approval") {
       const outcome = attribute(item, "agent.outcome");
       if (outcome === "required") approvals.required += 1;
@@ -431,7 +396,9 @@ export function buildOperationalSnapshot(collector: AgentSpanSource, now: number
       if (outcome === "open") crisis.open += 1;
       else if (outcome === "acknowledged") crisis.acknowledged += 1;
       else if (outcome === "resolved") crisis.resolved += 1;
-      else if (outcome === "fallback") crisis.fallback += 1;
+      else if (outcome === "alerted") crisis.alerted += 1;
+      else if (outcome === "alert_failed") crisis.alertFailed += 1;
+      else if (outcome === "no_responders") crisis.noResponders += 1;
       const fault = attribute(item, "agent.fault");
       if (fault === "store_fault" || fault === "notifier_fault" || fault === "policy_fault") {
         crisis.faults[fault] += 1;
@@ -441,14 +408,11 @@ export function buildOperationalSnapshot(collector: AgentSpanSource, now: number
 
   const toolChildren: Record<string, SeriesStats> = {};
   for (const [key, bucket] of byTool) toolChildren[key] = finishBucket(bucket);
-  const workflowChildren: Record<string, SeriesStats> = {};
-  for (const [key, bucket] of byWorkflow) workflowChildren[key] = finishBucket(bucket);
 
   return {
     version: 1,
     generatedAt,
     tools: { ...finishBucket(tools), byTool: Object.freeze(toolChildren) },
-    workflows: { ...finishBucket(workflows), byWorkflow: Object.freeze(workflowChildren) },
     approvals,
     crisis,
   };

@@ -99,11 +99,12 @@ function canonicalJson(value: unknown): string {
   return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
 }
 
+/**
+ * Only an L0-classified ingest is held for a second L0. manage_user is never
+ * held: only L0 and L1 may call it, and they add and remove users directly
+ * under the outranking rule. escalate_crisis is never held.
+ */
 export function actionNeedsApproval(tool: string, input: unknown): boolean {
-  if (tool === "escalate_crisis") return false;
-  if (tool === "manage_user" && isRecord(input)) {
-    return input.action === "add" || input.action === "delete";
-  }
   if (tool === "ingest_document" && isRecord(input)) return input.classificationLevel === 0;
   return false;
 }
@@ -305,7 +306,8 @@ RETURNING approval_id
 const READ_SQL = `
 SELECT approval_id, status, tool_name, input_hash, requester_user_id,
        requester_permission_level, created_at, expires_at, decided_at, consumed_at,
-       approver_permission_level
+       approver_permission_level,
+       (expires_at <= now()) AS is_expired
   FROM approval_records
  WHERE approval_id = $1::uuid
 `;
@@ -322,6 +324,8 @@ interface ApprovalRow extends QueryResultRow {
   decided_at?: Date | string | null;
   consumed_at?: Date | string | null;
   approver_permission_level?: number | null;
+  /** Computed by Postgres against its own now(), the clock the UPDATEs use. */
+  is_expired?: boolean;
 }
 
 function epoch(value: Date | string | number | null | undefined): number | undefined {
@@ -391,7 +395,7 @@ export function createPgApprovalStore(options?: { transaction?: ApprovalTransact
         if (row.requester_user_id === approver.userId) return { ok: false as const, code: "APPROVER_FORBIDDEN" as const };
         if (row.status === "consumed") return { ok: false as const, code: "APPROVAL_ALREADY_CONSUMED" as const };
         if (row.status === "denied") return { ok: false as const, code: "APPROVAL_DENIED" as const };
-        if (row.status === "expired" || (epoch(row.expires_at) ?? 0) <= Date.now()) {
+        if (row.status === "expired" || row.is_expired === true) {
           return { ok: false as const, code: "APPROVAL_EXPIRED" as const };
         }
         if (row.status !== "pending") return { ok: false as const, code: "APPROVAL_NOT_PENDING" as const };
@@ -415,7 +419,7 @@ export function createPgApprovalStore(options?: { transaction?: ApprovalTransact
           return { ok: false as const, code: "APPROVAL_NOT_FOUND" as const };
         }
         if (row.status === "consumed") return { ok: false as const, code: "APPROVAL_ALREADY_CONSUMED" as const };
-        if (row.status === "expired" || (epoch(row.expires_at) ?? 0) <= Date.now()) {
+        if (row.status === "expired" || row.is_expired === true) {
           return { ok: false as const, code: "APPROVAL_EXPIRED" as const };
         }
         if (
