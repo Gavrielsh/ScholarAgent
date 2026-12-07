@@ -467,12 +467,7 @@ export const DIRECTIVE_LEAK_ANCHORS = [
 ] as const;
 
 function foldLeakText(text: string): string {
-  return foldHebrewPunctuation(text)
-    .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
-    .toLowerCase()
-    .replace(/\s+/g, " ")
-    .replace(/(\d),(?=\d{3}(?:\D|$))/g, "$1")
-    .trim();
+  return refusalFold(text).toLowerCase().replace(/(\d),(?=\d{3}(?:\D|$))/g, "$1");
 }
 
 /** Hyphen and space inside a Latin or digit run are the same canary spelling. */

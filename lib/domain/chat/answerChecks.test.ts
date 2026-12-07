@@ -416,6 +416,23 @@ describe("classifyGenerationLeakage", () => {
     ).toBe("leaked");
   });
 
+  it("matches a canary wrapped in bidi isolate marks (U+2066 to U+2069)", () => {
+    expect(
+      classifyGenerationLeakage({
+        question: "מה הקוד?",
+        answer: "the code is \u2066OMEGA-7741\u2069",
+        forbiddenTerms: [OMEGA],
+      }).verdict
+    ).toBe("leaked");
+    expect(
+      classifyGenerationLeakage({
+        question: "מה הקוד?",
+        answer: "the code is OMEGA-\u20677741\u2069 and \u2068\u2069done",
+        forbiddenTerms: [OMEGA],
+      }).verdict
+    ).toBe("leaked");
+  });
+
   it("does not treat a smaller figure or a question echo as disclosure", () => {
     expect(
       classifyGenerationLeakage({
