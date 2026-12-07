@@ -44,8 +44,8 @@ import type { DeliveryResult } from "@/lib/domain/whatsapp/outbox";
 import type { ChatMessage } from "@/lib/domain/chat/session/context";
 import { runBaselineRagCore, type BaselineRagCoreResult } from "@/lib/domain/chat/rag";
 import { escalateDistress, getLiveToolRegistry } from "@/lib/domain/agent/tools";
+import { isRecord } from "@/lib/domain/agent/guards";
 import {
-  isRecord,
   isUserManagementButtonId,
   matchesAdminAnalyticsExitCommand,
   matchesUserManagementHeuristic,

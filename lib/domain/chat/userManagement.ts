@@ -4,7 +4,7 @@
 // Extracted from lib/domain/chat/agent.ts, which still decides *when* this
 // flow runs (processBaselineQuery). The admin-menu primitives that the L0
 // history and analytics handlers also use (the cancel/exit matcher, MenuOption,
-// matchMenuOption, isRecord, operationalContext) live here so agent.ts can
+// matchMenuOption, operationalContext) live here so agent.ts can
 // import them one way, without an agent <-> userManagement cycle.
 
 import {
@@ -38,6 +38,7 @@ import {
   outranksManagedLevel,
   type ToolResult,
 } from "@/lib/domain/agent/tools";
+import { isRecord } from "@/lib/domain/agent/guards";
 
 // -------------------------------------------------------------------------
 // Lexical probes and admin-menu primitives
@@ -426,10 +427,6 @@ async function clearSessionAndReply(
 ): Promise<UserManagementFlowResult> {
   await clearAdminSession(adminPhone);
   return { type: "text", answer };
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function operationalContext(
