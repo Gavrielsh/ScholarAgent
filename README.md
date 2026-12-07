@@ -476,6 +476,19 @@ npx tsx scripts/reconcile_documents.ts --document-id=<uuid> --verbose
 media handle), and rebuilds them with the full parent/child chunking and contextual
 headers. It exits non-zero if any document failed.
 
+```sh
+npm run sync:drive                    # ingest a Google Drive folder tree
+npm run sync:drive -- --dry-run       # report what would be ingested, write nothing
+```
+
+`sync:drive` (`scripts/sync_google_drive.ts`) walks a Drive folder recursively and
+ingests new or changed files through the normal pipeline; files whose Drive
+`modifiedTime` is unchanged are skipped. Run it when the organisation's documents
+live in Drive and the corpus needs to catch up. It reads `GOOGLE_DRIVE_FOLDER_ID`,
+`GOOGLE_APPLICATION_CREDENTIALS`, `DATABASE_URL`, and optionally
+`DRIVE_SYNC_CLASSIFICATION_LEVEL` (default 0) and `DRIVE_SYNC_MAX_BYTES`; the
+ingestion pipeline also needs the embedding provider's key (e.g. `GEMINI_API_KEY`).
+
 Presenting this live? See **[`docs/demo_runbook.md`](docs/demo_runbook.md)**.
 
 ---

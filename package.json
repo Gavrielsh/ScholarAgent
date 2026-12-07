@@ -30,7 +30,8 @@
     "test:upload": "node --env-file-if-exists=.env.local --import tsx scripts/upload_job_reliability.ts",
     "test:recovery": "node scripts/recovery/run-with-watchdog.mjs",
     "ingest": "node --env-file-if-exists=.env.local --import tsx scripts/ingest_directory.ts",
-    "reconcile": "node --env-file-if-exists=.env.local --import tsx scripts/reconcile_documents.ts"
+    "reconcile": "node --env-file-if-exists=.env.local --import tsx scripts/reconcile_documents.ts",
+    "sync:drive": "tsx --env-file=.env.local scripts/sync_google_drive.ts"
   },
   "dependencies": {
     "bullmq": "^5.78.0",
