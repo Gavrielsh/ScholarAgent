@@ -1,6 +1,17 @@
 import { parsePositiveInt } from "@/lib/core/env";
-import type { ChatMessage } from "@/lib/domain/chat/state";
 import type { ChatHistoryEntry } from "@/lib/domain/chat/session/history";
+
+/**
+ * Conversation turn used by Baseline RAG and WhatsApp chat history.
+ *
+ * Lives here, in a module that imports nothing from agent.ts or rag.ts, so
+ * both can depend on it without an `agent -> rag -> agent` cycle.
+ */
+export interface ChatMessage {
+  role: "user" | "assistant" | "system";
+  content: string;
+  createdAt?: string;
+}
 
 // Every limit below uses parsePositiveInt on purpose. `Number(x ?? fallback)`
 // turns a blank `.env` entry (`CHAT_MAX_INBOUND_CHARS=`) into 0 — which here

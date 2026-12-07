@@ -10,8 +10,8 @@
 // The import runs one way, agent -> userManagement.
 //
 // The RAG path lives in lib/domain/chat/rag.ts and is imported here rather than
-// merged in. Folding lib/domain/chat/state.ts into this file would have created
-// an agent -> rag -> agent cycle, so ChatMessage stays a standalone leaf.
+// merged in. ChatMessage lives in lib/domain/chat/session/context.ts, which
+// imports neither this file nor rag.ts, so there is no agent -> rag -> agent cycle.
 
 import { z } from "zod";
 import { getLlmAdapter, resolveFastModel } from "@/lib/domain/chat/llm";
@@ -41,7 +41,7 @@ import { formatWhatsAppMarkdown } from "@/lib/domain/whatsapp/client";
 import { deliverInteractiveMenu } from "@/lib/domain/whatsapp/dispatch";
 import { L0_BUTTON_DAILY, L0_BUTTON_SPECIFIC } from "@/lib/domain/whatsapp/interactiveMenus";
 import type { DeliveryResult } from "@/lib/domain/whatsapp/outbox";
-import type { ChatMessage } from "@/lib/domain/chat/state";
+import type { ChatMessage } from "@/lib/domain/chat/session/context";
 import { runBaselineRagCore, type BaselineRagCoreResult } from "@/lib/domain/chat/rag";
 import { escalateDistress, getLiveToolRegistry } from "@/lib/domain/agent/tools";
 import {

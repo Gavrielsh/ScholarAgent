@@ -13,7 +13,6 @@ import {
   type PermissionLevel,
   type UserContext,
 } from "@/lib/security/auth";
-import type { ChatMessage } from "@/lib/domain/chat/state";
 import { insertRagAuditLog } from "@/lib/domain/admin/auditLogs";
 import {
   retrieveSimilarDocuments,
@@ -29,7 +28,7 @@ import {
 } from "@/lib/core/telemetry";
 import { logError, logInfo } from "@/lib/core/logger";
 import { formatWhatsAppMarkdown } from "@/lib/domain/whatsapp/client";
-import { MAX_HISTORY_TURNS } from "@/lib/domain/chat/session/context";
+import { MAX_HISTORY_TURNS, type ChatMessage } from "@/lib/domain/chat/session/context";
 import { readUserMemory } from "@/lib/domain/chat/session/memoryWorker";
 import {
   assembleFencedUserMessage,

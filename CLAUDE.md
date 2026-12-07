@@ -109,7 +109,7 @@ lib/domain/
   chat/     agent.ts (lexical intent routing + bounded admin handlers),
             rag.ts (baseline RAG), llm.ts (all four providers, token usage),
             rerank.ts (benchmark arm R4 only — the LLM pointwise judge),
-            knowledgeGaps.ts, state.ts (ChatMessage leaf), session/
+            knowledgeGaps.ts, session/ (context.ts holds the ChatMessage type)
   ingestion/pipeline.ts (chunking, extraction, ingest), embeddings.ts,
             retrieval.ts, retrievalArms.ts (R1–R5; R5 only when configured),
             rerankProvider.ts (Cohere or self-hosted Jina; chat default off),
@@ -131,8 +131,9 @@ docs/                        Research proposals, AI-contribution plan, empirical
 
 Two placements are deliberate and have bitten before:
 
-- **`lib/domain/chat/state.ts`** holds only `ChatMessage`. Folding it into
-  `agent.ts` creates an `agent → rag → agent` import cycle.
+- **`ChatMessage` lives in `lib/domain/chat/session/context.ts`**, which imports
+  neither `agent.ts` nor `rag.ts`. Folding it into `agent.ts` creates an
+  `agent → rag → agent` import cycle.
 - **`lib/domain/whatsapp/worker.ts`** owns the queue *and* the handler. Only
   generic plumbing lives in `lib/core/queue.ts`. The processes are
   `scripts/chat_worker.ts` and `scripts/doc_worker.ts` (`scripts/worker_main.ts`).

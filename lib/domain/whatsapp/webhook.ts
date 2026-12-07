@@ -22,7 +22,6 @@ import {
   redactPii,
   type InboundSafetyDecision,
 } from "@/lib/security/guardrails";
-import type { ChatMessage } from "@/lib/domain/chat/state";
 import { lookupUserByPhone, redactPhone, type UserContext } from "@/lib/security/auth";
 import {
   appendChatEntries,
@@ -32,6 +31,7 @@ import {
 import {
   buildBoundedConversationContext,
   truncateInboundMessage,
+  type ChatMessage,
 } from "@/lib/domain/chat/session/context";
 import { isUniqueViolation } from "@/lib/core/db";
 import { isAbortError, isHttpTimeoutError } from "@/lib/core/http/fetchWithTimeout";

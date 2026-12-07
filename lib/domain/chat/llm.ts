@@ -532,7 +532,8 @@ export const CLAUDE_FAST_MODEL =
  * Lives here rather than in agent.ts because agent.ts imports from
  * lib/domain/chat/session/*, so a session module reaching back for this would
  * close an `agent -> session -> agent` cycle — the same hazard that keeps
- * ChatMessage in its own leaf module (see CLAUDE.md). llm.ts already owns every
+ * ChatMessage in session/context.ts, which imports neither agent nor rag (see
+ * CLAUDE.md). llm.ts already owns every
  * other model-name decision and imports nothing from agent or session.
  */
 export function resolveFastModel(): string {
