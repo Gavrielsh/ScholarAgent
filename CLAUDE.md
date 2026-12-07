@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 613 tests across 45 suites, no DB or network needed
+npm test                # jest — 626 tests across 43 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -351,7 +351,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **613 tests, 45 suites, all passing**, in roughly
+`npm test` is the baseline: **626 tests, 43 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -363,7 +363,7 @@ lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterat
 lib/security/         auth, crypto, guardrails (incl. the tiered distress reply)
 lib/domain/agent/     approvals (incl. Postgres store), crisis (incl. Postgres store), observability,
                       tools (incl. guards, distress alerts, and live wiring)
-lib/domain/chat/      agent, knowledgeGaps, rag, groundedness, promptFence, generationLeakage, rerank, session/memoryWorker
+lib/domain/chat/      agent, answerChecks, knowledgeGaps, prompt, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
                       parseIsolate, uploadJob, worker, rerankProvider
 app/api/upload/       route (202 accept + job status)
