@@ -1,4 +1,4 @@
-import { neutralizeContextFence } from "@/lib/domain/chat/promptFence";
+import { neutralizeContextFence } from "@/lib/domain/chat/prompt";
 
 /**
  * Indirect prompt injection defense.

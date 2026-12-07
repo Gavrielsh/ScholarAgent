@@ -33,7 +33,7 @@ import { readUserMemory } from "@/lib/domain/chat/session/memoryWorker";
 import {
   assembleFencedUserMessage,
   neutralizeContextFence,
-} from "@/lib/domain/chat/promptFence";
+} from "@/lib/domain/chat/prompt";
 import { readCrossEncoderConfig, rerankDocuments } from "@/lib/domain/ingestion/rerankProvider";
 
 /**

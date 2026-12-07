@@ -39,7 +39,7 @@ import { parsePositiveInt } from "@/lib/core/env";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { redactPhone } from "@/lib/security/auth";
 import { getLlmAdapter, resolveFastModel } from "@/lib/domain/chat/llm";
-import { neutralizeContextFence } from "@/lib/domain/chat/promptFence";
+import { neutralizeContextFence } from "@/lib/domain/chat/prompt";
 import { MAX_HISTORY_TURNS } from "@/lib/domain/chat/session/context";
 
 export const MEMORY_SUMMARIZATION_QUEUE_NAME = "memory-summarization";

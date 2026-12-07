@@ -1,7 +1,7 @@
 import {
   assembleFencedUserMessage,
   neutralizeContextFence,
-} from "@/lib/domain/chat/promptFence";
+} from "@/lib/domain/chat/prompt";
 
 describe("neutralizeContextFence", () => {
   it("rewrites a closing tag planted in a chunk and keeps the surrounding fact", () => {
