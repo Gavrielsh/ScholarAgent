@@ -62,7 +62,10 @@ const DEFAULT_JOB_TIMEOUT_MS = 30_000;
 
 export interface MemorySummarizationJob {
   senderId: string;
-  /** Inbound message id, used as the job id so retries coalesce. */
+  /**
+   * Inbound message id. Carried in the job payload but not read by the
+   * handler; coalescing uses the sender-derived deduplication id instead.
+   */
   messageId?: string | null;
 }
 

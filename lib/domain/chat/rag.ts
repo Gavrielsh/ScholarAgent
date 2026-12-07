@@ -37,8 +37,6 @@ import {
 } from "@/lib/domain/chat/promptFence";
 import { readCrossEncoderConfig, rerankDocuments } from "@/lib/domain/ingestion/rerankProvider";
 
-export { neutralizeContextFence } from "@/lib/domain/chat/promptFence";
-
 /**
  * Per-leg (vector / BM25) DB fetch depth, expressed as a multiple of the final
  * limit. Reciprocal Rank Fusion needs each leg deeper than the output to have

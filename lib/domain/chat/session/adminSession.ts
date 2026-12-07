@@ -1,8 +1,13 @@
 import {
   deleteSessionValue,
+  expireSessionValue,
   getSessionValue,
   setSessionValue,
 } from "@/lib/core/redis";
+
+// Two independent Redis-backed admin states live in this module, each under its
+// own key prefix and TTL: the L0/L1 menu and prompt session below, and the
+// ADMIN_ANALYTICS_MODE flag at the end of the file.
 
 /**
  * Every persisted session mode, in one list: the exported union and the
@@ -32,7 +37,7 @@ export const SESSION_ABANDONED_MESSAGE =
 /**
  * L0/L1 menu and prompt state (chat-history + user management).
  *
- * Backed by Redis (same rationale as lib/domain/chat/session/adminAnalyticsSession.ts): the
+ * Backed by Redis (same rationale as the analytics flag below): the
  * BullMQ worker runs with concurrency > 1 and no per-sender lock, so a process-
  * local Map desyncs when two messages from the same admin overlap or land on
  * different instances.
@@ -118,4 +123,55 @@ export async function recordInvalidAttempt(
 
 export async function clearAdminSession(adminPhone: string): Promise<void> {
   await deleteSessionValue(sessionKey(adminPhone));
+}
+
+// -------------------------------------------------------------------------
+// ADMIN_ANALYTICS_MODE flag
+// -------------------------------------------------------------------------
+
+/**
+ * ADMIN_ANALYTICS_MODE session flag for L0 admins who just received a chat-history
+ * report and may now ask free-text follow-up questions about it.
+ *
+ * Backed by Redis (same store as the admin session above) because:
+ *  - it must survive across serverless/worker instances and restarts, and
+ *  - the BullMQ worker runs with concurrency > 1 and no per-sender lock
+ *    (lib/domain/whatsapp/worker.ts), so two rapid messages from the
+ *    same admin can be processed concurrently. Every operation below is a single
+ *    atomic Redis command (SET/GET/EXPIRE/DEL) - there is no read-modify-write of
+ *    the stored value itself, so concurrent calls can never corrupt the flag.
+ */
+
+const ANALYTICS_KEY_PREFIX = "admin:analytics:";
+/** Inactivity window: state expires 5 minutes after the last analytics turn. */
+const ANALYTICS_TTL_SECONDS = 5 * 60;
+
+function analyticsSessionKey(adminPhone: string): string {
+  return `${ANALYTICS_KEY_PREFIX}${adminPhone}`;
+}
+
+/** Atomically enters ADMIN_ANALYTICS_MODE via a single SET...EX. */
+export async function enterAdminAnalyticsMode(adminPhone: string): Promise<void> {
+  await setSessionValue(analyticsSessionKey(adminPhone), "1", ANALYTICS_TTL_SECONDS);
+}
+
+/**
+ * Checks whether the admin is currently in ADMIN_ANALYTICS_MODE and, if so, slides
+ * the inactivity window forward. The GET and EXPIRE are two separate commands, but
+ * since the value itself is immutable ("1"), the only possible race is the TTL
+ * being refreshed a moment earlier/later than another concurrent call would - never
+ * a torn or corrupted read.
+ */
+export async function isInAdminAnalyticsMode(adminPhone: string): Promise<boolean> {
+  const key = analyticsSessionKey(adminPhone);
+  const value = await getSessionValue(key);
+  if (value === null) return false;
+
+  await expireSessionValue(key, ANALYTICS_TTL_SECONDS);
+  return true;
+}
+
+/** Explicit exit (cancel/exit command, or an off-topic query per the LLM classifier). */
+export async function exitAdminAnalyticsMode(adminPhone: string): Promise<void> {
+  await deleteSessionValue(analyticsSessionKey(adminPhone));
 }

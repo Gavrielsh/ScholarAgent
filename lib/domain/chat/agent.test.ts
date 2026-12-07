@@ -1,4 +1,9 @@
 import {
+  parseAnalyticalClassification,
+  parseL0MenuChoice,
+  processBaselineQuery,
+} from "@/lib/domain/chat/agent";
+import {
   ADD_FORMAT_RETRY,
   ADD_INPUT_EXAMPLE,
   ADD_INVALID_LEVEL_MESSAGE,
@@ -6,19 +11,58 @@ import {
   ADD_MISSING_PHONE_MESSAGE,
   ADD_NOT_ENOUGH_ARGS_MESSAGE,
   ADD_PARSE_ERROR_MESSAGES,
-  ADMIN_ACTION_ADD_USER,
-  ADMIN_ACTION_LIST_USERS,
   isUserManagementButtonId,
   matchesUserManagementHeuristic,
   parseAddUserInput,
-  parseAnalyticalClassification,
   parseDeleteUserInput,
-  parseL0MenuChoice,
   parseUserManagementMenuChoice,
-} from "@/lib/domain/chat/agent";
-import { normalizePhoneNumber } from "@/lib/security/auth";
+} from "@/lib/domain/chat/userManagement";
+import { ADMIN_ACTION_ADD_USER, ADMIN_ACTION_LIST_USERS } from "@/lib/domain/whatsapp/interactiveMenus";
+import { normalizePhoneNumber, type UserContext } from "@/lib/security/auth";
 import { redactPii } from "@/lib/security/guardrails";
 import { chunkWhatsAppText, WHATSAPP_TEXT_CHAR_LIMIT } from "@/lib/domain/whatsapp/client";
+import {
+  deleteSessionValue,
+  expireSessionValue,
+  getSessionValue,
+  setSessionValue,
+} from "@/lib/core/redis";
+import { escalateDistress, getLiveToolRegistry, type ToolRegistry } from "@/lib/domain/agent/tools";
+import { deliverInteractiveMenu } from "@/lib/domain/whatsapp/dispatch";
+import { runBaselineRagCore, type BaselineRagCoreResult } from "@/lib/domain/chat/rag";
+import { getLlmAdapter, type LlmAdapter } from "@/lib/domain/chat/llm";
+import { loadTodayStaffContext } from "@/lib/domain/chat/session/adminHistory";
+
+// Only the orchestrator characterization tests at the bottom of this file use
+// these. Every other test here calls pure functions that touch none of them.
+jest.mock("@/lib/core/redis", () => ({
+  ...jest.requireActual("@/lib/core/redis"),
+  getSessionValue: jest.fn(),
+  setSessionValue: jest.fn(),
+  deleteSessionValue: jest.fn(),
+  expireSessionValue: jest.fn(),
+}));
+jest.mock("@/lib/domain/agent/tools", () => ({
+  ...jest.requireActual("@/lib/domain/agent/tools"),
+  getLiveToolRegistry: jest.fn(),
+  escalateDistress: jest.fn(),
+}));
+jest.mock("@/lib/domain/whatsapp/dispatch", () => ({
+  ...jest.requireActual("@/lib/domain/whatsapp/dispatch"),
+  deliverInteractiveMenu: jest.fn(),
+}));
+jest.mock("@/lib/domain/chat/rag", () => ({
+  ...jest.requireActual("@/lib/domain/chat/rag"),
+  runBaselineRagCore: jest.fn(),
+}));
+jest.mock("@/lib/domain/chat/llm", () => ({
+  ...jest.requireActual("@/lib/domain/chat/llm"),
+  getLlmAdapter: jest.fn(),
+}));
+jest.mock("@/lib/domain/chat/session/adminHistory", () => ({
+  ...jest.requireActual("@/lib/domain/chat/session/adminHistory"),
+  loadTodayStaffContext: jest.fn(),
+}));
 
 describe("normalizePhoneNumber", () => {
   it("converts Israeli local numbers to the WhatsApp E.164 form stored in the DB", () => {
@@ -318,5 +362,241 @@ describe("parseAnalyticalClassification", () => {
     expect(parseAnalyticalClassification('{"isAnalytical": "yes"}')).toBeNull();
     expect(parseAnalyticalClassification('{"isAnalytical": 1}')).toBeNull();
     expect(parseAnalyticalClassification('{"analytical": true}')).toBeNull();
+  });
+});
+
+/**
+ * Characterization tests for processBaselineQuery's routing precedence.
+ *
+ * These pin the behaviour as it is today, ahead of the structural refactor, so
+ * a move or merge that changes which branch answers a message fails here.
+ * Everything below the orchestrator that does I/O is mocked: Redis session
+ * values live in an in-memory map keyed exactly as production keys them, so
+ * the real adminSession / adminAnalyticsSession logic runs against it.
+ */
+describe("processBaselineQuery routing (characterization)", () => {
+  const PHONE = "972500000001";
+  const ADMIN_SESSION_KEY = `admin:l0session:${PHONE}`;
+  const ANALYTICS_KEY = `admin:analytics:${PHONE}`;
+  /** Matches no chat-history, user-management, menu, exit, or distress pattern. */
+  const NEUTRAL_QUERY = "מה שעות הפעילות של הצהרון?";
+
+  const L0: UserContext = { userId: "user-l0", permissionLevel: 0, roleName: "Admin", displayName: "מנהלת" };
+  const L1: UserContext = { userId: "user-l1", permissionLevel: 1, roleName: "Manager", displayName: "רכזת" };
+
+  const RAG_RESULT: BaselineRagCoreResult = {
+    answer: "תשובת RAG",
+    retrievedChunks: [],
+    dls: { score: 0, totalChunks: 0, unauthorizedChunks: 0, passed: true },
+    latencyMs: 1,
+  };
+
+  const sessionStore = new Map<string, string>();
+  const invoke = jest.fn();
+  const generateText = jest.fn();
+
+  function storeAdminSession(mode: string, invalidAttempts = 0): void {
+    sessionStore.set(ADMIN_SESSION_KEY, JSON.stringify({ mode, updatedAt: 1, invalidAttempts }));
+  }
+
+  function storedAdminSession(): { mode: string; invalidAttempts: number } | null {
+    const raw = sessionStore.get(ADMIN_SESSION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  }
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    sessionStore.clear();
+    jest.spyOn(console, "log").mockImplementation(() => undefined);
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    jest.mocked(getSessionValue).mockImplementation(async (key) => sessionStore.get(key) ?? null);
+    jest.mocked(setSessionValue).mockImplementation(async (key, value) => {
+      sessionStore.set(key, value);
+    });
+    jest.mocked(deleteSessionValue).mockImplementation(async (key) => {
+      sessionStore.delete(key);
+    });
+    jest.mocked(expireSessionValue).mockResolvedValue(undefined);
+
+    jest.mocked(getLiveToolRegistry).mockReturnValue({
+      invoke,
+      register: jest.fn(),
+      listToolsForRole: jest.fn(),
+    } as unknown as ToolRegistry);
+    jest.mocked(getLlmAdapter).mockReturnValue({ generateText } as unknown as LlmAdapter);
+    jest.mocked(deliverInteractiveMenu).mockResolvedValue("sent");
+    jest.mocked(runBaselineRagCore).mockResolvedValue(RAG_RESULT);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  describe("a user-management text reply does not fall through to RAG", () => {
+    it.each([
+      ["L0", L0],
+      ["L1", L1],
+    ])("%s: a malformed add-user reply is returned as text and RAG is never called", async (_tier, user) => {
+      storeAdminSession("AWAITING_ADD_USER_DETAILS");
+
+      const result = await processBaselineQuery({
+        senderPhone: PHONE,
+        query: NEUTRAL_QUERY,
+        commandText: NEUTRAL_QUERY,
+        userContext: user,
+        messageId: "wamid.um-text",
+      });
+
+      expect(result).toEqual({
+        kind: "text",
+        answer: ADD_PARSE_ERROR_MESSAGES.MISSING_PHONE,
+        ragMetrics: null,
+        intent: "CHAT_HISTORY",
+      });
+      expect(runBaselineRagCore).not.toHaveBeenCalled();
+      expect(generateText).not.toHaveBeenCalled();
+      expect(invoke).not.toHaveBeenCalled();
+      expect(deliverInteractiveMenu).not.toHaveBeenCalled();
+      // The failed attempt is counted and the prompt stays open.
+      expect(storedAdminSession()).toMatchObject({ mode: "AWAITING_ADD_USER_DETAILS", invalidAttempts: 1 });
+    });
+  });
+
+  describe("an empty L0 history result falls through to RAG", () => {
+    it("routes an L0 non-history question with no session, button, or analytics mode to RAG", async () => {
+      const priorMessages = [{ role: "user" as const, content: "שאלה קודמת" }];
+
+      const result = await processBaselineQuery({
+        senderPhone: PHONE,
+        query: NEUTRAL_QUERY,
+        commandText: NEUTRAL_QUERY,
+        userContext: L0,
+        priorMessages,
+        messageId: "wamid.l0-rag",
+      });
+
+      expect(result).toEqual({
+        kind: "text",
+        answer: RAG_RESULT.answer,
+        ragMetrics: RAG_RESULT,
+        intent: "RAG_INQUIRY",
+      });
+      expect(runBaselineRagCore).toHaveBeenCalledTimes(1);
+      expect(runBaselineRagCore).toHaveBeenCalledWith({
+        query: NEUTRAL_QUERY,
+        userContext: L0,
+        priorMessages,
+        signal: undefined,
+        senderId: PHONE,
+      });
+      // The analytics flag was consulted (and absent), so no classifier call.
+      expect(getSessionValue).toHaveBeenCalledWith(ANALYTICS_KEY);
+      expect(generateText).not.toHaveBeenCalled();
+      expect(loadTodayStaffContext).not.toHaveBeenCalled();
+      expect(invoke).not.toHaveBeenCalled();
+      expect(deliverInteractiveMenu).not.toHaveBeenCalled();
+      expect(sessionStore.size).toBe(0);
+    });
+  });
+
+  describe("user management takes precedence over an analytics follow-up", () => {
+    it("an open add-user prompt answers even while the admin is in analytics mode", async () => {
+      storeAdminSession("AWAITING_ADD_USER_DETAILS");
+      sessionStore.set(ANALYTICS_KEY, "1");
+
+      const result = await processBaselineQuery({
+        senderPhone: PHONE,
+        query: NEUTRAL_QUERY,
+        commandText: NEUTRAL_QUERY,
+        userContext: L0,
+        messageId: "wamid.um-over-analytics",
+      });
+
+      expect(result).toEqual({
+        kind: "text",
+        answer: ADD_PARSE_ERROR_MESSAGES.MISSING_PHONE,
+        ragMetrics: null,
+        intent: "CHAT_HISTORY",
+      });
+      // The analytics flag is never read, refreshed, or cleared.
+      expect(getSessionValue).not.toHaveBeenCalledWith(ANALYTICS_KEY);
+      expect(expireSessionValue).not.toHaveBeenCalled();
+      expect(sessionStore.get(ANALYTICS_KEY)).toBe("1");
+      expect(generateText).not.toHaveBeenCalled();
+      expect(loadTodayStaffContext).not.toHaveBeenCalled();
+      expect(runBaselineRagCore).not.toHaveBeenCalled();
+    });
+
+    it("a user-management request with no open session also wins over analytics mode", async () => {
+      sessionStore.set(ANALYTICS_KEY, "1");
+
+      const result = await processBaselineQuery({
+        senderPhone: PHONE,
+        query: "ניהול משתמשים",
+        commandText: "ניהול משתמשים",
+        userContext: L0,
+        messageId: "wamid.um-heuristic",
+      });
+
+      expect(result).toEqual({
+        kind: "interactive_sent",
+        answer: "",
+        ragMetrics: null,
+        intent: "CHAT_HISTORY",
+        delivery: "sent",
+      });
+      expect(deliverInteractiveMenu).toHaveBeenCalledTimes(1);
+      expect(deliverInteractiveMenu).toHaveBeenCalledWith(
+        PHONE,
+        { menu: "user_admin", level: 0 },
+        { messageId: "wamid.um-heuristic", finalAttempt: false, signal: undefined }
+      );
+      expect(storedAdminSession()).toMatchObject({ mode: "AWAITING_USER_MANAGEMENT_CHOICE", invalidAttempts: 0 });
+      expect(getSessionValue).not.toHaveBeenCalledWith(ANALYTICS_KEY);
+      expect(sessionStore.get(ANALYTICS_KEY)).toBe("1");
+      expect(generateText).not.toHaveBeenCalled();
+      expect(runBaselineRagCore).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a handled analytics follow-up does not invoke RAG", () => {
+    it("answers from today's chat history with the fast model and skips retrieval", async () => {
+      const question = "כמה משתמשים שאלו על לוח הזמנים?";
+      sessionStore.set(ANALYTICS_KEY, "1");
+      jest.mocked(loadTodayStaffContext).mockResolvedValue({ rows: [], formatted: "נתוני היום לבדיקה" });
+      generateText
+        .mockResolvedValueOnce('{"isAnalytical": true}')
+        .mockResolvedValueOnce("  שלושה משתמשים שאלו על כך.  ");
+
+      const result = await processBaselineQuery({
+        senderPhone: PHONE,
+        query: question,
+        commandText: question,
+        userContext: L0,
+        messageId: "wamid.analytics",
+      });
+
+      expect(result).toEqual({
+        kind: "text",
+        answer: "שלושה משתמשים שאלו על כך.",
+        ragMetrics: null,
+        intent: "CHAT_HISTORY",
+      });
+      expect(runBaselineRagCore).not.toHaveBeenCalled();
+      expect(invoke).not.toHaveBeenCalled();
+      expect(deliverInteractiveMenu).not.toHaveBeenCalled();
+      // One classifier call, then one grounded answer over the day's rows.
+      expect(generateText).toHaveBeenCalledTimes(2);
+      expect(loadTodayStaffContext).toHaveBeenCalledWith(0);
+      const answerCall = generateText.mock.calls[1][0] as { messages: Array<{ role: string; content: string }> };
+      expect(answerCall.messages[1].content).toContain("נתוני היום לבדיקה");
+      expect(answerCall.messages[1].content).toContain(question);
+      // The mode stays on and its inactivity window slides forward.
+      expect(sessionStore.get(ANALYTICS_KEY)).toBe("1");
+      expect(expireSessionValue).toHaveBeenCalledWith(ANALYTICS_KEY, 300);
+      expect(escalateDistress).not.toHaveBeenCalled();
+    });
   });
 });

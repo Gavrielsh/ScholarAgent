@@ -5,9 +5,6 @@
 // time. Every API key is read inside generateText(), never at module scope, and
 // getLlmAdapter() constructs exactly one adapter for the configured provider.
 // Importing this module therefore reads no credentials and opens no connection.
-//
-// adapter.ts already imported all four providers statically, so the module graph
-// is unchanged by the consolidation.
 
 import {
   abortableSleep,
@@ -524,7 +521,7 @@ export class ClaudeAdapter implements LlmAdapter {
   }
 }
 
-/** Exported so intentRouter can reference it without re-reading env. */
+/** Read once at module load; `resolveFastModel` returns it for the Claude provider. */
 export const CLAUDE_FAST_MODEL =
   process.env.CLAUDE_FAST_MODEL?.trim() ?? DEFAULT_FAST_MODEL;
 
@@ -537,8 +534,6 @@ export const CLAUDE_FAST_MODEL =
  * close an `agent -> session -> agent` cycle — the same hazard that keeps
  * ChatMessage in its own leaf module (see CLAUDE.md). llm.ts already owns every
  * other model-name decision and imports nothing from agent or session.
- *
- * Re-exported from agent.ts so existing call sites keep working.
  */
 export function resolveFastModel(): string {
   const provider = (process.env.LLM_PROVIDER ?? "mock").toLowerCase();
