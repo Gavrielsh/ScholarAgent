@@ -15,7 +15,7 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -171,7 +171,13 @@ async function main(): Promise<void> {
     );
   }
 
-  await check("a fresh database applies 001-010 and a second run only skips", async () => {
+  await check("a fresh database applies every migration file and a second run only skips", async () => {
+    // Same discovery rule as migrations/run.ts, so adding a migration never
+    // needs a matching edit here.
+    const expected = (await readdir(path.join(process.cwd(), "migrations")))
+      .filter((file) => file.endsWith(".sql"))
+      .sort()
+      .map((file) => file.slice(0, -".sql".length));
     const { url } = await createDatabase(base);
     const first = await runMigrate(url, {});
     assert(first.code === 0, `first migrate exited ${first.code}\n${first.output}`);
@@ -181,7 +187,11 @@ async function main(): Promise<void> {
       );
       return result.rows;
     });
-    assert(applied.length === 10, `expected 10 rows, saw ${applied.length}`);
+    const versions = applied.map((row) => row.version);
+    assert(
+      versions.join() === expected.join(),
+      `expected ${expected.length} versions (${expected.join(", ")}), saw ${versions.length} (${versions.join(", ")})`
+    );
     assert(
       applied.every((row) => row.version.endsWith(".sql") === false && /^[0-9a-f]{64}$/.test(row.checksum ?? "")),
       "a fresh migrate left a checksum unset"

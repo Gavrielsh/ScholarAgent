@@ -166,7 +166,7 @@ jobs:
       - name: Worker isolation
         run: npm run test:workers
 
-      # Applies 001 → 009 as the bootstrap superuser so CREATE EXTENSION and
+      # Applies every migrations/*.sql file as the bootstrap superuser so CREATE EXTENSION and
       # CREATE ROLE succeed, then ALTER ROLE sets the runtime/migrator passwords
       # used by ingest and eval:seed below.
       - name: Apply Migrations
