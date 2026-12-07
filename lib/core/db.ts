@@ -33,20 +33,21 @@ function cleanConnectionString(url: string): string {
   return url.replace(/([?&])(sslmode|ssl)=[^&]+(&|$)/g, "$1").replace(/[?&]$/, "");
 }
 
-function createPool(): Pool {
-  const rawConnectionString =
-    process.env.RUNTIME_DATABASE_URL?.trim() || process.env.DATABASE_URL;
-  if (!rawConnectionString) {
-    throw new Error("Missing RUNTIME_DATABASE_URL or DATABASE_URL environment variable.");
-  }
-
+/** Shared Pool options; the caller picks the URL, size and idle-error event. */
+function buildPool(
+  rawConnectionString: string,
+  max: number,
+  min: number,
+  idleErrorEvent: string,
+  idleErrorHint: string
+): Pool {
   // Clean the string before passing it to the Pool
   const connectionString = cleanConnectionString(rawConnectionString);
 
   const instance = new Pool({
     connectionString,
-    max: parsePositiveInt(process.env.PG_POOL_MAX, 5),
-    min: parsePositiveInt(process.env.PG_POOL_MIN, 1),
+    max,
+    min,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 5_000,
     ssl: resolveSsl(),
@@ -55,12 +56,26 @@ function createPool(): Pool {
   });
 
   instance.on("error", (err) => {
-    logError("postgres_pool_idle_client_error", err, {
-      hint: "Idle pooled client disconnected; subsequent queries acquire a fresh connection.",
-    });
+    logError(idleErrorEvent, err, { hint: idleErrorHint });
   });
 
   return instance;
+}
+
+function createPool(): Pool {
+  const rawConnectionString =
+    process.env.RUNTIME_DATABASE_URL?.trim() || process.env.DATABASE_URL;
+  if (!rawConnectionString) {
+    throw new Error("Missing RUNTIME_DATABASE_URL or DATABASE_URL environment variable.");
+  }
+
+  return buildPool(
+    rawConnectionString,
+    parsePositiveInt(process.env.PG_POOL_MAX, 5),
+    parsePositiveInt(process.env.PG_POOL_MIN, 1),
+    "postgres_pool_idle_client_error",
+    "Idle pooled client disconnected; subsequent queries acquire a fresh connection."
+  );
 }
 
 function createServicePool(): Pool {
@@ -72,27 +87,13 @@ function createServicePool(): Pool {
     );
   }
 
-  // Clean the string before passing it to the Pool
-  const connectionString = cleanConnectionString(rawConnectionString);
-
-  const instance = new Pool({
-    connectionString,
-    max: parsePositiveInt(process.env.PG_SERVICE_POOL_MAX, 3),
-    min: parseNonNegativeInt(process.env.PG_SERVICE_POOL_MIN, 0),
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 5_000,
-    ssl: resolveSsl(),
-    keepAlive: true,
-    allowExitOnIdle: true,
-  });
-
-  instance.on("error", (err) => {
-    logError("postgres_service_pool_idle_client_error", err, {
-      hint: "Service-role pooled client disconnected.",
-    });
-  });
-
-  return instance;
+  return buildPool(
+    rawConnectionString,
+    parsePositiveInt(process.env.PG_SERVICE_POOL_MAX, 3),
+    parseNonNegativeInt(process.env.PG_SERVICE_POOL_MIN, 0),
+    "postgres_service_pool_idle_client_error",
+    "Service-role pooled client disconnected."
+  );
 }
 
 /** Lazily initialized singleton pool — safe for serverless warm instances. */
@@ -158,6 +159,15 @@ async function ensureRuntimeUnprivileged(): Promise<void> {
 // Client checkout / transaction helpers
 // ---------------------------------------------------------------------------
 
+function logIfConnectionLost(err: unknown, originalEvent: string): void {
+  if (!isConnectionLostError(err)) return;
+  logError(
+    "postgres_connection_lost",
+    new Error("Database connection lost. The pool will open a fresh connection on the next query."),
+    { originalEvent }
+  );
+}
+
 /**
  * Runs a callback with a checked-out client. Always releases the client in `finally`,
  * including on connection errors, to avoid pool starvation.
@@ -173,13 +183,7 @@ async function withPoolClient<T>(
     return await fn(client);
   } catch (err) {
     logError(event, err);
-    if (isConnectionLostError(err)) {
-      logError(
-        "postgres_connection_lost",
-        new Error("Database connection lost. The pool will open a fresh connection on the next query."),
-        { originalEvent: event }
-      );
-    }
+    logIfConnectionLost(err, event);
     throw err;
   } finally {
     if (client) {
@@ -188,7 +192,7 @@ async function withPoolClient<T>(
   }
 }
 
-export async function withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+async function withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
   await ensureRuntimeUnprivileged();
   return withPoolClient(getPool(), "postgres_with_client_error", fn);
 }
@@ -216,21 +220,9 @@ export async function withServiceClient<T>(fn: (client: PoolClient) => Promise<T
 async function withServiceRetrievalTransaction<T>(
   fn: (client: PoolClient) => Promise<T>
 ): Promise<T> {
-  return withServiceClient(async (client) => {
-    try {
-      await client.query("BEGIN");
-      const result = await fn(client);
-      await client.query("COMMIT");
-      return result;
-    } catch (err) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (rollbackErr) {
-        logError("postgres_service_retrieval_rollback_error", rollbackErr);
-      }
-      throw err;
-    }
-  });
+  return withServiceClient((client) =>
+    runTransaction(client, [], false, logRollbackError("postgres_service_retrieval_rollback_error"), fn)
+  );
 }
 
 /**
@@ -292,32 +284,74 @@ async function enterAppRole(client: PoolClient): Promise<void> {
   }
 }
 
+/** Session-variable statements, passed to runTransaction verbatim. */
+const SET_PERMISSION_LEVEL_SQL = "SELECT set_config('app.user_permission_level', $1, true)";
+const SET_SENDER_ID_SQL = "SELECT set_config('app.sender_id', $1, true)";
+const SET_USER_ID_SQL = "SELECT set_config('app.user_id', $1, true)";
+
+type GucStatement = readonly [sql: string, value: string];
+
+/**
+ * BEGIN → each GUC statement, in the order given → SET LOCAL ROLE (when
+ * `appRole`) → fn → COMMIT; ROLLBACK on any failure.
+ *
+ * GUCs first, then the role switch: the session variables are set while the
+ * connecting role is still in effect, so a future tightening of what the app
+ * role may configure cannot break tier propagation. Every user-facing and
+ * corpus-write transaction goes through here, so the order is fixed in one
+ * place. A failed ROLLBACK is reported through `onRollbackError` and the
+ * original error is rethrown.
+ */
+async function runTransaction<T>(
+  client: PoolClient,
+  gucs: readonly GucStatement[],
+  appRole: boolean,
+  onRollbackError: (rollbackErr: unknown) => void,
+  fn: (client: PoolClient) => Promise<T>
+): Promise<T> {
+  try {
+    await client.query("BEGIN");
+    for (const [sql, value] of gucs) {
+      await client.query(sql, [value]);
+    }
+    if (appRole) await enterAppRole(client);
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch (rollbackErr) {
+      onRollbackError(rollbackErr);
+    }
+    throw err;
+  }
+}
+
+function logRollbackError(event: string): (rollbackErr: unknown) => void {
+  return (rollbackErr) => logError(event, rollbackErr);
+}
+
+function warnRollbackFailed(event: string, documentId: string): (rollbackErr: unknown) => void {
+  return (rollbackErr) =>
+    logWarn(event, rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr), {
+      documentId,
+    });
+}
+
 export async function withRlsTransaction<T>(
   permissionLevel: AccessLevel,
   fn: (client: PoolClient) => Promise<T>
 ): Promise<T> {
-  return withClient(async (client) => {
-    try {
-      await client.query("BEGIN");
-      // GUC first, then the role switch: the session variable is set while the
-      // connecting role is still in effect, so a future tightening of what the
-      // app role may configure cannot break tier propagation.
-      await client.query("SELECT set_config('app.user_permission_level', $1, true)", [
-        String(permissionLevel),
-      ]);
-      await enterAppRole(client);
-      const result = await fn(client);
-      await client.query("COMMIT");
-      return result;
-    } catch (err) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (rollbackErr) {
-        logError("postgres_rls_rollback_error", rollbackErr);
-      }
-      throw err;
-    }
-  });
+  return withClient((client) =>
+    runTransaction(
+      client,
+      [[SET_PERMISSION_LEVEL_SQL, String(permissionLevel)]],
+      true,
+      logRollbackError("postgres_rls_rollback_error"),
+      fn
+    )
+  );
 }
 
 /**
@@ -328,30 +362,21 @@ export async function withSenderTransaction<T>(
   senderId: string,
   fn: (client: PoolClient) => Promise<T>
 ): Promise<T> {
-  return withClient(async (client) => {
-    try {
-      await client.query("BEGIN");
-      await client.query("SELECT set_config('app.sender_id', $1, true)", [senderId]);
-      // chat_history is FORCE RLS with own-history policies, so this path was
-      // bypassed by exactly the same superuser problem: any sender could read
-      // any sender's history. It needs the role switch as much as the tier path.
-      await enterAppRole(client);
-      const result = await fn(client);
-      await client.query("COMMIT");
-      return result;
-    } catch (err) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (rollbackErr) {
-        logError("postgres_sender_rollback_error", rollbackErr);
-      }
-      throw err;
-    }
-  });
+  // chat_history is FORCE RLS with own-history policies, so this path was
+  // bypassed by exactly the same superuser problem: any sender could read
+  // any sender's history. It needs the role switch as much as the tier path.
+  return withClient((client) =>
+    runTransaction(
+      client,
+      [[SET_SENDER_ID_SQL, senderId]],
+      true,
+      logRollbackError("postgres_sender_rollback_error"),
+      fn
+    )
+  );
 }
 
-const USER_ID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Own-upload reads and the HTTP upload insert. Sets `app.user_id` so
@@ -363,29 +388,21 @@ export async function withUserTransaction<T>(
   permissionLevel: AccessLevel,
   fn: (client: PoolClient) => Promise<T>
 ): Promise<T> {
-  if (!USER_ID_RE.test(userId)) {
+  if (!UUID_PATTERN.test(userId)) {
     throw new Error("app.user_id is not a UUID.");
   }
-  return withClient(async (client) => {
-    try {
-      await client.query("BEGIN");
-      await client.query("SELECT set_config('app.user_id', $1, true)", [userId]);
-      await client.query("SELECT set_config('app.user_permission_level', $1, true)", [
-        String(permissionLevel),
-      ]);
-      await enterAppRole(client);
-      const result = await fn(client);
-      await client.query("COMMIT");
-      return result;
-    } catch (err) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (rollbackErr) {
-        logError("postgres_user_rollback_error", rollbackErr);
-      }
-      throw err;
-    }
-  });
+  return withClient((client) =>
+    runTransaction(
+      client,
+      [
+        [SET_USER_ID_SQL, userId],
+        [SET_PERMISSION_LEVEL_SQL, String(permissionLevel)],
+      ],
+      true,
+      logRollbackError("postgres_user_rollback_error"),
+      fn
+    )
+  );
 }
 
 /**
@@ -398,22 +415,9 @@ export async function withUserTransaction<T>(
 export async function withAppRoleTransaction<T>(
   fn: (client: PoolClient) => Promise<T>
 ): Promise<T> {
-  return withClient(async (client) => {
-    try {
-      await client.query("BEGIN");
-      await enterAppRole(client);
-      const result = await fn(client);
-      await client.query("COMMIT");
-      return result;
-    } catch (err) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (rollbackErr) {
-        logError("postgres_app_role_rollback_error", rollbackErr);
-      }
-      throw err;
-    }
-  });
+  return withClient((client) =>
+    runTransaction(client, [], true, logRollbackError("postgres_app_role_rollback_error"), fn)
+  );
 }
 
 export async function query<T extends QueryResultRow = QueryResultRow>(
@@ -425,13 +429,7 @@ export async function query<T extends QueryResultRow = QueryResultRow>(
     return await getPool().query<T>(text, params as never);
   } catch (err) {
     logError("postgres_query_error", err, { sqlPreview: text.slice(0, 120) });
-    if (isConnectionLostError(err)) {
-      logError(
-        "postgres_connection_lost",
-        new Error("Database connection lost. The pool will open a fresh connection on the next query."),
-        { originalEvent: "postgres_query_error" }
-      );
-    }
+    logIfConnectionLost(err, "postgres_query_error");
     throw err;
   }
 }
@@ -500,26 +498,25 @@ export async function closePool(): Promise<void> {
   const errors: unknown[] = [];
   runtimeRoleAsserted = null;
 
-  if (pool) {
-    const instance = pool;
-    pool = null;
+  async function end(instance: Pool, event: string): Promise<void> {
     try {
       await instance.end();
     } catch (err) {
-      logError("postgres_pool_close_error", err);
+      logError(event, err);
       errors.push(err);
     }
+  }
+
+  if (pool) {
+    const instance = pool;
+    pool = null;
+    await end(instance, "postgres_pool_close_error");
   }
 
   if (servicePool) {
     const instance = servicePool;
     servicePool = null;
-    try {
-      await instance.end();
-    } catch (err) {
-      logError("postgres_service_pool_close_error", err);
-      errors.push(err);
-    }
+    await end(instance, "postgres_service_pool_close_error");
   }
 
   if (errors.length > 0) {
@@ -663,6 +660,56 @@ const BULK_UPSERT_SQL = `
         embedding_dimensions = EXCLUDED.embedding_dimensions
   RETURNING id;
 `;
+
+/**
+ * BULK_UPSERT_SQL parameters, in its column order. Callers build these before
+ * BEGIN, so a dimension mismatch or a missing stamp fails before a connection is
+ * ever put into a transaction. A parent row carries no embedding, and children
+ * point at their parent's id (parents must precede children in `chunks`).
+ */
+function chunkUpsertParams(
+  chunks: DocumentChunkRecord[],
+  chunkIds: string[],
+  classificationLevel: AccessLevel,
+  embeddingIdentity: string
+): unknown[] {
+  const texts = chunks.map((c) => c.text);
+  const levels = chunks.map(() => classificationLevel);
+  const embeddings = chunks.map((c) => (c.embedding === null ? null : toVectorLiteral(c.embedding)));
+  const identityColumns = embeddingIdentityColumns(chunks, embeddingIdentity);
+  const metadata = chunks.map((c) => JSON.stringify(c.metadata));
+  const isParentFlags = chunks.map((c) => c.isParent === true);
+  const parentIds = resolveParentIds(chunks, chunkIds);
+  return [
+    chunkIds,
+    texts,
+    metadata,
+    levels,
+    embeddings,
+    isParentFlags,
+    parentIds,
+    identityColumns.models,
+    identityColumns.dimensions,
+  ];
+}
+
+/**
+ * Runs BULK_UPSERT_SQL and returns the written ids. A short count means UNNEST
+ * silently dropped rows (mismatched array lengths); throwing rolls the whole
+ * document back rather than leaving its corpus content partial.
+ */
+async function upsertChunks(
+  client: PoolClient,
+  params: unknown[],
+  expected: number,
+  verb: "insert" | "backfill"
+): Promise<string[]> {
+  const chunkRes = await client.query<{ id: string }>(BULK_UPSERT_SQL, params);
+  if (chunkRes.rows.length !== expected) {
+    throw new Error(`Chunk ${verb} wrote ${chunkRes.rows.length} rows, expected ${expected}.`);
+  }
+  return chunkRes.rows.map((row) => row.id);
+}
 
 /**
  * Parents carry a null embedding and therefore a null identity. A child vector
@@ -1089,17 +1136,6 @@ async function executeRetrieval(
   return resolved.slice(0, opts.limit);
 }
 
-/** Preserved name and behaviour for existing hybrid callers. */
-async function executeHybridRetrieval(
-  client: PoolClient,
-  queryText: string,
-  vectorLiteral: string,
-  embeddingIdentity: string,
-  opts: NormalizedQueryOptions
-): Promise<SimilarDocument[]> {
-  return executeRetrieval(client, queryText, vectorLiteral, embeddingIdentity, opts, "hybrid_rrf");
-}
-
 /**
  * RLS-scoped retrieval under an explicit strategy, for the evaluation arms.
  * Shares `executeRetrieval` with the production hybrid path.
@@ -1155,11 +1191,13 @@ export async function querySimilarDocuments(
   permissionLevel: AccessLevel,
   options?: number | QuerySimilarOptions
 ): Promise<SimilarDocument[]> {
-  const opts = normalizeQueryOptions(options);
-  const vectorLiteral = toVectorLiteral(queryEmbedding);
-  const identity = assertEmbeddingIdentity(embeddingIdentity);
-  return withRlsTransaction(permissionLevel, (client) =>
-    executeHybridRetrieval(client, queryText, vectorLiteral, identity, opts)
+  return querySimilarDocumentsByStrategy(
+    queryText,
+    queryEmbedding,
+    embeddingIdentity,
+    permissionLevel,
+    "hybrid_rrf",
+    options
   );
 }
 
@@ -1173,12 +1211,13 @@ export async function querySimilarDocumentsBypassRls(
   embeddingIdentity: string,
   options?: number | QuerySimilarOptions
 ): Promise<SimilarDocument[]> {
-  const opts = normalizeQueryOptions(options);
-  const vectorLiteral = toVectorLiteral(queryEmbedding);
-  const identity = assertEmbeddingIdentity(embeddingIdentity);
   // Same transaction as the strategy bypass: hybrid also runs the dense leg.
-  return withServiceRetrievalTransaction((client) =>
-    executeHybridRetrieval(client, queryText, vectorLiteral, identity, opts)
+  return querySimilarDocumentsByStrategyBypassRls(
+    queryText,
+    queryEmbedding,
+    embeddingIdentity,
+    "hybrid_rrf",
+    options
   );
 }
 
@@ -1341,106 +1380,65 @@ export async function insertDocumentWithChunks(
   }
 
   const chunkIds = input.chunks.map(() => randomUUID());
-  const texts = input.chunks.map((c) => c.text);
-  const levels = input.chunks.map(() => input.classificationLevel);
-  // Serialised before BEGIN so a dimension mismatch aborts before a connection
-  // is ever put into a transaction. A parent row carries no embedding.
-  const embeddings = input.chunks.map((c) =>
-    c.embedding === null ? null : toVectorLiteral(c.embedding)
+  const params = chunkUpsertParams(
+    input.chunks,
+    chunkIds,
+    input.classificationLevel,
+    input.embeddingIdentity
   );
-  const identityColumns = embeddingIdentityColumns(input.chunks, input.embeddingIdentity);
-  const metadata = input.chunks.map((c) => JSON.stringify(c.metadata));
-  const isParentFlags = input.chunks.map((c) => c.isParent === true);
 
-  const parentIds = resolveParentIds(input.chunks, chunkIds);
+  // GUC first, then the role switch (see runTransaction). Without the role
+  // switch this write runs as the connecting owner/superuser and every INSERT
+  // policy on ingested_documents and knowledge_base is skipped.
+  return withClient((client) =>
+    runTransaction(
+      client,
+      [[SET_PERMISSION_LEVEL_SQL, String(input.writePermissionLevel)]],
+      true,
+      warnRollbackFailed("document_ingestion_rollback_failed", input.documentId),
+      async (client) => {
+        const documentRes = await client.query<{ id: string }>(INSERT_INGESTED_DOCUMENT_SQL, [
+          input.documentId,
+          input.source,
+          input.filename,
+          input.mimeType,
+          input.sizeBytes,
+          input.sha256,
+          input.externalMediaId,
+          input.externalMessageId,
+          input.uploadedByUserId,
+          input.uploadedByPhone,
+          input.classificationLevel,
+          input.chunks.length,
+          JSON.stringify(input.documentMetadata ?? {}),
+        ]);
 
-  return withClient(async (client) => {
-    try {
-      await client.query("BEGIN");
-      await client.query("SELECT set_config('app.user_permission_level', $1, true)", [
-        String(input.writePermissionLevel),
-      ]);
-      // GUC first, then the role switch (see withRlsTransaction). Without it
-      // this write runs as the connecting owner/superuser and every INSERT
-      // policy on ingested_documents and knowledge_base is skipped.
-      await enterAppRole(client);
+        // DO NOTHING fired: this message was ingested by an earlier attempt. Writing
+        // the chunks again would duplicate the whole document in the corpus, so the
+        // transaction closes here and the caller reports success.
+        if (documentRes.rowCount === 0) {
+          const existing = await client.query<{ id: string }>(
+            "SELECT id FROM ingested_documents WHERE external_message_id = $1 LIMIT 1;",
+            [input.externalMessageId]
+          );
+          return {
+            documentId: existing.rows[0]?.id ?? input.documentId,
+            insertedChunkIds: [],
+            alreadyIngested: true,
+          };
+        }
 
-      const documentRes = await client.query<{ id: string }>(INSERT_INGESTED_DOCUMENT_SQL, [
-        input.documentId,
-        input.source,
-        input.filename,
-        input.mimeType,
-        input.sizeBytes,
-        input.sha256,
-        input.externalMediaId,
-        input.externalMessageId,
-        input.uploadedByUserId,
-        input.uploadedByPhone,
-        input.classificationLevel,
-        input.chunks.length,
-        JSON.stringify(input.documentMetadata ?? {}),
-      ]);
+        const insertedChunkIds = await upsertChunks(client, params, input.chunks.length, "insert");
 
-      // DO NOTHING fired: this message was ingested by an earlier attempt. Writing
-      // the chunks again would duplicate the whole document in the corpus, so the
-      // transaction closes here and the caller reports success.
-      if (documentRes.rowCount === 0) {
-        const existing = await client.query<{ id: string }>(
-          "SELECT id FROM ingested_documents WHERE external_message_id = $1 LIMIT 1;",
-          [input.externalMessageId]
-        );
-        await client.query("COMMIT");
         return {
-          documentId: existing.rows[0]?.id ?? input.documentId,
-          insertedChunkIds: [],
-          alreadyIngested: true,
+          documentId: input.documentId,
+          insertedChunkIds,
+          alreadyIngested: false,
         };
       }
-
-      const chunkRes = await client.query<{ id: string }>(BULK_UPSERT_SQL, [
-        chunkIds,
-        texts,
-        metadata,
-        levels,
-        embeddings,
-        isParentFlags,
-        parentIds,
-        identityColumns.models,
-        identityColumns.dimensions,
-      ]);
-
-      // A short count means UNNEST silently dropped rows (mismatched array
-      // lengths). Throwing rolls back the document row too, rather than
-      // registering a document whose corpus content is partial.
-      if (chunkRes.rows.length !== input.chunks.length) {
-        throw new Error(
-          `Chunk insert wrote ${chunkRes.rows.length} rows, expected ${input.chunks.length}.`
-        );
-      }
-
-      await client.query("COMMIT");
-
-      return {
-        documentId: input.documentId,
-        insertedChunkIds: chunkRes.rows.map((row) => row.id),
-        alreadyIngested: false,
-      };
-    } catch (err) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (rollbackErr) {
-        logWarn(
-          "document_ingestion_rollback_failed",
-          rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
-          { documentId: input.documentId }
-        );
-      }
-      throw err;
-    }
-  });
+    )
+  );
 }
-
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Deletes a document's chunks and its registry row on one client.
@@ -1679,102 +1677,70 @@ export async function backfillDocumentChunks(
   const chunkIds = input.chunks.map((c) =>
     deterministicChunkId(input.documentId, c.chunkIndex, c.isParent === true)
   );
-  const texts = input.chunks.map((c) => c.text);
-  const levels = input.chunks.map(() => input.classificationLevel);
-  // Serialised before BEGIN so a dimension mismatch fails before a connection is
-  // ever put into a transaction.
-  const embeddings = input.chunks.map((c) =>
-    c.embedding === null ? null : toVectorLiteral(c.embedding)
+  // The same parent/child hierarchy first ingestion writes, with deterministic
+  // ids. A flat caller (no isParent / parentIndex) still yields flat rows, so
+  // the contract is a superset.
+  const params = chunkUpsertParams(
+    input.chunks,
+    chunkIds,
+    input.classificationLevel,
+    input.embeddingIdentity
   );
-  const identityColumns = embeddingIdentityColumns(input.chunks, input.embeddingIdentity);
-  const metadata = input.chunks.map((c) => JSON.stringify(c.metadata));
-  // The same parent/child hierarchy first ingestion writes: parents carry no
-  // embedding, children point at their parent's (deterministic) id, and parents
-  // must precede children in `input.chunks`. A flat caller (no isParent /
-  // parentIndex) still yields flat rows, so the contract is a superset.
-  const isParentFlags = input.chunks.map((c) => c.isParent === true);
-  const parentIds = resolveParentIds(input.chunks, chunkIds);
   const searchableCount = input.chunks.filter((c) => c.isParent !== true).length;
 
-  return withClient(async (client) => {
-    try {
-      await client.query("BEGIN");
-      // Admin level for the same reason as findDocumentsMissingChunks: without it
-      // the emptiness re-check below cannot see a single existing chunk.
-      await client.query("SELECT set_config('app.user_permission_level', $1, true)", [
-        String(MAX_PRIVILEGE_LEVEL),
-      ]);
-      // Admin tier, but still under the unprivileged role: the policies must
-      // evaluate even for the reconciler, or the admin level means nothing.
-      await enterAppRole(client);
-
-      const locked = await client.query<{ id: string }>(
-        "SELECT id FROM ingested_documents WHERE id = $1 FOR UPDATE;",
-        [input.documentId]
-      );
-      if (locked.rowCount === 0) {
-        throw new Error(
-          `ingested_documents row ${input.documentId} no longer exists; refusing to write orphaned chunks.`
+  // Admin level for the same reason as findDocumentsMissingChunks: without it
+  // the emptiness re-check below cannot see a single existing chunk. Admin
+  // tier, but still under the unprivileged role: the policies must evaluate
+  // even for the reconciler, or the admin level means nothing.
+  return withClient((client) =>
+    runTransaction(
+      client,
+      [[SET_PERMISSION_LEVEL_SQL, String(MAX_PRIVILEGE_LEVEL)]],
+      true,
+      warnRollbackFailed("document_backfill_rollback_failed", input.documentId),
+      async (client) => {
+        const locked = await client.query<{ id: string }>(
+          "SELECT id FROM ingested_documents WHERE id = $1 FOR UPDATE;",
+          [input.documentId]
         );
-      }
+        if (locked.rowCount === 0) {
+          throw new Error(
+            `ingested_documents row ${input.documentId} no longer exists; refusing to write orphaned chunks.`
+          );
+        }
 
-      const existing = await client.query<{ chunks: string }>(
-        `SELECT count(*) AS chunks FROM knowledge_base WHERE metadata->>'document_id' = $1;`,
-        [input.documentId]
-      );
-      if (Number(existing.rows[0]?.chunks ?? 0) > 0) {
-        await client.query("COMMIT");
-        return { insertedChunkIds: [], alreadyPresent: true };
-      }
-
-      const chunkRes = await client.query<{ id: string }>(BULK_UPSERT_SQL, [
-        chunkIds,
-        texts,
-        metadata,
-        levels,
-        embeddings,
-        isParentFlags,
-        parentIds,
-        identityColumns.models,
-        identityColumns.dimensions,
-      ]);
-
-      // A short count means UNNEST dropped rows (mismatched array lengths).
-      // Throwing rolls the whole document back rather than leaving it partially
-      // embedded, which would then look reconciled to the next run.
-      if (chunkRes.rows.length !== input.chunks.length) {
-        throw new Error(
-          `Chunk backfill wrote ${chunkRes.rows.length} rows, expected ${input.chunks.length}.`
+        const existing = await client.query<{ chunks: string }>(
+          `SELECT count(*) AS chunks FROM knowledge_base WHERE metadata->>'document_id' = $1;`,
+          [input.documentId]
         );
-      }
+        if (Number(existing.rows[0]?.chunks ?? 0) > 0) {
+          return { insertedChunkIds: [], alreadyPresent: true };
+        }
 
-      await client.query(
-        `UPDATE ingested_documents
+        // A partial write would look reconciled to the next run; upsertChunks
+        // throws on a short count so the whole document rolls back.
+        const insertedChunkIds = await upsertChunks(
+          client,
+          params,
+          input.chunks.length,
+          "backfill"
+        );
+
+        await client.query(
+          `UPDATE ingested_documents
             SET chunk_count = $2,
                 status = 'ingested',
                 metadata = coalesce(metadata, '{}'::jsonb)
                            || jsonb_build_object('reconciled_at', to_jsonb(now()))
                            - 'reconcile_error'
           WHERE id = $1;`,
-        [input.documentId, searchableCount]
-      );
-
-      await client.query("COMMIT");
-
-      return { insertedChunkIds: chunkRes.rows.map((row) => row.id), alreadyPresent: false };
-    } catch (err) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (rollbackErr) {
-        logWarn(
-          "document_backfill_rollback_failed",
-          rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
-          { documentId: input.documentId }
+          [input.documentId, searchableCount]
         );
+
+        return { insertedChunkIds, alreadyPresent: false };
       }
-      throw err;
-    }
-  });
+    )
+  );
 }
 
 /**
@@ -1906,26 +1872,25 @@ export async function replaceStaleChunkEmbeddings(input: {
   const ids = input.chunks.map((chunk) => chunk.id);
   const embeddings = input.chunks.map((chunk) => toVectorLiteral(chunk.embedding));
 
-  return withClient(async (client) => {
-    try {
-      await client.query("BEGIN");
-      await client.query("SELECT set_config('app.user_permission_level', $1, true)", [
-        String(MAX_PRIVILEGE_LEVEL),
-      ]);
-      await enterAppRole(client);
-
-      const locked = await client.query<{ id: string }>(
-        "SELECT id FROM ingested_documents WHERE id = $1::uuid FOR UPDATE;",
-        [input.documentId]
-      );
-      if (locked.rowCount === 0) {
-        throw new Error(
-          `ingested_documents row ${input.documentId} no longer exists; refusing to re-embed orphaned chunks.`
+  return withClient((client) =>
+    runTransaction(
+      client,
+      [[SET_PERMISSION_LEVEL_SQL, String(MAX_PRIVILEGE_LEVEL)]],
+      true,
+      warnRollbackFailed("document_reembed_rollback_failed", input.documentId),
+      async (client) => {
+        const locked = await client.query<{ id: string }>(
+          "SELECT id FROM ingested_documents WHERE id = $1::uuid FOR UPDATE;",
+          [input.documentId]
         );
-      }
+        if (locked.rowCount === 0) {
+          throw new Error(
+            `ingested_documents row ${input.documentId} no longer exists; refusing to re-embed orphaned chunks.`
+          );
+        }
 
-      const updated = await client.query(
-        `UPDATE knowledge_base AS kb
+        const updated = await client.query(
+          `UPDATE knowledge_base AS kb
             SET embedding = u.embedding::vector,
                 embedding_model = $3,
                 embedding_dimensions = ${EMBEDDING_DIMENSION}
@@ -1938,29 +1903,18 @@ export async function replaceStaleChunkEmbeddings(input: {
               kb.embedding_model IS DISTINCT FROM $3
               OR kb.embedding_dimensions IS DISTINCT FROM ${EMBEDDING_DIMENSION}
             )`,
-        [ids, embeddings, identity, input.documentId]
-      );
-
-      if ((updated.rowCount ?? 0) !== input.chunks.length) {
-        throw new Error(
-          `Re-embed updated ${updated.rowCount ?? 0} chunks, expected ${input.chunks.length}. ` +
-            "The document was left unchanged."
+          [ids, embeddings, identity, input.documentId]
         );
-      }
 
-      await client.query("COMMIT");
-      return updated.rowCount ?? 0;
-    } catch (err) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (rollbackErr) {
-        logWarn(
-          "document_reembed_rollback_failed",
-          rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
-          { documentId: input.documentId }
-        );
+        if ((updated.rowCount ?? 0) !== input.chunks.length) {
+          throw new Error(
+            `Re-embed updated ${updated.rowCount ?? 0} chunks, expected ${input.chunks.length}. ` +
+              "The document was left unchanged."
+          );
+        }
+
+        return updated.rowCount ?? 0;
       }
-      throw err;
-    }
-  });
+    )
+  );
 }
