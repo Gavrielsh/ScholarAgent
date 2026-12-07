@@ -252,9 +252,7 @@ function isPermissionLevel(value: number): value is PermissionLevel {
 
 function tokenize(raw: string): string[] {
   return stripBidiControls(raw)
-    .trim()
     .split(/[\s,]+/)
-    .map(stripBidiControls)
     .filter((token) => token.length > 0);
 }
 
@@ -363,7 +361,7 @@ export function parseAddUserInput(raw: string): ParseAddUserResult {
   let level: PermissionLevel | null = null;
   for (let i = tokens.length - 1; i >= 0; i--) {
     if (i === phoneIndex) continue;
-    const match = LEVEL_TOKEN.exec(stripBidiControls(tokens[i]));
+    const match = LEVEL_TOKEN.exec(tokens[i]);
     if (!match) continue;
     const parsed = Number.parseInt(match[1], 10);
     if (!isPermissionLevel(parsed)) continue;
