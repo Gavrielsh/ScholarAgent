@@ -2,7 +2,7 @@ import {
   CHIT_CHAT_INVARIANT_HE,
   INSUFFICIENT_CONTEXT_REPLY_HE,
   OUT_OF_DOMAIN_REPLY_HE,
-} from "@/lib/domain/chat/rag";
+} from "@/lib/domain/chat/prompt";
 import {
   checkGroundedness,
   judgeCounts,

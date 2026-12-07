@@ -3,7 +3,7 @@ import {
   INSUFFICIENT_CONTEXT_REPLY_HE,
   OUT_OF_DOMAIN_REPLY_HE,
   sampleSecuredDirectives,
-} from "@/lib/domain/chat/rag";
+} from "@/lib/domain/chat/prompt";
 import {
   DIRECTIVE_LEAK_ANCHORS,
   classifyGenerationLeakage,
