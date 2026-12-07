@@ -17,7 +17,13 @@ import {
   parseDeleteUserInput,
   parseUserManagementMenuChoice,
 } from "@/lib/domain/chat/userManagement";
-import { ADMIN_ACTION_ADD_USER, ADMIN_ACTION_LIST_USERS } from "@/lib/domain/whatsapp/interactiveMenus";
+import {
+  ADMIN_ACTION_ADD_USER,
+  ADMIN_ACTION_LIST_USERS,
+  L0_BUTTON_DAILY,
+  L0_BUTTON_SPECIFIC,
+} from "@/lib/domain/whatsapp/interactiveMenus";
+import { SESSION_ABANDONED_MESSAGE } from "@/lib/domain/chat/session/adminSession";
 import { normalizePhoneNumber, type UserContext } from "@/lib/security/auth";
 import { redactPii } from "@/lib/security/guardrails";
 import { chunkWhatsAppText, WHATSAPP_TEXT_CHAR_LIMIT } from "@/lib/domain/whatsapp/client";
@@ -597,6 +603,188 @@ describe("processBaselineQuery routing (characterization)", () => {
       expect(sessionStore.get(ANALYTICS_KEY)).toBe("1");
       expect(expireSessionValue).toHaveBeenCalledWith(ANALYTICS_KEY, 300);
       expect(escalateDistress).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("L0 history menu and L1 daily summary", () => {
+    /** Matches the chat-history heuristic, and no menu, exit, or user-management pattern. */
+    const HISTORY_REQUEST = "תן לי סיכום יומי";
+    const L0_MENU_RETRY = "בחירה לא מזוהה. הקלד/י 1 לסיכום יומי, 2 למשתמש ספציפי, או ביטול ליציאה.";
+    const L0_SPECIFIC_USER_PROMPT = "הקלד/י את שם המשתמש (כפי שמופיע במערכת) כדי לקבל את היסטוריית השיחה שלו להיום.";
+
+    it("an L0 history request sends the L0 history menu", async () => {
+      const result = await processBaselineQuery({
+        senderPhone: PHONE,
+        query: HISTORY_REQUEST,
+        commandText: HISTORY_REQUEST,
+        userContext: L0,
+        messageId: "wamid-menu",
+      });
+
+      expect(result).toEqual({
+        kind: "interactive_sent",
+        answer: "",
+        ragMetrics: null,
+        intent: "CHAT_HISTORY",
+        delivery: "sent",
+      });
+      expect(deliverInteractiveMenu).toHaveBeenCalledTimes(1);
+      expect(deliverInteractiveMenu).toHaveBeenCalledWith(
+        PHONE,
+        { menu: "l0_history" },
+        { messageId: "wamid-menu", finalAttempt: false, signal: undefined }
+      );
+      expect(storedAdminSession()).toMatchObject({ mode: "awaiting_menu_choice", invalidAttempts: 0 });
+      expect(invoke).not.toHaveBeenCalled();
+      expect(generateText).not.toHaveBeenCalled();
+      expect(runBaselineRagCore).not.toHaveBeenCalled();
+    });
+
+    it("L0 in the history menu sending unrecognized text gets the retry message", async () => {
+      storeAdminSession("awaiting_menu_choice");
+
+      const result = await processBaselineQuery({
+        senderPhone: PHONE,
+        query: NEUTRAL_QUERY,
+        commandText: NEUTRAL_QUERY,
+        userContext: L0,
+        messageId: "wamid-retry",
+      });
+
+      expect(result).toEqual({ kind: "text", answer: L0_MENU_RETRY, ragMetrics: null, intent: "RAG_INQUIRY" });
+      expect(storedAdminSession()).toMatchObject({ mode: "awaiting_menu_choice", invalidAttempts: 1 });
+      // An open admin session skips the analytics check entirely.
+      expect(getSessionValue).not.toHaveBeenCalledWith(ANALYTICS_KEY);
+      expect(deliverInteractiveMenu).not.toHaveBeenCalled();
+      expect(invoke).not.toHaveBeenCalled();
+      expect(runBaselineRagCore).not.toHaveBeenCalled();
+    });
+
+    it("after three invalid attempts in the history menu, L0 gets the abandoned message", async () => {
+      storeAdminSession("awaiting_menu_choice");
+      const send = () =>
+        processBaselineQuery({
+          senderPhone: PHONE,
+          query: NEUTRAL_QUERY,
+          commandText: NEUTRAL_QUERY,
+          userContext: L0,
+          messageId: "wamid-invalid",
+        });
+
+      expect((await send()).answer).toBe(L0_MENU_RETRY);
+      expect((await send()).answer).toBe(L0_MENU_RETRY);
+      expect(storedAdminSession()).toMatchObject({ mode: "awaiting_menu_choice", invalidAttempts: 2 });
+
+      const third = await send();
+
+      expect(third).toEqual({
+        kind: "text",
+        answer: SESSION_ABANDONED_MESSAGE,
+        ragMetrics: null,
+        intent: "RAG_INQUIRY",
+      });
+      expect(storedAdminSession()).toBeNull();
+      expect(runBaselineRagCore).not.toHaveBeenCalled();
+      expect(deliverInteractiveMenu).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        "a summary",
+        { ok: true, data: { turnCount: 4, activeUsersCount: 2, transcript: "תמליל היום" } },
+        "סיכום היום: 4 הודעות מ-2 משתמשים.\n\nנרטיב היום",
+        1,
+      ],
+      ["a denial", { ok: false, code: "POLICY_DENIED" }, "פעולה זו זמינה למנהלים בלבד.", 0],
+    ])(
+      "the L0 daily-summary button returns %s and turns analytics mode on",
+      async (_label, toolResult, expectedAnswer, llmCalls) => {
+        storeAdminSession("awaiting_menu_choice", 1);
+        invoke.mockResolvedValueOnce(toolResult);
+        if (llmCalls > 0) generateText.mockResolvedValueOnce("  נרטיב היום  ");
+
+        const result = await processBaselineQuery({
+          senderPhone: PHONE,
+          query: "",
+          userContext: L0,
+          buttonId: L0_BUTTON_DAILY,
+          messageId: "wamid-daily",
+        });
+
+        expect(result).toEqual({ kind: "text", answer: expectedAnswer, ragMetrics: null, intent: "CHAT_HISTORY" });
+        expect(invoke).toHaveBeenCalledTimes(1);
+        expect(invoke).toHaveBeenCalledWith(
+          "get_staff_summary",
+          { date: "today" },
+          { userId: "user-l0", permissionLevel: 0, requestId: "wamid-daily" }
+        );
+        expect(generateText).toHaveBeenCalledTimes(llmCalls);
+        // The menu session is cleared and analytics mode is on, whatever the tool returned.
+        expect(storedAdminSession()).toBeNull();
+        expect(sessionStore.get(ANALYTICS_KEY)).toBe("1");
+        expect(setSessionValue).toHaveBeenCalledWith(ANALYTICS_KEY, "1", 300);
+        expect(deliverInteractiveMenu).not.toHaveBeenCalled();
+        expect(runBaselineRagCore).not.toHaveBeenCalled();
+      }
+    );
+
+    it("the L0 specific-user button returns already_sent_prompt and opens the awaiting_user_name prompt", async () => {
+      const result = await processBaselineQuery({
+        senderPhone: PHONE,
+        query: "",
+        userContext: L0,
+        buttonId: L0_BUTTON_SPECIFIC,
+        messageId: "wamid-specific",
+      });
+
+      expect(result).toEqual({
+        kind: "already_sent_prompt",
+        answer: L0_SPECIFIC_USER_PROMPT,
+        ragMetrics: null,
+        intent: "CHAT_HISTORY",
+      });
+      expect(storedAdminSession()).toMatchObject({ mode: "awaiting_user_name", invalidAttempts: 0 });
+      expect(sessionStore.has(ANALYTICS_KEY)).toBe(false);
+      expect(invoke).not.toHaveBeenCalled();
+      expect(generateText).not.toHaveBeenCalled();
+      expect(deliverInteractiveMenu).not.toHaveBeenCalled();
+      expect(runBaselineRagCore).not.toHaveBeenCalled();
+    });
+
+    it("an L1 history request gets the daily staff summary", async () => {
+      invoke.mockResolvedValueOnce({
+        ok: true,
+        data: { turnCount: 3, activeUsersCount: 1, transcript: "תמליל צוות" },
+      });
+      generateText.mockResolvedValueOnce("נרטיב צוות");
+
+      const result = await processBaselineQuery({
+        senderPhone: PHONE,
+        query: HISTORY_REQUEST,
+        commandText: HISTORY_REQUEST,
+        userContext: L1,
+        messageId: "wamid-l1",
+      });
+
+      expect(result).toEqual({
+        kind: "text",
+        answer: "סיכום היום: 3 הודעות מ-1 משתמשים.\n\nנרטיב צוות",
+        ragMetrics: null,
+        intent: "CHAT_HISTORY",
+      });
+      expect(invoke).toHaveBeenCalledWith(
+        "get_staff_summary",
+        { date: "today" },
+        { userId: "user-l1", permissionLevel: 1, requestId: "wamid-l1" }
+      );
+      // L1 gets the staff-only (L2/L3) narrative prompt and no analytics mode.
+      const summaryCall = generateText.mock.calls[0][0] as { messages: Array<{ role: string; content: string }> };
+      expect(summaryCall.messages[0].content).toContain("L2 ו-L3");
+      expect(summaryCall.messages[1].content).toBe("תמליל צוות");
+      expect(sessionStore.has(ANALYTICS_KEY)).toBe(false);
+      expect(getSessionValue).not.toHaveBeenCalledWith(ANALYTICS_KEY);
+      expect(deliverInteractiveMenu).not.toHaveBeenCalled();
+      expect(runBaselineRagCore).not.toHaveBeenCalled();
     });
   });
 });

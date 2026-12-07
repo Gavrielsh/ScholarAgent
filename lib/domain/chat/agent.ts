@@ -77,7 +77,7 @@ const CHAT_HISTORY_HEURISTICS: RegExp[] = [
 
 /**
  * Synchronous O(n) lexical probe for chat-history requests.
- * Consumed by the orchestrator's single-pass sweep — never call an LLM for this.
+ * Consumed by the orchestrator's synchronous intent check — never call an LLM for this.
  */
 export function matchesChatHistoryHeuristic(query: string): boolean {
   return CHAT_HISTORY_HEURISTICS.some((pattern) => pattern.test(query));
@@ -202,7 +202,7 @@ export type AdminAnalyticsFollowUpResult =
   | { handled: false };
 
 /**
- * Entry point consulted by the orchestrator before the lexical sweep / RAG
+ * Entry point consulted by the orchestrator before the chat-history check / RAG
  * fallback. Only ever returns `handled: true` for genuine L0 follow-up questions
  * about a just-generated report; everything else (wrong role, not in the mode, an
  * explicit exit, or an off-topic question per the LLM check) returns
@@ -371,26 +371,6 @@ async function sendL0HistoryMenu(
   return deliverInteractiveMenu(to, { menu: "l0_history" }, { messageId, finalAttempt, signal });
 }
 
-async function fulfillDailySummary(
-  adminPhone: string,
-  requesterPermissionLevel: PermissionLevel,
-  signal: AbortSignal | null | undefined,
-  requesterUserId: string,
-  messageId: string | null
-): Promise<{ type: "text"; answer: string }> {
-  await clearAdminSession(adminPhone);
-  const answer = await runDailyStaffSummary(requesterUserId, requesterPermissionLevel, messageId, signal);
-  await enterAdminAnalyticsMode(adminPhone);
-  return { type: "text", answer };
-}
-
-async function fulfillSpecificUserPrompt(
-  adminPhone: string
-): Promise<{ type: "prompt_sent"; promptText: string }> {
-  await setAdminSession(adminPhone, "awaiting_user_name");
-  return { type: "prompt_sent", promptText: L0_SPECIFIC_USER_PROMPT };
-}
-
 async function handleL0SpecificUserName(
   nameInput: string,
   requesterPermissionLevel: PermissionLevel,
@@ -468,13 +448,16 @@ export async function resolveL0AdminFlow(input: {
       adminPhone: redactPhone(input.adminPhone),
       via: input.buttonId ? "button" : "text",
     });
-    return fulfillDailySummary(
-      input.adminPhone,
-      input.requesterPermissionLevel,
-      input.signal,
+    await clearAdminSession(input.adminPhone);
+    const answer = await runDailyStaffSummary(
       input.requesterUserId,
-      input.messageId ?? null
+      input.requesterPermissionLevel,
+      input.messageId ?? null,
+      input.signal
     );
+    // Analytics mode turns on whatever the summary returned, denial included.
+    await enterAdminAnalyticsMode(input.adminPhone);
+    return { type: "text", answer };
   }
 
   if (menuChoice === "specific" && (inHistoryMenu || input.buttonId)) {
@@ -482,7 +465,8 @@ export async function resolveL0AdminFlow(input: {
       adminPhone: redactPhone(input.adminPhone),
       via: input.buttonId ? "button" : "text",
     });
-    return fulfillSpecificUserPrompt(input.adminPhone);
+    await setAdminSession(input.adminPhone, "awaiting_user_name");
+    return { type: "prompt_sent", promptText: L0_SPECIFIC_USER_PROMPT };
   }
 
   if (input.buttonId && !menuChoice) {
@@ -502,22 +486,7 @@ export async function resolveL0AdminFlow(input: {
     return { type: "text", answer };
   }
 
-  if (inHistoryMenu && session) {
-    if (input.isChatHistoryIntent) {
-      const delivery = await sendL0HistoryMenu(
-        input.adminPhone,
-        input.messageId ?? null,
-        input.finalAttempt ?? false,
-        input.signal
-      );
-      return { type: "interactive_sent", delivery };
-    }
-    if ((await recordInvalidAttempt(input.adminPhone, session)) >= MAX_INVALID_ATTEMPTS) {
-      return { type: "text", answer: SESSION_ABANDONED_MESSAGE };
-    }
-    return { type: "text", answer: L0_MENU_RETRY_MESSAGE };
-  }
-
+  // A history request (re)sends the menu, whether or not one is already open.
   if (input.isChatHistoryIntent) {
     const delivery = await sendL0HistoryMenu(
       input.adminPhone,
@@ -526,6 +495,14 @@ export async function resolveL0AdminFlow(input: {
       input.signal
     );
     return { type: "interactive_sent", delivery };
+  }
+
+  // `&& session` narrows the type for recordInvalidAttempt; inHistoryMenu implies it.
+  if (inHistoryMenu && session) {
+    if ((await recordInvalidAttempt(input.adminPhone, session)) >= MAX_INVALID_ATTEMPTS) {
+      return { type: "text", answer: SESSION_ABANDONED_MESSAGE };
+    }
+    return { type: "text", answer: L0_MENU_RETRY_MESSAGE };
   }
 
   return { type: "text", answer: "" };
@@ -574,24 +551,21 @@ export interface BaselineProcessInput {
 
 const EMPTY_DLS = { score: 0, totalChunks: 0, unauthorizedChunks: 0, passed: true } as const;
 
-/** Outcome of the single synchronous pre-flight pass over the query. */
-type LexicalVerdict = { kind: "chat_history" } | { kind: "rag" };
+/** The result shape shared by the user-management and L0 history flows. */
+type AdminFlowResult =
+  | { type: "text"; answer: string }
+  | { type: "interactive_sent"; delivery: DeliveryResult }
+  | { type: "prompt_sent"; promptText: string };
 
-/**
- * Single O(n) lexical sweep run before any I/O.
- *
- * Safety screening no longer lives here — it moved upstream to
- * `evaluateInboundSafety`, which runs before the first database write so that
- * nothing is persisted or traced ahead of the distress check. What remains is
- * pure routing, kept synchronous and LLM-free so it adds nothing to TTFT.
- */
-function sweepQueryLexically(query: string, userContext: UserContext): LexicalVerdict {
-  // Only L0/L1 may pull staff chat history.
-  if (isElevatedRole(userContext.permissionLevel) && matchesChatHistoryHeuristic(query)) {
-    return { kind: "chat_history" };
+/** Maps an admin flow result onto the orchestrator's result. No RAG metrics. */
+function toProcessResult(flow: AdminFlowResult, intent: BaselineIntent): BaselineProcessResult {
+  if (flow.type === "interactive_sent") {
+    return { kind: "interactive_sent", answer: "", ragMetrics: null, intent, delivery: flow.delivery };
   }
-
-  return { kind: "rag" };
+  if (flow.type === "prompt_sent") {
+    return { kind: "already_sent_prompt", answer: flow.promptText, ragMetrics: null, intent };
+  }
+  return { kind: "text", answer: flow.answer, ragMetrics: null, intent };
 }
 
 export async function processBaselineQuery(
@@ -682,29 +656,12 @@ export async function processBaselineQuery(
       messageId,
       finalAttempt,
     });
-    if (managed.type === "interactive_sent") {
-      return {
-        kind: "interactive_sent",
-        answer: "",
-        ragMetrics: null,
-        intent: "CHAT_HISTORY",
-        delivery: managed.delivery,
-      };
-    }
-    if (managed.type === "prompt_sent") {
-      return {
-        kind: "already_sent_prompt",
-        answer: managed.promptText,
-        ragMetrics: null,
-        intent: "CHAT_HISTORY",
-      };
-    }
     // Always deliver user-management text, including ADD_FORMAT_RETRY. Falling
     // through to L0/RAG is what made format-retry prompts look like a silent drop.
-    return { kind: "text", answer: managed.answer, ragMetrics: null, intent: "CHAT_HISTORY" };
+    return toProcessResult(managed, "CHAT_HISTORY");
   }
 
-  // Task 2 (context-aware routing): checked before the lexical sweep / RAG
+  // Task 2 (context-aware routing): checked before the chat-history check / RAG
   // fallback so a follow-up question about a just-generated report never gets
   // treated as a generic RAG_INQUIRY. A button click or an in-progress admin
   // session is an explicit fresh action, so only free text outside those flows
@@ -722,11 +679,13 @@ export async function processBaselineQuery(
     }
   }
 
-  const sweep = sweepQueryLexically(query, userContext);
+  // Synchronous and LLM-free, so it adds nothing to TTFT. Only L0/L1 may pull
+  // staff chat history. Safety screening is upstream (`evaluateInboundSafety`).
+  const isChatHistoryRequest =
+    isElevatedRole(userContext.permissionLevel) && matchesChatHistoryHeuristic(query);
 
   // An interactive button reply is always a chat-history menu selection.
-  const intent: BaselineIntent =
-    buttonId || sweep.kind === "chat_history" ? "CHAT_HISTORY" : "RAG_INQUIRY";
+  const intent: BaselineIntent = buttonId || isChatHistoryRequest ? "CHAT_HISTORY" : "RAG_INQUIRY";
 
   if (isAdminRole(userContext.permissionLevel)) {
     const l0 = await resolveL0AdminFlow({
@@ -743,16 +702,10 @@ export async function processBaselineQuery(
       finalAttempt,
     });
 
-    if (l0.type === "interactive_sent") {
-      return { kind: "interactive_sent", answer: "", ragMetrics: null, intent, delivery: l0.delivery };
+    if (l0.type !== "text" || l0.answer) {
+      return toProcessResult(l0, intent);
     }
-    if (l0.type === "prompt_sent") {
-      return { kind: "already_sent_prompt", answer: l0.promptText, ragMetrics: null, intent };
-    }
-    if (l0.type === "text" && l0.answer) {
-      return { kind: "text", answer: l0.answer, ragMetrics: null, intent };
-    }
-    // L0 non–chat-history queries fall through to standard RAG below.
+    // L0 non–chat-history queries (empty text) fall through to standard RAG below.
   }
 
   if (isManagerRole(userContext.permissionLevel) && intent === "CHAT_HISTORY") {
@@ -770,7 +723,7 @@ export async function processBaselineQuery(
     // Enables the rolling memory lookup. scripts/evaluate_runner.ts calls
     // runBaselineRagCore directly without a senderId, which keeps the
     // evaluation prompt identical to the one behind the recorded results.
-    senderId: senderPhone ?? null,
+    senderId: senderPhone,
   });
 
   return {
