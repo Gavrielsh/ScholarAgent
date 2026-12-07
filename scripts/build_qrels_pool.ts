@@ -28,7 +28,7 @@ import dotenv from "dotenv";
 
 import { assertCorpusEmbeddingIdentity } from "@/lib/core/db";
 import { currentEmbeddingIdentity } from "@/lib/domain/ingestion/embeddings";
-import { activeArmIds, embedQueryOnce, poolCandidates } from "@/lib/domain/ingestion/retrievalArms";
+import { activeArmIds, embedQueryOnce, poolCandidates } from "@/lib/domain/retrieval/retrievalArms";
 import { chunkSourcePath } from "./data/golden_dataset";
 import { parseDatasetArgs } from "./data/evalArgs";
 import { loadEvalRun } from "./data/loadEvalRun";

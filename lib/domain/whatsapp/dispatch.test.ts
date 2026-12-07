@@ -4,6 +4,7 @@ import { deliverOutbound } from "@/lib/domain/whatsapp/outbox";
 import { dispatchOutbound, sendStoredChunk, whatsAppOutboxEnabled } from "@/lib/domain/whatsapp/dispatch";
 
 jest.mock("@/lib/core/db", () => ({
+  postgresCode: jest.requireActual("@/lib/core/db").postgresCode,
   withSenderTransaction: jest.fn(),
 }));
 

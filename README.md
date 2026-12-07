@@ -240,7 +240,7 @@ parent *inside the same RLS transaction*, so widening never exposes more than
 the caller may see. Every ingestion path — HTTP upload, WhatsApp document, and
 `npm run reconcile` — builds its rows through the same helpers
 (`planParentChildChunks`, `buildParentChildRecords` in
-`lib/domain/ingestion/pipeline.ts`), so a reconciled document is indistinguishable
+`lib/domain/ingestion/chunking.ts`), so a reconciled document is indistinguishable
 from a freshly ingested one.
 
 **Per-query cost.** Each provider adapter reports the token usage the API
@@ -426,7 +426,7 @@ already has 001–005, are written up in [`docs/applying_006.md`](docs/applying_
 **4 — Verify.** No database, Redis or network needed:
 
 ```sh
-npm test            # 601 tests, 50 suites (no database)
+npm test            # 686 tests, 45 suites (no database)
 npm run test:rls    # live Postgres multi-table RLS matrix, including whatsapp_inbox
 npm run test:inbox  # live inbox failure windows (needs Postgres and compose Redis)
 npm run test:outbox # live outbox resume, apology, and sweeper (needs migrated Postgres)
@@ -500,7 +500,7 @@ Presenting this live? See **[`docs/demo_runbook.md`](docs/demo_runbook.md)**.
 | `app/api/` | Webhook, upload and deletion endpoints. The webhook verifies, inserts one inbox row, enqueues, ACKs |
 | `lib/core/` | `db.ts` (RLS transactions, hybrid retrieval, RRF), queue, redis, telemetry, IR metrics |
 | `lib/security/` | `auth.ts` (four-tier RBAC), `crypto.ts` (HMAC), `guardrails.ts` (PII, distress handoff) |
-| `lib/domain/` | `chat/` (agent, RAG, LLM adapters, re-rank), `ingestion/`, `whatsapp/`, `admin/` |
+| `lib/domain/` | `agent/`, `chat/` (agent, RAG, LLM adapters, re-rank), `ingestion/`, `retrieval/`, `whatsapp/` |
 | `migrations/` | `001` baseline schema, `scholaragent_app` role, grants and RLS · `002` knowledge gaps · `004` parent/child chunks · `005` user memories |
 | `scripts/` | Ingestion, Drive sync, reconcile, benchmark, evaluation, canary seeding, qrels pooling and grading |
 | `local_data/eval_corpus/` | The 15-document synthetic Hebrew corpus (L0/L1/L2) |

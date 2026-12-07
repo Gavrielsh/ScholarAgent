@@ -72,10 +72,10 @@ import {
 } from "@/lib/core/db";
 import {
   buildParentChildRecords,
-  extractTextFromUpload,
   planParentChildChunks,
   type ParentChildPlan,
-} from "@/lib/domain/ingestion/pipeline";
+} from "@/lib/domain/ingestion/chunking";
+import { extractTextFromUpload } from "@/lib/domain/ingestion/parseIsolate";
 import {
   assertReembedProvider,
   currentEmbeddingIdentity,
@@ -119,7 +119,7 @@ const INLINE_TEXT_KEYS = ["extracted_text", "raw_text", "text", "content"] as co
 /** Metadata keys that may carry a path to the original file. */
 const SOURCE_PATH_KEYS = ["source_path", "local_path", "file_path", "relative_path"] as const;
 
-/** Mirrors the extractor table in lib/domain/ingestion/pipeline.ts. */
+/** Mirrors the extractor table in lib/domain/ingestion/parseIsolate.ts. */
 const MIME_BY_EXT: Record<string, string> = {
   ".pdf": "application/pdf",
   ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",

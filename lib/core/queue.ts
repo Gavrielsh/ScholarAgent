@@ -5,10 +5,17 @@
 // (see the comments below) that a second hand-rolled copy would drift and
 // reintroduce bugs that were already fixed once.
 
-import { UnrecoverableError, type ConnectionOptions } from "bullmq";
+import {
+  Queue,
+  UnrecoverableError,
+  type ConnectionOptions,
+  type DefaultJobOptions,
+  type Worker,
+  type WorkerOptions,
+} from "bullmq";
 
 import { parsePositiveInt } from "@/lib/core/env";
-import { logWarn } from "@/lib/core/logger";
+import { logError, logWarn } from "@/lib/core/logger";
 import { resolveRedisConnection } from "@/lib/core/redis";
 
 // ---------------------------------------------------------------------------
@@ -216,4 +223,82 @@ export function lockGraceMs(): number {
 /** Positive integer, or 30000 when the env value is blank, zero, or not a number. */
 export function stalledIntervalMs(): number {
   return parsePositiveInt(process.env.BULLMQ_STALLED_INTERVAL_MS, LOCK_GRACE_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Queue and worker construction
+// ---------------------------------------------------------------------------
+
+/** A queue built on first use and dropped (and closed) on `close()`. */
+export interface LazyQueue<T> {
+  get(): Queue<T>;
+  close(): Promise<void>;
+}
+
+/**
+ * The caller owns the queue name and every job option. `defaultJobOptions` is
+ * called once, on first use, so env-derived values are read then and not at
+ * import time.
+ */
+export function lazyQueue<T>(
+  name: string,
+  defaultJobOptions: () => DefaultJobOptions
+): LazyQueue<T> {
+  let queue: Queue<T> | null = null;
+  return {
+    get(): Queue<T> {
+      if (!queue) {
+        queue = new Queue<T>(name, {
+          connection: getQueueConnection(),
+          defaultJobOptions: defaultJobOptions(),
+        });
+      }
+      return queue;
+    },
+    async close(): Promise<void> {
+      if (!queue) return;
+      const current = queue;
+      queue = null;
+      await current.close();
+    },
+  };
+}
+
+/**
+ * Worker options every worker here shares: the shared connection, and a lock
+ * that outlives the job deadline (defaults stay at 30s; tests may shorten both
+ * so a killed process's lock expires quickly). Concurrency, the deadline and
+ * the optional rate limit are the caller's.
+ */
+export function standardWorkerOptions(input: {
+  concurrency: number;
+  jobTimeoutMs: number;
+  limiter?: { max: number; duration: number };
+}): WorkerOptions {
+  return {
+    connection: getQueueConnection(),
+    concurrency: input.concurrency,
+    ...(input.limiter ? { limiter: input.limiter } : {}),
+    lockDuration: input.jobTimeoutMs + lockGraceMs(),
+    stalledInterval: stalledIntervalMs(),
+  };
+}
+
+/**
+ * Connection-level and stalled-job logging under the caller's event names.
+ * Without an "error" listener BullMQ emits on an EventEmitter with no
+ * listener, which crashes the process.
+ */
+export function attachWorkerLogging(
+  worker: Pick<Worker, "on">,
+  events: { error: string; stalled: string }
+): void {
+  worker.on("error", (err) => {
+    // Connection-level problems (Redis down, auth failure).
+    logError(events.error, err);
+  });
+
+  worker.on("stalled", (jobId) => {
+    logWarn(events.stalled, "Job lock expired and was reclaimed.", { jobId });
+  });
 }

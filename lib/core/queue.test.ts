@@ -1,16 +1,44 @@
-import { UnrecoverableError } from "bullmq";
+import { EventEmitter } from "node:events";
+
+import { Queue, UnrecoverableError } from "bullmq";
 
 import { parseNonNegativeInt, parsePositiveInt } from "@/lib/core/env";
+import { logError, logWarn } from "@/lib/core/logger";
 import {
+  attachWorkerLogging,
   JobTimeoutError,
+  lazyQueue,
   lockGraceMs,
   requestWorkerDrain,
   resetWorkerDrainForTests,
   runWithDeadline,
   stalledIntervalMs,
+  standardWorkerOptions,
   TerminalNotifyError,
   UserNotifiedFailureError,
 } from "@/lib/core/queue";
+
+// No Redis in npm test: Queue is a stub and the connection is fixed.
+jest.mock("bullmq", () => ({
+  ...jest.requireActual("bullmq"),
+  Queue: jest.fn().mockImplementation(() => ({ close: jest.fn().mockResolvedValue(undefined) })),
+}));
+jest.mock("@/lib/core/redis", () => ({
+  resolveRedisConnection: () => ({ url: "redis://queue-test:6379", username: "u", password: "p" }),
+}));
+jest.mock("@/lib/core/logger", () => ({
+  ...jest.requireActual("@/lib/core/logger"),
+  logError: jest.fn(),
+  logWarn: jest.fn(),
+}));
+
+const QueueMock = Queue as unknown as jest.Mock;
+const CONNECTION = {
+  url: "redis://queue-test:6379",
+  username: "u",
+  password: "p",
+  maxRetriesPerRequest: null,
+};
 
 describe("parsePositiveInt", () => {
   it("rejects zero, NaN, and negatives", () => {
@@ -142,5 +170,99 @@ describe("runWithDeadline", () => {
     expect(elapsed).toBeGreaterThanOrEqual(35);
     // Generous ceiling: the point is "about the deadline", not "never later".
     expect(elapsed).toBeLessThan(1_000);
+  });
+});
+
+describe("lazyQueue", () => {
+  beforeEach(() => QueueMock.mockClear());
+
+  it("builds the queue on first use, once, with the caller's name and options", () => {
+    const options = jest.fn(() => ({ attempts: 3, removeOnComplete: true }));
+    const lazy = lazyQueue<{ id: string }>("test-queue", options);
+
+    expect(QueueMock).not.toHaveBeenCalled();
+    expect(options).not.toHaveBeenCalled();
+
+    const first = lazy.get();
+    const second = lazy.get();
+
+    expect(first).toBe(second);
+    expect(options).toHaveBeenCalledTimes(1);
+    expect(QueueMock).toHaveBeenCalledTimes(1);
+    expect(QueueMock).toHaveBeenCalledWith("test-queue", {
+      connection: CONNECTION,
+      defaultJobOptions: { attempts: 3, removeOnComplete: true },
+    });
+  });
+
+  it("closes the queue it built and builds a fresh one afterwards", async () => {
+    const lazy = lazyQueue("test-queue", () => ({}));
+
+    await lazy.close(); // nothing built yet: no-op
+    const first = lazy.get() as unknown as { close: jest.Mock };
+    await lazy.close();
+    expect(first.close).toHaveBeenCalledTimes(1);
+
+    const second = lazy.get();
+    expect(second).not.toBe(first);
+    expect(QueueMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("standardWorkerOptions", () => {
+  const ORIGINAL_GRACE = process.env.BULLMQ_LOCK_GRACE_MS;
+  const ORIGINAL_STALLED = process.env.BULLMQ_STALLED_INTERVAL_MS;
+
+  afterEach(() => {
+    if (ORIGINAL_GRACE === undefined) delete process.env.BULLMQ_LOCK_GRACE_MS;
+    else process.env.BULLMQ_LOCK_GRACE_MS = ORIGINAL_GRACE;
+    if (ORIGINAL_STALLED === undefined) delete process.env.BULLMQ_STALLED_INTERVAL_MS;
+    else process.env.BULLMQ_STALLED_INTERVAL_MS = ORIGINAL_STALLED;
+  });
+
+  it("passes the caller's limiter through and keeps the lock past the deadline", () => {
+    process.env.BULLMQ_LOCK_GRACE_MS = "1000";
+    process.env.BULLMQ_STALLED_INTERVAL_MS = "2000";
+
+    expect(
+      standardWorkerOptions({
+        concurrency: 4,
+        jobTimeoutMs: 90_000,
+        limiter: { max: 10, duration: 1_000 },
+      })
+    ).toEqual({
+      connection: CONNECTION,
+      concurrency: 4,
+      limiter: { max: 10, duration: 1_000 },
+      lockDuration: 91_000,
+      stalledInterval: 2_000,
+    });
+  });
+
+  it("sets no limiter key when the caller has none", () => {
+    delete process.env.BULLMQ_LOCK_GRACE_MS;
+    delete process.env.BULLMQ_STALLED_INTERVAL_MS;
+
+    const options = standardWorkerOptions({ concurrency: 1, jobTimeoutMs: 60_000 });
+
+    expect("limiter" in options).toBe(false);
+    expect(options.lockDuration).toBe(90_000);
+    expect(options.stalledInterval).toBe(30_000);
+  });
+});
+
+describe("attachWorkerLogging", () => {
+  it("logs connection errors and stalled jobs under the caller's event names", () => {
+    const worker = new EventEmitter();
+    attachWorkerLogging(worker as never, { error: "x_worker_error", stalled: "x_job_stalled" });
+
+    const err = new Error("redis down");
+    worker.emit("error", err);
+    worker.emit("stalled", "job-1", "active");
+
+    expect(logError).toHaveBeenCalledWith("x_worker_error", err);
+    expect(logWarn).toHaveBeenCalledWith("x_job_stalled", "Job lock expired and was reclaimed.", {
+      jobId: "job-1",
+    });
   });
 });

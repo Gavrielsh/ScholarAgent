@@ -1,4 +1,4 @@
-import { activeArmIds } from "@/lib/domain/ingestion/retrievalArms";
+import { activeArmIds } from "@/lib/domain/retrieval/retrievalArms";
 import {
   CROSS_ENCODER_TEXT_CHARS,
   parseRerankScores,
@@ -7,7 +7,7 @@ import {
   resetCrossEncoderPacing,
   type CrossEncoderDeps,
   type CrossEncoderResponse,
-} from "@/lib/domain/ingestion/rerankProvider";
+} from "@/lib/domain/retrieval/rerankProvider";
 
 const ENV = {
   RERANK_PROVIDER: "cohere",

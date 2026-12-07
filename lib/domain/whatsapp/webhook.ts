@@ -34,7 +34,7 @@ import {
   type ChatMessage,
 } from "@/lib/domain/chat/session/context";
 import { isUniqueViolation } from "@/lib/core/db";
-import { isAbortError, isHttpTimeoutError } from "@/lib/core/http/fetchWithTimeout";
+import { isAbortError, isHttpTimeoutError } from "@/lib/core/http";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { TerminalNotifyError, UserNotifiedFailureError } from "@/lib/core/queue";
 import {
@@ -117,8 +117,8 @@ export function parseInboundEvent(payload: WhatsAppWebhookPayload): ParsedInboun
 
 /**
  * `application/pdf; charset=binary` and `APPLICATION/PDF` both have to resolve to
- * the plain type, because the extractor table in lib/domain/ingestion/pipeline.ts is
- * keyed on the exact lower-case MIME string.
+ * the plain type, because extractTextFromUpload in lib/domain/ingestion/parseIsolate.ts
+ * matches on the exact lower-case MIME string.
  */
 function normalizeMimeType(raw: string): string {
   return raw.split(";")[0].trim().toLowerCase();

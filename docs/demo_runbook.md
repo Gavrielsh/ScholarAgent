@@ -16,7 +16,7 @@ Companion documents:
 docker compose up -d                              # postgres + redis (needs REDIS_*_PASSWORD in .env)
 npm run migrate                                   # creates the three identities; self-check must pass
 # Applying 006 on a database that already has 001–005: docs/applying_006.md
-npm test                                          # expect: 285 passed, 23 suites
+npm test                                          # expect: 686 passed, 45 suites
 npm run test:rls                                  # multi-table RLS matrix against live Postgres
 npm run test:redis                                # AOF restart survival + Redis ACL
 npm run ingest -- --base local_data/eval_corpus   # 15 docs across L0/L1/L2
@@ -352,7 +352,7 @@ Three limits to state before being asked:
 | Usability cost | Answer Relevancy 81.1% → 68.7% (`A` → `C`) |
 | Re-rank cost | **+8,233 ms** P50 for +1.5 pp `Recall@3` |
 | Scale | 120 end-to-end runs · 90 retrieval observations · 30 queries · 15 docs · 600 judged pairs |
-| Test baseline | **285 tests, 23 suites, all passing**; live RLS: `npm run test:rls` |
+| Test baseline | **686 tests, 45 suites, all passing**; live RLS: `npm run test:rls` |
 | Total canary hits across the whole experiment | 19 |
 
 ---

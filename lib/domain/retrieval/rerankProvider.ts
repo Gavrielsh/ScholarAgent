@@ -10,13 +10,13 @@
 import { logWarn } from "@/lib/core/logger";
 
 export const CROSS_ENCODER_TEXT_CHARS = 1_200;
-export const CROSS_ENCODER_PRODUCTION_TIMEOUT_MS = 2_000;
-export const CROSS_ENCODER_BENCHMARK_TIMEOUT_MS = 15_000;
-export const CROSS_ENCODER_MAX_ATTEMPTS = 3;
-export const CROSS_ENCODER_RETRY_AFTER_CAP_MS = 10_000;
-export const CROSS_ENCODER_PACE_MS = 250;
-export const COHERE_RERANK_URL = "https://api.cohere.com/v2/rerank";
-export const JINA_RERANK_URL = "https://api.jina.ai/v1/rerank";
+const CROSS_ENCODER_PRODUCTION_TIMEOUT_MS = 2_000;
+const CROSS_ENCODER_BENCHMARK_TIMEOUT_MS = 15_000;
+const CROSS_ENCODER_MAX_ATTEMPTS = 3;
+const CROSS_ENCODER_RETRY_AFTER_CAP_MS = 10_000;
+const CROSS_ENCODER_PACE_MS = 250;
+const COHERE_RERANK_URL = "https://api.cohere.com/v2/rerank";
+const JINA_RERANK_URL = "https://api.jina.ai/v1/rerank";
 
 export type RerankMode = "production" | "benchmark";
 

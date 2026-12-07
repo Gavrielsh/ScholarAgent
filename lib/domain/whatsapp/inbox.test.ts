@@ -1,6 +1,9 @@
+import { withSenderTransaction } from "@/lib/core/db";
 import {
   chatInboxPayload,
   documentInboxPayload,
+  InboxFloodError,
+  insertInboxMessage,
   logInboxRowsPromotedDead,
   noteGlobalInboxFlood,
   noteRegisteredFloodAck,
@@ -9,7 +12,45 @@ import {
   resetRegisteredFloodAckForTests,
 } from "@/lib/domain/whatsapp/inbox";
 
+// Only the transaction wrapper is replaced, so an insert can fail with a chosen
+// Postgres error code without a database.
+jest.mock("@/lib/core/db", () => ({
+  ...jest.requireActual("@/lib/core/db"),
+  withSenderTransaction: jest.fn(),
+}));
+
 const SENDER = "+15550000001";
+
+/** Characterization: which flood scope each custom SQLSTATE becomes. */
+describe("insertInboxMessage — Postgres flood codes", () => {
+  const tx = withSenderTransaction as jest.MockedFunction<typeof withSenderTransaction>;
+  const input = { messageId: "wamid.flood", senderId: SENDER, kind: "chat" as const, payload: {} };
+
+  beforeEach(() => {
+    tx.mockReset();
+  });
+
+  it.each([
+    ["SAF01", "sender"],
+    ["SAF04", "registered"],
+    ["SAF02", "global"],
+  ])("maps %s to an InboxFloodError with scope %s", async (code, scope) => {
+    tx.mockRejectedValue(Object.assign(new Error("flood"), { code }));
+    const attempt = insertInboxMessage(input);
+    await expect(attempt).rejects.toBeInstanceOf(InboxFloodError);
+    await expect(attempt).rejects.toMatchObject({ scope });
+  });
+
+  it.each([
+    ["another SQLSTATE", Object.assign(new Error("dup"), { code: "23505" })],
+    ["a non-string code", Object.assign(new Error("odd"), { code: 1 })],
+    ["an error with no code", new Error("down")],
+    ["a thrown non-object", "boom"],
+  ])("rethrows %s unchanged", async (_label, err) => {
+    tx.mockRejectedValue(err);
+    await expect(insertInboxMessage(input)).rejects.toBe(err);
+  });
+});
 
 describe("noteGlobalInboxFlood", () => {
   beforeEach(() => {

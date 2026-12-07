@@ -19,13 +19,13 @@ const TEXT_MIMES = new Set(["text/plain", "text/markdown", "text/csv"]);
 /** Hard ceilings. Environment variables may lower these, not raise them. */
 export const PARSE_MAX_INPUT_BYTES = 20 * 1024 * 1024;
 export const PARSE_MAX_OUTPUT_CHARS = 2_000_000;
-export const PARSE_TIMEOUT_MS = 30_000;
-export const PARSE_KILL_GRACE_MS = 2_000;
-export const PARSE_MAX_OLD_SPACE_MB = 256;
+const PARSE_TIMEOUT_MS = 30_000;
+const PARSE_KILL_GRACE_MS = 2_000;
+const PARSE_MAX_OLD_SPACE_MB = 256;
 
-export const DOCX_MAX_UNCOMPRESSED_BYTES = 32 * 1024 * 1024;
+const DOCX_MAX_UNCOMPRESSED_BYTES = 32 * 1024 * 1024;
 export const DOCX_MAX_ENTRIES = 1_000;
-export const DOCX_MAX_RATIO = 100;
+const DOCX_MAX_RATIO = 100;
 
 const ZIP_CENTRAL = 0x02014b50;
 const ZIP_EOCD = 0x06054b50;
@@ -55,6 +55,11 @@ export class DocumentParseError extends Error {
     this.code = code;
     this.retryable = code === "spawn";
   }
+}
+
+/** The file is too big to parse within budget: input, output, or zip expansion. */
+export function isSizeParseCode(code: DocumentParseCode): boolean {
+  return code === "too-large" || code === "output-cap" || code === "zip-bomb";
 }
 
 function cappedInt(name: string, fallback: number, ceiling: number): number {
@@ -420,15 +425,6 @@ export async function spawnParseChild(request: ParseChildRequest): Promise<strin
   throw new DocumentParseError("parse", "Parser could not read the document");
 }
 
-/**
- * Extracts plain text from a raw file buffer based on its MIME type.
- * Throws DocumentParseError rather than returning empty text for a bad file.
- *
- * Supported MIME types:
- *   text/plain · text/markdown · text/csv
- *   application/pdf
- *   application/vnd.openxmlformats-officedocument.wordprocessingml.document
- */
 function asBytes(bytes: ArrayBuffer | Uint8Array): Uint8Array {
   if (bytes instanceof Uint8Array) {
     return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -436,6 +432,12 @@ function asBytes(bytes: ArrayBuffer | Uint8Array): Uint8Array {
   return new Uint8Array(bytes);
 }
 
+/**
+ * Extracts plain text from a raw file buffer based on its MIME type, and throws
+ * DocumentParseError rather than returning empty text for a bad file. Supported
+ * MIME types: text/plain, text/markdown, text/csv, application/pdf, and
+ * application/vnd.openxmlformats-officedocument.wordprocessingml.document.
+ */
 export async function extractTextFromUpload(
   bytes: ArrayBuffer | Uint8Array,
   mimeType: string,

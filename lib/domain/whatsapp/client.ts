@@ -18,7 +18,7 @@ import {
   isHttpPayloadTooLargeError,
   isHttpTimeoutError,
   parseJsonBody,
-} from "@/lib/core/http/fetchWithTimeout";
+} from "@/lib/core/http";
 import { parseNonNegativeInt, parsePositiveInt } from "@/lib/core/env";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { redactPhone } from "@/lib/security/auth";
@@ -519,7 +519,7 @@ export async function sendWhatsAppInteractiveButtons(params: {
 //   1. GET /{version}/{media-id}          → JSON envelope with a short-lived URL
 //   2. GET <that url>                     → the bytes, Bearer token still required
 //
-// Both hops go through lib/core/http/fetchWithTimeout.ts so they inherit the same
+// Both hops go through lib/core/http.ts so they inherit the same
 // AbortController deadline discipline as every other outbound call here, and
 // both are cancellable by the BullMQ job signal.
 
@@ -673,7 +673,7 @@ async function resolveWhatsAppMediaUrl(
 
 /**
  * Steps 1 + 2. Returns the raw bytes; parsing is the caller's concern
- * (see `extractTextFromUpload` in lib/domain/ingestion/pipeline.ts).
+ * (see `extractTextFromUpload` in lib/domain/ingestion/parseIsolate.ts).
  */
 export async function downloadWhatsAppMedia(
   mediaId: string,

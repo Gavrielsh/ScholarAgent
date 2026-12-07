@@ -29,7 +29,7 @@
 
 import type { PoolClient } from "pg";
 
-import { query, withSenderTransaction } from "@/lib/core/db";
+import { postgresCode, query, withSenderTransaction } from "@/lib/core/db";
 import { logInfo, logWarn } from "@/lib/core/logger";
 import {
   chunkWhatsAppText,
@@ -198,14 +198,6 @@ export function attemptBudget(kind: string): number {
   return DOCUMENT_KINDS.has(kind as OutboxKind) ? DOCUMENT_ATTEMPT_BUDGET : CHAT_ATTEMPT_BUDGET;
 }
 
-function pgCode(err: unknown): string | undefined {
-  if (typeof err === "object" && err !== null && "code" in err) {
-    const code = (err as { code: unknown }).code;
-    return typeof code === "string" ? code : undefined;
-  }
-  return undefined;
-}
-
 /** One structured line. No phone number and no message text. */
 export function logOutboxFinalAttemptUnavailable(code?: string): void {
   logWarn(
@@ -273,7 +265,7 @@ export async function deliverOutbound(input: DeliverOutboundInput): Promise<Deli
       }
     });
   } catch (err) {
-    if (input.finalAttempt) logOutboxFinalAttemptUnavailable(pgCode(err));
+    if (input.finalAttempt) logOutboxFinalAttemptUnavailable(postgresCode(err));
     throw err;
   }
 
@@ -458,7 +450,7 @@ async function sendPendingChunks(input: DeliverOutboundInput): Promise<DeliveryR
         await query(`SELECT release_outbox_lease($1)`, [claimed.idempotency_key]);
       } catch (releaseErr) {
         logWarn("outbox_release_failed", "Could not release an outbound chunk after a send failure.", {
-          code: pgCode(releaseErr),
+          code: postgresCode(releaseErr),
         });
       }
       throw err;

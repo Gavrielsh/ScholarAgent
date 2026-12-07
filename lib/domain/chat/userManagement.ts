@@ -7,6 +7,7 @@
 // matchMenuOption, operationalContext) live here so agent.ts can
 // import them one way, without an agent <-> userManagement cycle.
 
+import { isAccessLevel } from "@/lib/core/db/accessLevel";
 import {
   isAdminRole,
   isElevatedRole,
@@ -247,10 +248,6 @@ export function isUserManagementButtonId(buttonId: string | undefined): boolean 
   );
 }
 
-function isPermissionLevel(value: number): value is PermissionLevel {
-  return value === 0 || value === 1 || value === 2 || value === 3;
-}
-
 function tokenize(raw: string): string[] {
   return stripBidiControls(raw)
     .split(/[\s,]+/)
@@ -365,7 +362,7 @@ export function parseAddUserInput(raw: string): ParseAddUserResult {
     const match = LEVEL_TOKEN.exec(tokens[i]);
     if (!match) continue;
     const parsed = Number.parseInt(match[1], 10);
-    if (!isPermissionLevel(parsed)) continue;
+    if (!isAccessLevel(parsed)) continue;
     levelIndex = i;
     level = parsed;
     break;

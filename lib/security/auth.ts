@@ -1,5 +1,6 @@
 import { isUniqueViolation, query } from "@/lib/core/db";
 import {
+  isAccessLevel,
   MAX_PRIVILEGE_LEVEL,
   MIN_CORPUS_WRITE_LEVEL,
   type AccessLevel,
@@ -225,23 +226,6 @@ export async function lookupUserByPhone(phoneNumber: string): Promise<UserContex
   return context;
 }
 
-/**
- * Phone for an operational alert. The value is returned to the caller and is
- * not written to a log. Failures log only the redacted number.
- */
-export async function lookupPhoneByUserId(userId: string): Promise<string | null> {
-  try {
-    const result = await query<{ phone_number: string }>(
-      `SELECT phone_number FROM users WHERE id = $1 LIMIT 1`,
-      [userId]
-    );
-    return result.rows[0]?.phone_number ?? null;
-  } catch (err) {
-    logError("user_registry_phone_by_id_failed", err, { userId });
-    throw new UserRegistryDbError(err);
-  }
-}
-
 /** L0 and L1 phones for a crisis alert. The list is not logged. */
 export async function listResponderPhones(): Promise<string[]> {
   try {
@@ -292,11 +276,6 @@ export function normalizePhoneNumber(raw: string): string | null {
   return normalized;
 }
 
-function asPermissionLevel(value: number): PermissionLevel | null {
-  if (value === 0 || value === 1 || value === 2 || value === 3) return value;
-  return null;
-}
-
 export interface ManagedUserRecord {
   phone_number: string;
   display_name: string;
@@ -309,7 +288,7 @@ export async function insertAdminManagedUser(
   level: number
 ): Promise<boolean> {
   const normalized = normalizePhoneNumber(phone);
-  const permissionLevel = asPermissionLevel(level);
+  const permissionLevel = isAccessLevel(level) ? level : null;
   const displayName = name.trim();
   if (!normalized || permissionLevel === null || !displayName) return false;
 
@@ -382,7 +361,7 @@ export async function getAllManagedUsers(): Promise<ManagedUserRecord[]> {
         ORDER BY permission_level ASC, display_name ASC NULLS LAST, phone_number ASC`
     );
     return result.rows.flatMap((row) => {
-      const permissionLevel = asPermissionLevel(row.permission_level);
+      const permissionLevel = isAccessLevel(row.permission_level) ? row.permission_level : null;
       if (permissionLevel === null) return [];
       return [
         {

@@ -20,6 +20,9 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 
 import { lookupUserById, type UserContext } from "@/lib/security/auth";
 
+/** 500 body when the user lookup behind authentication fails unexpectedly. */
+export const AUTH_LOOKUP_FAILED_MESSAGE = "קריאת פרטי האימות נכשלה.";
+
 let cachedJwks: ReturnType<typeof createRemoteJWKSet> | null = null;
 let cachedJwksUrl: string | null = null;
 

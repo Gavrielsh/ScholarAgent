@@ -449,6 +449,16 @@ function asPostgresError(err: unknown): PostgresErrorShape | null {
 }
 
 /**
+ * SQLSTATE reader for errors thrown by `pg`. Returns the code only when it is a
+ * string, so a custom RAISE code (for example a cap) can be matched safely.
+ */
+export function postgresCode(err: unknown): string | undefined {
+  if (typeof err !== "object" || err === null || !("code" in err)) return undefined;
+  const code = (err as PostgresErrorShape).code;
+  return typeof code === "string" ? code : undefined;
+}
+
+/**
  * TCP/Postgres codes and messages that mean the connection itself dropped
  * (network blip, DB restart, admin shutdown) rather than the query being
  * malformed. Distinguishing the two lets callers emit an actionable
@@ -483,7 +493,7 @@ function isConnectionLostError(err: unknown): boolean {
  * the expected outcome rather than an error. Retrying would loop forever.
  */
 export function isUniqueViolation(err: unknown): boolean {
-  return asPostgresError(err)?.code === "23505";
+  return postgresCode(err) === "23505";
 }
 
 export async function closePool(): Promise<void> {

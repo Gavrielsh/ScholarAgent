@@ -23,7 +23,10 @@ import {
   type PermissionLevel,
   type UserContext,
 } from "@/lib/security/auth";
-import { loadTodayStaffContext } from "@/lib/domain/chat/session/adminHistory";
+import {
+  loadTodayStaffContext,
+  NO_L2_L3_MESSAGES_TODAY_MESSAGE,
+} from "@/lib/domain/chat/session/adminHistory";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import {
   clearAdminSession,
@@ -52,6 +55,7 @@ import {
   matchMenuOption,
   operationalContext,
   resolveUserManagementFlow,
+  USER_MANAGEMENT_CANCELLED_MESSAGE,
   type MenuOption,
 } from "@/lib/domain/chat/userManagement";
 import { buildDistressResponseHe, containsMandatoryHandoffSignals } from "@/lib/security/guardrails";
@@ -260,7 +264,7 @@ const L0_SPECIFIC_USER_PROMPT =
   "הקלד/י את שם המשתמש (כפי שמופיע במערכת) כדי לקבל את היסטוריית השיחה שלו להיום.";
 const L0_MENU_RETRY_MESSAGE =
   "בחירה לא מזוהה. הקלד/י 1 לסיכום יומי, 2 למשתמש ספציפי, או ביטול ליציאה.";
-const L0_MENU_CANCELLED_MESSAGE = "הפעולה בוטלה.";
+const L0_MENU_CANCELLED_MESSAGE = USER_MANAGEMENT_CANCELLED_MESSAGE;
 const L0_UNKNOWN_BUTTON_MESSAGE = "בחירה לא מזוהה. שלח שוב בקשה להיסטוריית שיחות.";
 
 export type L0MenuChoice = "daily" | "specific" | "cancel";
@@ -355,7 +359,7 @@ async function runDailyStaffSummary(
   if (turnCount === 0 || !transcript) {
     return isAdminRole(requesterPermissionLevel)
       ? "אין הודעות היום מאף אחד מהמשתמשים."
-      : "אין הודעות היום ממשתמשי L2 או L3.";
+      : NO_L2_L3_MESSAGES_TODAY_MESSAGE;
   }
   const narrative = await summarizeStaffDay(transcript, requesterPermissionLevel, signal);
   return `סיכום היום: ${turnCount} הודעות מ-${activeUsers} משתמשים.\n\n${narrative}`;

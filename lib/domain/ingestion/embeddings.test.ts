@@ -5,10 +5,29 @@ import {
   currentEmbeddingIdentity,
   embeddingIsStale,
   embeddingModelName,
+  embedText,
+  embedTextBatch,
   isMockEmbeddingProvider,
   mockEmbedding,
   rememberEmbedding,
 } from "@/lib/domain/ingestion/embeddings";
+import {
+  abortableSleep,
+  fetchTextWithTimeout,
+  HttpTimeoutError,
+  type HttpTextResponse,
+} from "@/lib/core/http";
+import { logWarn } from "@/lib/core/logger";
+
+jest.mock("@/lib/core/http", () => ({
+  ...jest.requireActual("@/lib/core/http"),
+  fetchTextWithTimeout: jest.fn(),
+  abortableSleep: jest.fn(),
+}));
+jest.mock("@/lib/core/logger", () => ({
+  ...jest.requireActual("@/lib/core/logger"),
+  logWarn: jest.fn(),
+}));
 
 /**
  * The deterministic offline embedding provider that makes the CI
@@ -180,5 +199,201 @@ describe("assertReembedProvider", () => {
 
     process.env.EMBEDDING_PROVIDER = "gemini";
     expect(() => assertReembedProvider(false)).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Gemini retry behavior (characterization)
+//
+// Pins what embedText and embedTextBatch do on throttling, deterministic
+// failures, exhaustion and cancellation: the log event names, the backoff
+// schedule, the error that surfaces, and the batch path's sequential fallback.
+// ---------------------------------------------------------------------------
+
+const fetchMock = fetchTextWithTimeout as jest.MockedFunction<typeof fetchTextWithTimeout>;
+const sleepMock = abortableSleep as jest.MockedFunction<typeof abortableSleep>;
+const logWarnMock = logWarn as jest.MockedFunction<typeof logWarn>;
+const ORIGINAL_KEY = process.env.GEMINI_API_KEY;
+
+function vectorFor(text: string): number[] {
+  return new Array<number>(768).fill(text.length / 1000);
+}
+
+function httpResponse(status: number, body: unknown): HttpTextResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers(),
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  };
+}
+
+function singleOk(url: string, init: { body?: unknown }): HttpTextResponse {
+  expect(url).toContain(":embedContent?");
+  const parsed = JSON.parse(String(init.body)) as { content: { parts: Array<{ text: string }> } };
+  return httpResponse(200, { embedding: { values: vectorFor(parsed.content.parts[0].text) } });
+}
+
+function batchOk(init: { body?: unknown }): HttpTextResponse {
+  const parsed = JSON.parse(String(init.body)) as {
+    requests: Array<{ content: { parts: Array<{ text: string }> } }>;
+  };
+  return httpResponse(200, {
+    embeddings: parsed.requests.map((r) => ({ values: vectorFor(r.content.parts[0].text) })),
+  });
+}
+
+function warnEvents(): string[] {
+  return logWarnMock.mock.calls.map((c) => c[0]);
+}
+
+describe("Gemini embedding retry", () => {
+  beforeEach(() => {
+    process.env.EMBEDDING_PROVIDER = "gemini";
+    process.env.GEMINI_API_KEY = "test-key";
+    fetchMock.mockReset();
+    sleepMock.mockReset();
+    sleepMock.mockResolvedValue(undefined);
+    logWarnMock.mockReset();
+  });
+
+  afterAll(() => {
+    if (ORIGINAL_KEY === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = ORIGINAL_KEY;
+  });
+
+  describe("embedText", () => {
+    it("retries 429 and 5xx on the backoff schedule, then returns the vector", async () => {
+      fetchMock
+        .mockResolvedValueOnce(httpResponse(429, "slow down"))
+        .mockResolvedValueOnce(httpResponse(503, "unavailable"))
+        .mockImplementationOnce(async (url, init) => singleOk(url, init ?? {}));
+
+      await expect(embedText("שלום")).resolves.toEqual(vectorFor("שלום"));
+
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(sleepMock.mock.calls.map((c) => c[0])).toEqual([2000, 4000]);
+      expect(logWarnMock.mock.calls).toEqual([
+        ["embed_text_retry", "Rate limit hit: 429 slow down", { attempt: 1, delayMs: 2000, timedOut: false }],
+        ["embed_text_retry", "Rate limit hit: 503 unavailable", { attempt: 2, delayMs: 4000, timedOut: false }],
+      ]);
+    });
+
+    // Current behavior, pinned as-is: isAbortError() is true for HttpTimeoutError,
+    // so isRetryable() rejects our own timeout before its timeout branch runs.
+    it("does not retry our own timeout (isAbortError classifies it as abort-shaped)", async () => {
+      const timeout = new HttpTimeoutError("GeminiEmbeddings", 15_000);
+      fetchMock.mockRejectedValueOnce(timeout);
+
+      await expect(embedText("timeout")).rejects.toBe(timeout);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(sleepMock).not.toHaveBeenCalled();
+      expect(logWarnMock).not.toHaveBeenCalled();
+    });
+
+    it("does not retry a deterministic 4xx", async () => {
+      fetchMock.mockResolvedValueOnce(httpResponse(400, "bad request"));
+
+      await expect(embedText("bad")).rejects.toThrow("Gemini embedding failed: 400 bad request");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(sleepMock).not.toHaveBeenCalled();
+      expect(logWarnMock).not.toHaveBeenCalled();
+    });
+
+    it("gives up after five retries and surfaces the last error", async () => {
+      fetchMock.mockResolvedValue(httpResponse(429, "quota"));
+
+      await expect(embedText("always throttled")).rejects.toThrow("Rate limit hit: 429 quota");
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+      expect(sleepMock.mock.calls.map((c) => c[0])).toEqual([2000, 4000, 8000, 16000, 32000]);
+      expect(warnEvents()).toEqual(new Array(5).fill("embed_text_retry"));
+    });
+
+    it("rethrows the failure when the caller aborts during the backoff", async () => {
+      const controller = new AbortController();
+      fetchMock.mockResolvedValue(httpResponse(429, "quota"));
+      sleepMock.mockImplementationOnce(async () => {
+        controller.abort();
+      });
+
+      await expect(embedText("cancelled", controller.signal)).rejects.toThrow(
+        "Rate limit hit: 429 quota"
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(warnEvents()).toEqual(["embed_text_retry"]);
+    });
+  });
+
+  describe("embedTextBatch", () => {
+    it("retries a throttled batch and keeps the vectors index-aligned", async () => {
+      fetchMock
+        .mockResolvedValueOnce(httpResponse(503, "busy"))
+        .mockImplementationOnce(async (url, init) => {
+          expect(url).toContain(":batchEmbedContents?");
+          return batchOk(init ?? {});
+        });
+
+      const out = await embedTextBatch(["a", "bb", "a"]);
+
+      expect(out).toEqual([vectorFor("a"), vectorFor("bb"), vectorFor("a")]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(logWarnMock.mock.calls).toEqual([
+        [
+          "embed_text_batch_retry",
+          "Batch Rate limit hit: 503 busy",
+          { attempt: 1, delayMs: 2000, timedOut: false },
+        ],
+      ]);
+    });
+
+    it("falls back to one call per distinct text when the batch fails deterministically", async () => {
+      fetchMock
+        .mockResolvedValueOnce(httpResponse(400, "batch rejected"))
+        .mockImplementation(async (url, init) => singleOk(url, init ?? {}));
+
+      const out = await embedTextBatch(["x", "yy", "x"]);
+
+      expect(out).toEqual([vectorFor("x"), vectorFor("yy"), vectorFor("x")]);
+      // One batch call, then one embedContent call per distinct text.
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(sleepMock).not.toHaveBeenCalled();
+      expect(warnEvents()).toEqual(["embed_text_batch_fallback_sequential"]);
+      expect(logWarnMock.mock.calls[0][1]).toBe("Batch embed HTTP 400 batch rejected");
+    });
+
+    it("falls back to sequential calls once the batch retries are exhausted", async () => {
+      let batchCalls = 0;
+      fetchMock.mockImplementation(async (url, init) => {
+        if (url.includes(":batchEmbedContents?")) {
+          batchCalls += 1;
+          return httpResponse(429, "quota");
+        }
+        return singleOk(url, init ?? {});
+      });
+
+      const out = await embedTextBatch(["p", "qq"]);
+
+      expect(out).toEqual([vectorFor("p"), vectorFor("qq")]);
+      expect(batchCalls).toBe(6);
+      expect(fetchMock).toHaveBeenCalledTimes(8);
+      expect(warnEvents()).toEqual([
+        ...new Array(5).fill("embed_text_batch_retry"),
+        "embed_text_batch_fallback_sequential",
+      ]);
+    });
+
+    it("rethrows instead of falling back when the caller aborts during the backoff", async () => {
+      const controller = new AbortController();
+      fetchMock.mockResolvedValue(httpResponse(429, "quota"));
+      sleepMock.mockImplementationOnce(async () => {
+        controller.abort();
+      });
+
+      await expect(embedTextBatch(["m", "n"], controller.signal)).rejects.toThrow(
+        "Batch Rate limit hit: 429 quota"
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(warnEvents()).toEqual(["embed_text_batch_retry"]);
+    });
   });
 });

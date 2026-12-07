@@ -2,8 +2,16 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { logError } from "@/lib/core/logger";
 import { assertMinimumLevel, type PermissionLevel } from "@/lib/security/auth";
-import { extractUserContext, UnauthenticatedError } from "@/lib/security/extractUser";
-import { readUploadJob, uploadErrorMessage } from "@/lib/domain/ingestion/uploadJob";
+import {
+  AUTH_LOOKUP_FAILED_MESSAGE,
+  extractUserContext,
+  UnauthenticatedError,
+} from "@/lib/security/extractUser";
+import {
+  readUploadJob,
+  UPLOAD_FORBIDDEN_MESSAGE,
+  uploadErrorMessage,
+} from "@/lib/domain/ingestion/uploadJob";
 
 const MIN_UPLOAD_LEVEL: PermissionLevel = 1;
 const JOB_ID_RE =
@@ -25,13 +33,13 @@ export async function GET(
       return jsonError(401, err.message);
     }
     logError("upload_status_auth_failed", err);
-    return jsonError(500, "קריאת פרטי האימות נכשלה.");
+    return jsonError(500, AUTH_LOOKUP_FAILED_MESSAGE);
   }
 
   try {
     assertMinimumLevel(user, MIN_UPLOAD_LEVEL);
   } catch {
-    return jsonError(403, "רק צוות מטה ומנהלות הכשרה רשאים להעלות מסמכים.");
+    return jsonError(403, UPLOAD_FORBIDDEN_MESSAGE);
   }
 
   const { jobId } = await context.params;

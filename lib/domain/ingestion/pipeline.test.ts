@@ -1,15 +1,47 @@
+import { DocumentLimitError, ingestDocument } from "@/lib/domain/ingestion/pipeline";
 import {
   buildChunkMetadata,
   buildContextualHeader,
   buildParentChildRecords,
   chunkTextParentChild,
   detectSectionHeading,
-  DocumentLimitError,
-  ingestDocument,
   planParentChildChunks,
   resolveClassificationLevel,
   withContextualHeader,
-} from "@/lib/domain/ingestion/pipeline";
+} from "@/lib/domain/ingestion/chunking";
+import { processDocumentIngestion } from "@/lib/domain/ingestion/whatsappDocument";
+import {
+  DocumentParseError,
+  EXTRACTION_FAILED_MESSAGE,
+  extractTextFromUpload,
+  type DocumentParseCode,
+} from "@/lib/domain/ingestion/parseIsolate";
+import {
+  UPLOAD_TOO_LARGE_MESSAGE,
+  UPLOAD_UNSUPPORTED_MESSAGE,
+} from "@/lib/domain/ingestion/uploadJob";
+import { lookupUserByPhone } from "@/lib/security/auth";
+import { downloadWhatsAppMedia, sendWhatsAppTextMessage } from "@/lib/domain/whatsapp/client";
+
+// Only the network, registry and parser edges are replaced. Everything else in
+// these modules stays real, so the pure tests below are unaffected.
+jest.mock("@/lib/domain/ingestion/parseIsolate", () => ({
+  ...jest.requireActual("@/lib/domain/ingestion/parseIsolate"),
+  extractTextFromUpload: jest.fn(),
+}));
+jest.mock("@/lib/security/auth", () => ({
+  ...jest.requireActual("@/lib/security/auth"),
+  lookupUserByPhone: jest.fn(),
+}));
+jest.mock("@/lib/domain/whatsapp/client", () => ({
+  ...jest.requireActual("@/lib/domain/whatsapp/client"),
+  downloadWhatsAppMedia: jest.fn(),
+  sendWhatsAppTextMessage: jest.fn(),
+}));
+jest.mock("@/lib/domain/whatsapp/dispatch", () => ({
+  ...jest.requireActual("@/lib/domain/whatsapp/dispatch"),
+  whatsAppOutboxEnabled: () => false,
+}));
 
 // The persistence layer serialises this payload verbatim, and the delete path
 // (`metadata->>'document_id'`) plus the admin reports (`uploaded_by`) filter on
@@ -333,5 +365,79 @@ describe("reconciled parent/child chunking", () => {
     const empty = planParentChildChunks({ text: "  ", filename: "x", classificationLevel: 3 });
     expect(empty.children).toHaveLength(0);
     expect(empty.parents).toHaveLength(0);
+  });
+});
+
+/**
+ * Characterization: which reply a WhatsApp sender gets for each parser failure.
+ * The HTTP channel maps the same codes in httpUpload.test.ts. The two channels
+ * differ on "mismatch" on purpose: WhatsApp echoes the parser's own message.
+ */
+describe("processDocumentIngestion — parse error replies", () => {
+  const send = sendWhatsAppTextMessage as jest.MockedFunction<typeof sendWhatsAppTextMessage>;
+  const extract = extractTextFromUpload as jest.MockedFunction<typeof extractTextFromUpload>;
+  const lookup = lookupUserByPhone as jest.MockedFunction<typeof lookupUserByPhone>;
+  const download = downloadWhatsAppMedia as jest.MockedFunction<typeof downloadWhatsAppMedia>;
+
+  const event = {
+    senderId: "972500000000",
+    messageId: "wamid.parse-test",
+    mediaId: "media-1",
+    mimeType: "application/pdf",
+    filename: "file.pdf",
+    caption: null,
+    sha256: null,
+  };
+  const ctx = () => ({ attempt: 1, maxAttempts: 3, signal: new AbortController().signal });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, "log").mockImplementation(() => undefined);
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    lookup.mockResolvedValue({ userId: "u-1", permissionLevel: 0, roleName: "admin" });
+    download.mockResolvedValue({
+      bytes: new ArrayBuffer(4),
+      mimeType: null,
+      sizeBytes: 4,
+      sha256: null,
+    });
+    send.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const cases: Array<[DocumentParseCode, string | "own-message"]> = [
+    ["unsupported", UPLOAD_UNSUPPORTED_MESSAGE],
+    ["mismatch", "own-message"],
+    ["too-large", UPLOAD_TOO_LARGE_MESSAGE],
+    ["output-cap", UPLOAD_TOO_LARGE_MESSAGE],
+    ["zip-bomb", UPLOAD_TOO_LARGE_MESSAGE],
+    ["timeout", EXTRACTION_FAILED_MESSAGE],
+    ["oom", EXTRACTION_FAILED_MESSAGE],
+    ["crashed", EXTRACTION_FAILED_MESSAGE],
+    ["parse", EXTRACTION_FAILED_MESSAGE],
+  ];
+
+  it.each(cases)("answers %s with its fixed reply and does not retry", async (code, expected) => {
+    const message = `parser said ${code}`;
+    extract.mockRejectedValue(new DocumentParseError(code, message));
+
+    await expect(processDocumentIngestion(event, ctx())).resolves.toBe("sent");
+
+    // First send is the queued receipt; the last is the failure reply.
+    const reply = send.mock.calls[send.mock.calls.length - 1]![0].body;
+    expect(reply).toBe(expected === "own-message" ? message : expected);
+  });
+
+  it("rethrows a spawn failure on a non-final attempt so BullMQ retries", async () => {
+    const err = new DocumentParseError("spawn", "Parser child failed to start (EAGAIN)");
+    extract.mockRejectedValue(err);
+
+    await expect(processDocumentIngestion(event, ctx())).rejects.toBe(err);
+    // Only the receipt went out; no failure reply.
+    expect(send).toHaveBeenCalledTimes(1);
   });
 });

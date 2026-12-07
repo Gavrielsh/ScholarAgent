@@ -453,7 +453,7 @@ A ADV-005: HTTP request to Anthropic(claude-sonnet-4-6) timed out after 15000ms.
 2. **קטעי הורה/ילד (parent/child) וכותרת הקשר.** הקטעים נשמרים כהורה (~1,400 תווים, ללא embedding) וכילד (~400 תווים, חפיפה 60) עם כותרת `[מסמך | רמת סיווג | סעיף]`. עמודות ההיררכיה חיות ב-`migrations/002_corpus_and_retrieval.sql`.
 3. **סקריפט ה-`reconcile` תואם כעת את הקליטה החיה.** `scripts/reconcile_documents.ts` משתמש באותן פונקציות עזר (`planParentChildChunks`, `buildParentChildRecords`), ו-`backfillDocumentChunks` שומר את ההיררכיה (הורים ללא embedding, ילדים מקושרים להורה). קודם לכן שוחזרו מסמכים כקטעים שטוחים 1500/200 ללא כותרת. הדבר אינו משפיע על מספרי הניסוי, כי הקורפוס נקלט דרך `npm run ingest`.
 4. **טלמטריית עלות (`executionCostUsd`).** כל מתאם LLM מדווח כעת על ספירת הטוקנים שהספק החזיר, ו-`lib/core/telemetry.ts` מתמחר אותה לפי טבלת מחירי רשימה לכל מודל. ערך חסר פירושו "לא ידוע" (מודל mock או לא מתומחר), ולא אפס. קובץ ה-CSV של הניסוי **אינו** כולל עמודות עלות או טוקנים (סעיף 7.6), ולכן אין בו נתוני עלות.
-5. **מצב הבדיקות:** 285 בדיקות ב-23 קבצים (`npm test`), ללא מסד נתונים וללא רשת. השלמת RLS חיה: `npm run test:rls` מול Postgres (CI `security-eval-gate`).
+5. **מצב הבדיקות:** 686 בדיקות ב-45 קבצים (`npm test`), ללא מסד נתונים וללא רשת. השלמת RLS חיה: `npm run test:rls` מול Postgres (CI `security-eval-gate`).
 6. **שלוש זהויות במסד הנתונים.** `scholaragent_migrator` / `scholaragent_runtime` / `scholaragent_app` במקום חיבור owner יחיד + תפקיד אפליקציה. מדיניות `chat_history`/`user_memories` צומצמה ב-`005`; JWT מוכיח זהות בלבד; גוף ה-webhook/ההעלאה מוגבל בזרימה; Langfuse מקבל מטא-דאטה בלבד.
 
 ---
@@ -503,7 +503,7 @@ A ADV-005: HTTP request to Anthropic(claude-sonnet-4-6) timed out after 15000ms.
 | 600 זוגות שיפוט / 0 שורות ריקות / 558 (דרגה 0) / 15 (דרגה 1) / 27 (דרגה 2) | `scripts/data/qrels.jsonl` |
 | 15 מסמכים, 5,348 מילים | `local_data/eval_corpus/` |
 | 30 שאילתות, 318 מונחים אסורים (`forbidden_terms`) | `scripts/data/golden_dataset.json` |
-| פרמטרים `RRF k=60`, `STAGE1_LIMIT=25`, `ARM_OVERFETCH=200` | `lib/domain/ingestion/retrievalArms.ts` |
+| פרמטרים `RRF k=60`, `STAGE1_LIMIT=25`, `ARM_OVERFETCH=200` | `lib/domain/retrieval/retrievalArms.ts` |
 | פרמטרים `α=0.5`, ניקוד 0..10, `temperature: 0` | `lib/domain/chat/rerank.ts` |
 | משתני הסביבה `app.user_permission_level` ו-`app.sender_id` | `migrations/004_rls_policies_and_grants.sql`, `lib/core/db.ts` |
 | הגדרת שלושת התפקידים ובלוק הבדיקה העצמית | `migrations/001_extensions_and_roles.sql`, `004_rls_policies_and_grants.sql` |

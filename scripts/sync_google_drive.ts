@@ -71,11 +71,11 @@ import { google, type drive_v3 } from "googleapis";
 
 import { closePool, withRlsTransaction } from "@/lib/core/db";
 import { ADMIN_PERMISSION_LEVEL, type PermissionLevel } from "@/lib/security/auth";
+import { ingestDocument } from "@/lib/domain/ingestion/pipeline";
 import {
   assertMimeMatchesContent,
   extractTextFromUpload,
-  ingestDocument,
-} from "@/lib/domain/ingestion/pipeline";
+} from "@/lib/domain/ingestion/parseIsolate";
 
 // ---------------------------------------------------------------------------
 // Configuration

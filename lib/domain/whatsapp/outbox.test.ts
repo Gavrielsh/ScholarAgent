@@ -13,6 +13,7 @@ import {
 } from "@/lib/domain/whatsapp/outbox";
 
 jest.mock("@/lib/core/db", () => ({
+  postgresCode: jest.requireActual("@/lib/core/db").postgresCode,
   withSenderTransaction: jest.fn(),
   query: jest.fn(),
 }));

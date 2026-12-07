@@ -9,11 +9,10 @@ import { join } from "node:path";
 import { z } from "zod";
 
 import { withRlsTransaction, withUserTransaction } from "@/lib/core/db";
-import type { AccessLevel } from "@/lib/core/db/accessLevel";
+import { isAccessLevel, type AccessLevel } from "@/lib/core/db/accessLevel";
 import { decideApproval, MemoryApprovalStore } from "@/lib/domain/agent/approvals";
 import { acknowledgeCrisis, MemoryCrisisStore } from "@/lib/domain/agent/crisis";
 import {
-  isAccessLevel,
   isRecord,
   isThenable,
   POLICY_ID_PATTERN,
@@ -56,7 +55,7 @@ import { fetchTodayChatHistoryForPhone, findUsersByDisplayName } from "@/lib/dom
 import {
   retrieveSimilarDocuments,
   retrieveSimilarDocumentsBypassRls,
-} from "@/lib/domain/ingestion/retrieval";
+} from "@/lib/domain/retrieval/retrieval";
 import { enqueueHttpUploadJob } from "@/lib/domain/ingestion/worker";
 import { sendWhatsAppTextMessage } from "@/lib/domain/whatsapp/client";
 import { canClassifyAtLevel, listResponderPhones } from "@/lib/security/auth";
@@ -74,8 +73,8 @@ jest.mock("@/lib/domain/whatsapp/client", () => ({
   ...jest.requireActual("@/lib/domain/whatsapp/client"),
   sendWhatsAppTextMessage: jest.fn(),
 }));
-jest.mock("@/lib/domain/ingestion/retrieval", () => ({
-  ...jest.requireActual("@/lib/domain/ingestion/retrieval"),
+jest.mock("@/lib/domain/retrieval/retrieval", () => ({
+  ...jest.requireActual("@/lib/domain/retrieval/retrieval"),
   retrieveSimilarDocuments: jest.fn(),
   retrieveSimilarDocumentsBypassRls: jest.fn(),
 }));

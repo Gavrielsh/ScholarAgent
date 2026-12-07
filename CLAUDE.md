@@ -16,7 +16,7 @@ protect that claim — changing them silently invalidates the thesis results in
 ## Commands
 
 ```sh
-npm test                # jest — 626 tests across 43 suites, no DB or network needed
+npm test                # jest — 686 tests across 45 suites, no DB or network needed
 npx tsc --noEmit        # typecheck (CI runs this before lint and tests)
 npm run lint            # next lint
 npm run migrate         # apply migrations/*.sql in filename order
@@ -80,14 +80,16 @@ app/api/                     Next.js App Router endpoints
 
 lib/core/                    Technology-facing infrastructure, no business rules
   db.ts                      Pools, RLS transactions, hybrid retrieval, RRF
-  db/accessLevel.ts          AccessLevel 0..3 — dependency-free tier contract
-  queue.ts                   BullMQ connection, deadline race, attempt accounting
-  redis.ts                   Redis client. Webhook idempotency is whatsapp_inbox; the old SET NX helpers remain unused by the route.
+  db/accessLevel.ts          AccessLevel 0..3 and isAccessLevel — dependency-free tier contract
+  queue.ts                   BullMQ connection, deadline race, attempt accounting,
+                             lazyQueue / standardWorkerOptions / attachWorkerLogging
+  redis.ts                   Redis client and session values. Webhook idempotency is whatsapp_inbox.
   telemetry.ts               Langfuse tracing (metadata-only spans), RAGAS, DLS,
                              per-model price table → executionCostUsd
   irMetrics.ts               Recall@k, MRR, NDCG for the retrieval benchmark
   logger.ts                  Structured JSON + recursive redaction
-  env.ts  http/fetchWithTimeout.ts  http/readBodyWithLimit.ts
+  env.ts
+  http.ts                    Outbound fetch deadlines + bounded inbound body reads
 
 lib/security/                Cross-cutting, enforced independently of any domain
   auth.ts                    Four-tier RBAC, user registry, phone normalization
@@ -105,18 +107,19 @@ lib/domain/
             tools.ts (policy engine, outranksManagedLevel, typed registry + invoke, six tools,
               production registry, live wiring incl. escalateDistress; RAG baseline stays in
               rag.ts). Dependency flow is one-way: guards <- observability <- approvals <- crisis <- tools,
-            guards.ts (exact 0..3 tier check, readActor, USER_ID_MAX, POLICY_ID_PATTERN)
+            guards.ts (readActor, USER_ID_MAX, POLICY_ID_PATTERN; the 0..3 check is isAccessLevel)
   chat/     agent.ts (lexical intent routing + bounded admin handlers),
-            rag.ts (baseline RAG), llm.ts (all four providers, token usage),
+            rag.ts (baseline RAG + its audit_logs insert), llm.ts (all four providers, token usage),
             rerank.ts (benchmark arm R4 only — the LLM pointwise judge),
             knowledgeGaps.ts, session/ (context.ts holds the ChatMessage type)
-  ingestion/pipeline.ts (chunking, extraction, ingest), embeddings.ts,
-            retrieval.ts, retrievalArms.ts (R1–R5; R5 only when configured),
-            rerankProvider.ts (Cohere or self-hosted Jina; chat default off),
-            worker.ts
+  ingestion/pipeline.ts (ingestDocument), chunking.ts,
+            whatsappDocument.ts (WhatsApp document processor, authorizeSender),
+            httpUpload.ts, uploadJob.ts, parseIsolate.ts,
+            embeddings.ts (incl. paced batch embedding), worker.ts
+  retrieval/ retrieval.ts, retrievalArms.ts (R1–R5; R5 only when configured),
+            rerankProvider.ts (Cohere or self-hosted Jina; chat default off)
   whatsapp/ webhook.ts (parsing/safety), worker.ts (the real work), inbox.ts,
             outbox.ts, dispatch.ts (the live send switch), sweep.ts, client.ts, types.ts
-  admin/    auditLogs.ts
 
 migrations/                  001 identities, 002 corpus, 003 users/chat/ops,
                              004 RLS policies/grants, 005 chat/memory hardening,
@@ -324,7 +327,7 @@ latency to the ACK.
 
 **The only Postgres call in this file is that one inbox insert.** No LLM call
 belongs here. The RBAC gate is a further database round trip, so it lives in
-the ingestion worker (`authorizeSender` in `lib/domain/ingestion/pipeline.ts`).
+the ingestion worker (`authorizeSender` in `lib/domain/ingestion/whatsappDocument.ts`).
 The worker's inbox lease, not a Redis `SET NX`, is what a retried job claims.
 Terminal inbox rows scrub the payload. `reclaim_stale_inbox` and
 `purge_whatsapp_inbox` are migrator-owned definer functions;
@@ -351,7 +354,7 @@ rejected on purpose and a redelivery would not help. Do not turn those into
 
 ## Tests
 
-`npm test` is the baseline: **626 tests, 43 suites, all passing**, in roughly
+`npm test` is the baseline: **686 tests, 45 suites, all passing**, in roughly
 a few seconds (about 20 on a cold run). The suite needs no database, no Redis and no network — every
 external dependency is faked. Keep it that way; a test that needs
 `docker compose up` will not run as part of `npm test`.
@@ -359,13 +362,14 @@ external dependency is faked. Keep it that way; a test that needs
 ```
 lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterativeScan, hebrewLexical, db.parentChunks (incl. reconcile backfill),
                       irMetrics, queue, workerLease, telemetry (incl. cost pricing + metadata-only traces),
-                      logger (redaction), http/readBodyWithLimit
+                      logger (redaction), http
 lib/security/         auth, crypto, guardrails (incl. the tiered distress reply)
 lib/domain/agent/     approvals (incl. Postgres store), crisis (incl. Postgres store), observability,
                       tools (incl. guards, distress alerts, and live wiring)
 lib/domain/chat/      agent, answerChecks, knowledgeGaps, llm, prompt, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
-                      parseIsolate, uploadJob, worker, rerankProvider
+                      httpUpload, parseIsolate, uploadJob, worker
+lib/domain/retrieval/ rerankProvider
 app/api/upload/       route (202 accept + job status)
 lib/domain/whatsapp/  webhook, worker, inbox, outbox, dispatch, sweep
 migrations/           checksum
@@ -457,7 +461,7 @@ module boundaries on purpose.
   verbatim text is `commandText`: it goes only into that direct WhatsApp send,
   never into a log, a row, or the model.
 - **Retrieval arms share one code path.** R1–R5 in
-  `lib/domain/ingestion/retrievalArms.ts` go through the same `executeRetrieval`
+  `lib/domain/retrieval/retrievalArms.ts` go through the same `executeRetrieval`
   in `lib/core/db.ts`. R1–R3 differ by `strategy`; R4 and R5 share hybrid
   retrieval and differ only in the second stage. The query embedding is
   computed once and shared. That de-confounding is what makes the benchmark
@@ -472,7 +476,7 @@ module boundaries on purpose.
   (`lib/domain/chat/rerank.ts`).
 - **Reconcile mirrors live ingestion.** `scripts/reconcile_documents.ts` builds
   its rows with `planParentChildChunks` and `buildParentChildRecords` from
-  `pipeline.ts` — the same helpers HTTP upload and WhatsApp ingestion use — so a
+  `chunking.ts` — the same helpers HTTP upload and WhatsApp ingestion use — so a
   repaired document gets 1400/400 (overlap 60) parent/child chunks and contextual
   headers. `backfillDocumentChunks` persists the hierarchy with deterministic
   ids (parents and children are keyed apart) and the shared `resolveParentIds`

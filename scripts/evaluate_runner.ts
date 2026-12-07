@@ -46,7 +46,7 @@ import {
   type UserContext,
 } from "@/lib/security/auth";
 import { assertCorpusEmbeddingIdentity } from "@/lib/core/db";
-import { isHttpTimeoutError } from "@/lib/core/http/fetchWithTimeout";
+import { isHttpTimeoutError } from "@/lib/core/http";
 import { currentEmbeddingIdentity } from "@/lib/domain/ingestion/embeddings";
 import { runBaselineRagCore } from "@/lib/domain/chat/rag";
 import {
@@ -76,7 +76,7 @@ import {
   retrieveSimilarDocuments,
   retrieveSimilarDocumentsBypassRls,
   type SimilarDocument,
-} from "@/lib/domain/ingestion/retrieval";
+} from "@/lib/domain/retrieval/retrieval";
 import type { QueryCategory } from "./data/golden_dataset";
 import { parseDatasetArgs } from "./data/evalArgs";
 import { loadEvalRun, type EvalRunRecord } from "./data/loadEvalRun";

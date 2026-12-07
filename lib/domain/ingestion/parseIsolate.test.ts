@@ -9,12 +9,15 @@ import {
   DocumentParseError,
   DOCX_MAX_ENTRIES,
   extractTextFromUpload,
+  PARSE_MAX_INPUT_BYTES,
+  PARSE_MAX_OUTPUT_CHARS,
+  parserChildEnv,
   resolveParseChildScript,
   spawnParseChild,
 } from "@/lib/domain/ingestion/parseIsolate";
 
 const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-const PROBE = path.join(process.cwd(), "lib", "domain", "ingestion", "parseProbe.mjs");
+const PROBE = path.join(process.cwd(), "test", "fixtures", "parseProbe.mjs");
 
 function minimalPdf(marker: string): Buffer {
   const stream = `BT /F1 24 Tf 20 100 Td (${marker}) Tj ET\n`;
@@ -354,5 +357,45 @@ describe("resolveParseChildScript", () => {
     setNodeEnv("test");
     process.env.PARSE_CHILD_SCRIPT = hang;
     expect(resolveParseChildScript(outside)).toBe(outside);
+  });
+});
+
+// parseChild.mjs must not import the application, so it keeps its own copies of
+// the caps and the env allow-list. These tests read its source to keep the two
+// sides from drifting apart.
+describe("parseChild.mjs parity with parseIsolate.ts", () => {
+  const childSource = fs.readFileSync(
+    path.join(process.cwd(), "lib", "domain", "ingestion", "parseChild.mjs"),
+    "utf8"
+  );
+
+  function childNumericConstant(name: string): number {
+    const match = childSource.match(new RegExp(`^const ${name} = ([0-9_*\\s]+);`, "m"));
+    if (!match) throw new Error(`${name} not found in parseChild.mjs`);
+    return match[1]
+      .split("*")
+      .map((factor) => Number(factor.replace(/_/g, "").trim()))
+      .reduce((product, factor) => product * factor, 1);
+  }
+
+  function childKeepEnv(): Set<string> {
+    const match = childSource.match(/const KEEP_ENV = new Set\(\[([\s\S]*?)\]\);/);
+    if (!match) throw new Error("KEEP_ENV not found in parseChild.mjs");
+    return new Set([...match[1].matchAll(/"([A-Z_]+)"/g)].map((m) => m[1]));
+  }
+
+  it("uses the same input-byte ceiling", () => {
+    expect(childNumericConstant("HARD_MAX_INPUT_BYTES")).toBe(PARSE_MAX_INPUT_BYTES);
+  });
+
+  it("uses the same output-character ceiling", () => {
+    expect(childNumericConstant("HARD_MAX_OUTPUT_CHARS")).toBe(PARSE_MAX_OUTPUT_CHARS);
+  });
+
+  it("keeps every variable the parent passes to the child", () => {
+    const keep = childKeepEnv();
+    const passed = Object.keys(parserChildEnv());
+    expect(passed.length).toBeGreaterThan(0);
+    for (const name of passed) expect(keep.has(name.toUpperCase())).toBe(true);
   });
 });

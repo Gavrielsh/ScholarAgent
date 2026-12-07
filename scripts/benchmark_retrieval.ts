@@ -66,8 +66,8 @@ import {
   STAGE1_LIMIT,
   type ArmId,
   type EmbeddedQuery,
-} from "@/lib/domain/ingestion/retrievalArms";
-import { readCrossEncoderConfig } from "@/lib/domain/ingestion/rerankProvider";
+} from "@/lib/domain/retrieval/retrievalArms";
+import { readCrossEncoderConfig } from "@/lib/domain/retrieval/rerankProvider";
 import { PERMISSION_ROLE } from "@/lib/security/auth";
 import { parseDatasetArgs } from "./data/evalArgs";
 import { loadEvalRun, type EvalRunRecord } from "./data/loadEvalRun";

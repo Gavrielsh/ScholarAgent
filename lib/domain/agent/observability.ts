@@ -1,8 +1,8 @@
 // Agent observability: sanitized in-process spans, the operational snapshot
 // built from them, and the aggregate organizational report.
 
-import type { AccessLevel } from "@/lib/core/db/accessLevel";
-import { isAccessLevel, POLICY_ID_PATTERN } from "@/lib/domain/agent/guards";
+import { isAccessLevel, type AccessLevel } from "@/lib/core/db/accessLevel";
+import { POLICY_ID_PATTERN } from "@/lib/domain/agent/guards";
 
 // ---------------------------------------------------------------------------
 // Span recording

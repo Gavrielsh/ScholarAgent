@@ -31,10 +31,10 @@
  * the generic plumbing belongs in lib/core/queue.ts.
  */
 
-import { Queue, Worker } from "bullmq";
+import { Worker, type Queue } from "bullmq";
 
 import { withSenderTransaction } from "@/lib/core/db";
-import { getQueueConnection, lockGraceMs, runWithDeadline, stalledIntervalMs } from "@/lib/core/queue";
+import { lazyQueue, runWithDeadline, standardWorkerOptions } from "@/lib/core/queue";
 import { parsePositiveInt } from "@/lib/core/env";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { redactPhone } from "@/lib/security/auth";
@@ -73,7 +73,17 @@ export interface MemorySummarizationJob {
 // Queue
 // -------------------------------------------------------------------------
 
-let memoryQueue: Queue<MemorySummarizationJob> | null = null;
+const memoryQueue = lazyQueue<MemorySummarizationJob>(MEMORY_SUMMARIZATION_QUEUE_NAME, () => ({
+  attempts: parsePositiveInt(process.env.MEMORY_JOB_ATTEMPTS, DEFAULT_JOB_ATTEMPTS),
+  backoff: { type: "exponential", delay: DEFAULT_BACKOFF_MS },
+  // Completed jobs are not kept. With a retained completed job, a custom
+  // jobId makes every later add() for the same sender a silent no-op, so a
+  // sender's memory would be refreshed exactly once. (Coalescing now uses
+  // `deduplication`, which ends when the job does — see
+  // maybeEnqueueMemorySummarization — so nothing here relies on retention.)
+  removeOnComplete: true,
+  removeOnFail: { count: 100 },
+}));
 
 /**
  * Per-sender coalescing key, passed to BullMQ as the deduplication id.
@@ -85,30 +95,11 @@ export function memorySummarizationJobId(senderId: string): string {
 }
 
 export function getMemorySummarizationQueue(): Queue<MemorySummarizationJob> {
-  if (!memoryQueue) {
-    memoryQueue = new Queue<MemorySummarizationJob>(MEMORY_SUMMARIZATION_QUEUE_NAME, {
-      connection: getQueueConnection(),
-      defaultJobOptions: {
-        attempts: parsePositiveInt(process.env.MEMORY_JOB_ATTEMPTS, DEFAULT_JOB_ATTEMPTS),
-        backoff: { type: "exponential", delay: DEFAULT_BACKOFF_MS },
-        // Completed jobs are not kept. With a retained completed job, a custom
-        // jobId makes every later add() for the same sender a silent no-op, so a
-        // sender's memory would be refreshed exactly once. (Coalescing now uses
-        // `deduplication`, which ends when the job does — see
-        // maybeEnqueueMemorySummarization — so nothing here relies on retention.)
-        removeOnComplete: true,
-        removeOnFail: { count: 100 },
-      },
-    });
-  }
-  return memoryQueue;
+  return memoryQueue.get();
 }
 
 export async function closeMemorySummarizationQueue(): Promise<void> {
-  if (!memoryQueue) return;
-  const queue = memoryQueue;
-  memoryQueue = null;
-  await queue.close();
+  await memoryQueue.close();
 }
 
 /**
@@ -369,13 +360,7 @@ export function createMemorySummarizationWorker(): Worker<MemorySummarizationJob
         await runMemorySummarization(job.data, signal);
       });
     },
-    {
-      connection: getQueueConnection(),
-      concurrency,
-      // The lock must outlive the job deadline. Defaults stay at 30s.
-      lockDuration: jobTimeoutMs + lockGraceMs(),
-      stalledInterval: stalledIntervalMs(),
-    }
+    standardWorkerOptions({ concurrency, jobTimeoutMs })
   );
 
   worker.on("failed", (job, err) => {

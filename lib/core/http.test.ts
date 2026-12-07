@@ -2,7 +2,7 @@ import {
   PayloadTooLargeError,
   readRequestBodyWithLimit,
   requestFromLimitedBody,
-} from "@/lib/core/http/readBodyWithLimit";
+} from "@/lib/core/http";
 
 function post(body: string, headers?: Record<string, string>): Request {
   return new Request("http://localhost/test", {

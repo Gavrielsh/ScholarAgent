@@ -19,3 +19,11 @@ export const MAX_PRIVILEGE_LEVEL: AccessLevel = 0;
 
 /** Least privileged level still permitted to write to the corpus. */
 export const MIN_CORPUS_WRITE_LEVEL: AccessLevel = 1;
+
+/**
+ * The one tier check: true only for exactly 0, 1, 2 or 3. `-1`, `1.5`, `"1"`
+ * and `null` all fail, where a raw `<=` comparison would let some through.
+ */
+export function isAccessLevel(value: unknown): value is AccessLevel {
+  return value === 0 || value === 1 || value === 2 || value === 3;
+}

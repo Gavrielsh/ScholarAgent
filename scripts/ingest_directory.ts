@@ -39,7 +39,8 @@ import path from "path";
 import dotenv from "dotenv";
 dotenv.config({ path: ".env.local" });
 
-import { extractTextFromUpload, ingestDocument } from "@/lib/domain/ingestion/pipeline";
+import { ingestDocument } from "@/lib/domain/ingestion/pipeline";
+import { extractTextFromUpload } from "@/lib/domain/ingestion/parseIsolate";
 import { closePool } from "@/lib/core/db";
 import type { PermissionLevel } from "@/lib/security/auth";
 
@@ -185,8 +186,7 @@ async function processDirectory(currentPath: string): Promise<void> {
       });
 
       console.log(
-        `[OK]   ${relativePath} → document_id=${result.documentId}  chunks=${result.chunkCount}` +
-        (result.failures.length > 0 ? `  (${result.failures.length} chunk failures)` : "")
+        `[OK]   ${relativePath} → document_id=${result.documentId}  chunks=${result.chunkCount}`
       );
     } catch (err) {
       failedFiles.push(relativePath);

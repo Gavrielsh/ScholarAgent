@@ -6,7 +6,7 @@
 // its own sender's rows. Reclaim, release, and purge are SECURITY DEFINER
 // functions executed as scholaragent_runtime — the app role cannot call them.
 
-import { query, withSenderTransaction } from "@/lib/core/db";
+import { postgresCode, query, withSenderTransaction } from "@/lib/core/db";
 import { logWarn } from "@/lib/core/logger";
 import type { DeliveryResult } from "@/lib/domain/whatsapp/outbox";
 import { TerminalNotifyError, UserNotifiedFailureError } from "@/lib/core/queue";
@@ -54,16 +54,6 @@ export class InboxFloodError extends Error {
     this.name = "InboxFloodError";
     this.scope = scope;
   }
-}
-
-interface PostgresErrorShape {
-  code?: unknown;
-}
-
-function postgresCode(err: unknown): string | undefined {
-  if (typeof err !== "object" || err === null || !("code" in err)) return undefined;
-  const code = (err as PostgresErrorShape).code;
-  return typeof code === "string" ? code : undefined;
 }
 
 function asRecord(payload: unknown): Record<string, unknown> {

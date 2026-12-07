@@ -5,22 +5,23 @@
 // the connection factory, the deadline race, the attempt accounting — lives in
 // lib/core/queue.ts.
 
-import { Queue, Worker } from "bullmq";
+import { Worker, type Queue } from "bullmq";
 import {
+  attachWorkerLogging,
   currentAttempt,
-  getQueueConnection,
   JobTimeoutError,
+  lazyQueue,
   lockGraceMs,
-  stalledIntervalMs,
   maxAttempts,
   runWithDeadline,
+  standardWorkerOptions,
   UserNotifiedFailureError,
 } from "@/lib/core/queue";
 import { parsePositiveInt } from "@/lib/core/env";
 import { WHATSAPP_INCOMING_QUEUE_NAME, type ParsedInboundEvent } from "@/lib/domain/whatsapp/types";
-import { logError, logInfo, logWarn } from "@/lib/core/logger";
+import { logError, logInfo } from "@/lib/core/logger";
 import { redactPhone } from "@/lib/security/auth";
-import { isAbortError } from "@/lib/core/http/fetchWithTimeout";
+import { isAbortError } from "@/lib/core/http";
 import { markMessageReadAndTyping, startTypingKeepAlive } from "@/lib/domain/whatsapp/client";
 import { chatEventFromInbox, runInboxJob, type InboxJobRef } from "@/lib/domain/whatsapp/inbox";
 import { processIncomingMessage } from "@/lib/domain/whatsapp/webhook";
@@ -32,7 +33,12 @@ import { processIncomingMessage } from "@/lib/domain/whatsapp/webhook";
 const DEFAULT_JOB_ATTEMPTS = 5;
 const DEFAULT_BACKOFF_MS = 2_000;
 
-let incomingQueue: Queue<InboxJobRef> | null = null;
+const incomingQueue = lazyQueue<InboxJobRef>(WHATSAPP_INCOMING_QUEUE_NAME, () => ({
+  attempts: parsePositiveInt(process.env.WHATSAPP_INCOMING_JOB_ATTEMPTS, DEFAULT_JOB_ATTEMPTS),
+  backoff: { type: "exponential", delay: DEFAULT_BACKOFF_MS },
+  removeOnComplete: { count: 1_000 },
+  removeOnFail: { count: 5_000 },
+}));
 
 /**
  * BullMQ rejects custom job ids containing a colon. Mirror the document queue
@@ -44,21 +50,7 @@ export function whatsappIncomingJobId(messageId: string): string {
 }
 
 export function getWhatsAppIncomingQueue(): Queue<InboxJobRef> {
-  if (!incomingQueue) {
-    incomingQueue = new Queue<InboxJobRef>(WHATSAPP_INCOMING_QUEUE_NAME, {
-      connection: getQueueConnection(),
-      defaultJobOptions: {
-        attempts: parsePositiveInt(
-          process.env.WHATSAPP_INCOMING_JOB_ATTEMPTS,
-          DEFAULT_JOB_ATTEMPTS
-        ),
-        backoff: { type: "exponential", delay: DEFAULT_BACKOFF_MS },
-        removeOnComplete: { count: 1_000 },
-        removeOnFail: { count: 5_000 },
-      },
-    });
-  }
-  return incomingQueue;
+  return incomingQueue.get();
 }
 
 export async function enqueueWhatsAppInboxJob(ref: InboxJobRef): Promise<string> {
@@ -85,10 +77,7 @@ export async function enqueueWhatsAppIncomingMessage(
 }
 
 export async function closeWhatsAppIncomingQueue(): Promise<void> {
-  if (!incomingQueue) return;
-  const queue = incomingQueue;
-  incomingQueue = null;
-  await queue.close();
+  await incomingQueue.close();
 }
 
 // -------------------------------------------------------------------------
@@ -153,18 +142,11 @@ export function createWhatsAppIncomingWorker(): Worker<InboxJobRef> {
         });
       });
     },
-    {
-      connection: getQueueConnection(),
+    standardWorkerOptions({
       concurrency,
-      limiter: {
-        max: rateLimitMax,
-        duration: rateLimitDurationMs,
-      },
-      // The lock must outlive the job deadline. Defaults stay at 30s; tests
-      // may shorten both so a killed process's lock expires quickly.
-      lockDuration: jobTimeoutMs + lockGraceMs(),
-      stalledInterval: stalledIntervalMs(),
-    }
+      jobTimeoutMs,
+      limiter: { max: rateLimitMax, duration: rateLimitDurationMs },
+    })
   );
 
   worker.on("completed", (job) => {
@@ -202,14 +184,9 @@ export function createWhatsAppIncomingWorker(): Worker<InboxJobRef> {
     });
   });
 
-  worker.on("error", (err) => {
-    // Connection-level problems (Redis down, auth failure). Without this handler
-    // BullMQ emits on an EventEmitter with no listener, which crashes the process.
-    logError("whatsapp_worker_error", err);
-  });
-
-  worker.on("stalled", (jobId) => {
-    logWarn("whatsapp_queue_job_stalled", "Job lock expired and was reclaimed.", { jobId });
+  attachWorkerLogging(worker, {
+    error: "whatsapp_worker_error",
+    stalled: "whatsapp_queue_job_stalled",
   });
 
   logInfo("whatsapp_worker_config", "WhatsApp worker initialised.", {

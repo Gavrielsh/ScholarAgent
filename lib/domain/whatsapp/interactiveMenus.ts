@@ -5,6 +5,7 @@
  * row is never delivered as raw JSON.
  */
 
+import { isAccessLevel } from "@/lib/core/db/accessLevel";
 import { sendWhatsAppInteractiveButtons, type InteractiveButton } from "@/lib/domain/whatsapp/client";
 import { isAdminRole, type PermissionLevel } from "@/lib/security/auth";
 
@@ -38,7 +39,7 @@ export function parseInteractiveMenu(body: string): InteractiveMenu {
   if (menu === "l0_history") return { menu: "l0_history" };
   if (menu === "user_admin") {
     const level = (parsed as { level?: unknown }).level;
-    if (level !== 0 && level !== 1 && level !== 2 && level !== 3) {
+    if (!isAccessLevel(level)) {
       throw new Error("interactive_menu_invalid");
     }
     return { menu: "user_admin", level };

@@ -14,6 +14,7 @@ import type { AccessLevel } from "@/lib/core/db/accessLevel";
 import type { ApprovalQueryClient, ApprovalTransaction } from "@/lib/domain/agent/approvals";
 import { isThenable, readActor } from "@/lib/domain/agent/guards";
 import { type AgentTelemetry, safeRecord } from "@/lib/domain/agent/observability";
+import { isElevatedRole } from "@/lib/security/auth";
 
 // ---------------------------------------------------------------------------
 // Contract and responder actions
@@ -86,7 +87,7 @@ async function runResponderAction(
 ): Promise<CrisisActionResult> {
   const responder = readActor(responderCtx);
   if (!responder) return { ok: false, code: "INVALID_CONTEXT" };
-  if (responder.permissionLevel > 1) return { ok: false, code: "RESPONDER_FORBIDDEN" };
+  if (!isElevatedRole(responder.permissionLevel)) return { ok: false, code: "RESPONDER_FORBIDDEN" };
   try {
     const pending = action === "acknowledge" ? store.acknowledge(escalationId, responder) : store.resolve(escalationId, responder);
     const result = isThenable(pending) ? await pending : pending;
@@ -198,7 +199,7 @@ export class MemoryCrisisStore implements CrisisStore {
     responder: { userId: string; permissionLevel: AccessLevel },
     action: ResponderAction
   ): CrisisActionResult {
-    if (responder.permissionLevel > 1) return { ok: false, code: "RESPONDER_FORBIDDEN" };
+    if (!isElevatedRole(responder.permissionLevel)) return { ok: false, code: "RESPONDER_FORBIDDEN" };
     const row = this.records.get(escalationId);
     const from: CrisisStatus = action === "acknowledge" ? "open" : "acknowledged";
     if (!row || row.requesterUserId === responder.userId || row.status !== from) {

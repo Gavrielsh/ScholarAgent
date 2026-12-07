@@ -12,7 +12,7 @@ import { parsePositiveInt } from "@/lib/core/env";
 import {
   isPayloadTooLargeError,
   readRequestBodyWithLimit,
-} from "@/lib/core/http/readBodyWithLimit";
+} from "@/lib/core/http";
 import { enqueueDocumentIngestion } from "@/lib/domain/ingestion/worker";
 import {
   chatInboxPayload,

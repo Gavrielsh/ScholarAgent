@@ -3,7 +3,7 @@
 // A failure to start the parser, or an embedding/database failure, releases
 // the row so BullMQ can retry until the attempt budget is spent.
 
-import { isAbortError } from "@/lib/core/http/fetchWithTimeout";
+import { isAbortError } from "@/lib/core/http";
 import { logError, logWarn } from "@/lib/core/logger";
 import { UploadJobTerminalError } from "@/lib/core/queue";
 import {
@@ -12,12 +12,13 @@ import {
   lookupUserById,
   type PermissionLevel,
 } from "@/lib/security/auth";
+import { DocumentLimitError, ingestDocument } from "@/lib/domain/ingestion/pipeline";
+import type { DocumentIngestionContext } from "@/lib/domain/ingestion/whatsappDocument";
 import {
-  DocumentLimitError,
-  ingestDocument,
-  type DocumentIngestionContext,
-} from "@/lib/domain/ingestion/pipeline";
-import { DocumentParseError, extractTextFromUpload } from "@/lib/domain/ingestion/parseIsolate";
+  DocumentParseError,
+  extractTextFromUpload,
+  isSizeParseCode,
+} from "@/lib/domain/ingestion/parseIsolate";
 import {
   claimUploadJob,
   completeUploadJob,
@@ -40,7 +41,7 @@ class UploadInputError extends Error {
 
 function parseErrorCode(code: DocumentParseError["code"]): UploadErrorCode {
   if (code === "unsupported") return "unsupported";
-  if (code === "too-large" || code === "output-cap" || code === "zip-bomb") return "too_large";
+  if (isSizeParseCode(code)) return "too_large";
   return "extraction_failed";
 }
 

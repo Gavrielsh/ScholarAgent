@@ -88,9 +88,8 @@ let redisClient: Redis | null = null;
 
 function createRedisClient(): Redis {
   const settings = resolveRedisConnection();
-  // Finite retries: this client is used by the webhook claim path and admin
-  // session flags. `maxRetriesPerRequest: null` is reserved for BullMQ
-  // (lib/core/queue.ts) so a hung SET NX cannot block Meta's ACK window.
+  // Finite retries: this client holds admin session flags.
+  // `maxRetriesPerRequest: null` is reserved for BullMQ (lib/core/queue.ts).
   const client = new Redis(settings.url, {
     ...ioredisAuthOptions(settings),
     maxRetriesPerRequest: 3,
@@ -107,7 +106,7 @@ function createRedisClient(): Redis {
   return client;
 }
 
-/** Shared Redis connection for idempotency keys and admin session flags. */
+/** Shared Redis connection for admin session flags. */
 export function getRedisClient(): Redis {
   if (!redisClient) {
     redisClient = createRedisClient();
@@ -120,42 +119,6 @@ export async function closeRedisClient(): Promise<void> {
   const client = redisClient;
   redisClient = null;
   await client.quit();
-}
-
-// ---------------------------------------------------------------------------
-// WhatsApp message idempotency
-// ---------------------------------------------------------------------------
-
-const KEY_PREFIX = "wa:idempotency:";
-const TTL_SECONDS = 30 * 60;
-
-function idempotencyKey(messageId: string): string {
-  return `${KEY_PREFIX}${messageId}`;
-}
-
-/**
- * Atomically claims a WhatsApp message id for processing (SET NX + TTL).
- *
- * The webhook no longer calls this. whatsapp_inbox.message_id is the accept
- * record. The helpers stay because the Redis ACL still allows sa_web to write
- * wa:idempotency:*, and removing that pattern is a separate change.
- *
- * Returns true when this instance won the claim; false if already claimed or processed.
- */
-export async function tryClaimWhatsAppMessage(messageId: string): Promise<boolean> {
-  const result = await getRedisClient().set(
-    idempotencyKey(messageId),
-    "1",
-    "EX",
-    TTL_SECONDS,
-    "NX"
-  );
-  return result === "OK";
-}
-
-/** Releases a claim so BullMQ retries or a failed enqueue can be retried by Meta. */
-export async function releaseWhatsAppMessageClaim(messageId: string): Promise<void> {
-  await getRedisClient().del(idempotencyKey(messageId));
 }
 
 // ---------------------------------------------------------------------------

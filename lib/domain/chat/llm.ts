@@ -13,7 +13,7 @@ import {
   parseJsonBody,
   type FetchWithTimeoutOptions,
   type HttpTextResponse,
-} from "@/lib/core/http/fetchWithTimeout";
+} from "@/lib/core/http";
 import { logWarn } from "@/lib/core/logger";
 import { parsePositiveInt } from "@/lib/core/env";
 import type { LlmUsage } from "@/lib/core/telemetry";

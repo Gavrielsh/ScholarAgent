@@ -4,23 +4,24 @@
 // handler are domain concerns. Only the generic plumbing they build on lives in
 // lib/core/queue.ts.
 //
-// IMPORTANT: this file must NOT import lib/domain/ingestion/pipeline.ts at the
-// top level. The producer half (enqueueDocumentIngestion) is imported by
+// IMPORTANT: this file must NOT import lib/domain/ingestion/whatsappDocument.ts
+// at the top level. The producer half (enqueueDocumentIngestion) is imported by
 // app/api/whatsapp/webhook/route.ts, and a static edge from here to the pipeline
 // puts pdf-parse/pdfjs-dist into that route's bundle, where webpack's transform
 // breaks it ("Object.defineProperty called on non-object") and the route fails
 // to compile. The consumer half loads the pipeline dynamically, inside the job
 // processor, so only a process that actually runs jobs ever resolves it.
 
-import { Queue, Worker } from "bullmq";
+import { Worker, type Queue } from "bullmq";
 import {
+  attachWorkerLogging,
   currentAttempt,
-  getQueueConnection,
   JobTimeoutError,
+  lazyQueue,
   lockGraceMs,
-  stalledIntervalMs,
   maxAttempts,
   runWithDeadline,
+  standardWorkerOptions,
   UploadJobTerminalError,
   UserNotifiedFailureError,
 } from "@/lib/core/queue";
@@ -29,7 +30,7 @@ import {
   DOCUMENT_INGESTION_QUEUE_NAME,
   type ParsedInboundDocumentEvent,
 } from "@/lib/domain/whatsapp/types";
-import { isAbortError } from "@/lib/core/http/fetchWithTimeout";
+import { isAbortError } from "@/lib/core/http";
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import { redactPhone } from "@/lib/security/auth";
 import { markMessageReadAndTyping } from "@/lib/domain/whatsapp/client";
@@ -69,24 +70,15 @@ export function isHttpUploadJob(data: DocumentQueueJob): data is HttpUploadJobRe
   return "source" in data && data.source === "http" && typeof data.uploadJobId === "string";
 }
 
-let ingestionQueue: Queue<DocumentQueueJob> | null = null;
+const ingestionQueue = lazyQueue<DocumentQueueJob>(DOCUMENT_INGESTION_QUEUE_NAME, () => ({
+  attempts: parsePositiveInt(process.env.DOCUMENT_INGESTION_JOB_ATTEMPTS, DEFAULT_JOB_ATTEMPTS),
+  backoff: { type: "exponential", delay: DEFAULT_BACKOFF_MS },
+  removeOnComplete: { count: 1_000 },
+  removeOnFail: { count: 5_000 },
+}));
 
 function getDocumentIngestionQueue(): Queue<DocumentQueueJob> {
-  if (!ingestionQueue) {
-    ingestionQueue = new Queue<DocumentQueueJob>(DOCUMENT_INGESTION_QUEUE_NAME, {
-      connection: getQueueConnection(),
-      defaultJobOptions: {
-        attempts: parsePositiveInt(
-          process.env.DOCUMENT_INGESTION_JOB_ATTEMPTS,
-          DEFAULT_JOB_ATTEMPTS
-        ),
-        backoff: { type: "exponential", delay: DEFAULT_BACKOFF_MS },
-        removeOnComplete: { count: 1_000 },
-        removeOnFail: { count: 5_000 },
-      },
-    });
-  }
-  return ingestionQueue;
+  return ingestionQueue.get();
 }
 
 /**
@@ -97,7 +89,7 @@ function getDocumentIngestionQueue(): Queue<DocumentQueueJob> {
  * because it sanitised the vendor id and then prefixed it with `doc:`, so every
  * document enqueue threw, the webhook answered 503, and Meta retried the
  * delivery until it gave up. The underscore separator is the entire fix; the
- * regression test in documentIngestionQueue.test.ts pins it.
+ * regression test in worker.test.ts pins it.
  */
 export function documentIngestionJobId(messageId: string): string {
   return `doc_${messageId.replace(/:/g, "_")}`;
@@ -197,10 +189,7 @@ export async function enqueueDocumentIngestion(
 }
 
 export async function closeDocumentIngestionQueue(): Promise<void> {
-  if (!ingestionQueue) return;
-  const queue = ingestionQueue;
-  ingestionQueue = null;
-  await queue.close();
+  await ingestionQueue.close();
 }
 
 // -------------------------------------------------------------------------
@@ -297,21 +286,17 @@ export function createDocumentIngestionWorker(): Worker<DocumentQueueJob> {
           // Loaded here rather than at module scope: see the note at the top of
           // this file. Node caches the module, so only the first job on this
           // process pays for resolving it.
-          const { processDocumentIngestion } = await import("@/lib/domain/ingestion/pipeline");
+          const { processDocumentIngestion } = await import("@/lib/domain/ingestion/whatsappDocument");
 
           return await processDocumentIngestion(event, { attempt, maxAttempts: attempts, signal });
         });
       });
     },
-    {
-      connection: getQueueConnection(),
+    standardWorkerOptions({
       concurrency,
+      jobTimeoutMs,
       limiter: { max: rateLimitMax, duration: rateLimitDurationMs },
-      // The lock must outlive the job deadline. Defaults stay at 30s; tests
-      // may shorten both so a killed process's lock expires quickly.
-      lockDuration: jobTimeoutMs + lockGraceMs(),
-      stalledInterval: stalledIntervalMs(),
-    }
+    })
   );
 
   worker.on("completed", (job) => {
@@ -344,14 +329,9 @@ export function createDocumentIngestionWorker(): Worker<DocumentQueueJob> {
     });
   });
 
-  worker.on("error", (err) => {
-    // Connection-level problems (Redis down, auth failure). Without this handler
-    // BullMQ emits on an EventEmitter with no listener, which crashes the process.
-    logError("document_worker_error", err);
-  });
-
-  worker.on("stalled", (jobId) => {
-    logWarn("document_queue_job_stalled", "Job lock expired and was reclaimed.", { jobId });
+  attachWorkerLogging(worker, {
+    error: "document_worker_error",
+    stalled: "document_queue_job_stalled",
   });
 
   logInfo("document_worker_config", "Document ingestion worker initialised.", {

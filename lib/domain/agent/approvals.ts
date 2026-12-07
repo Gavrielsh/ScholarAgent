@@ -1,13 +1,15 @@
 // Human-in-the-loop approval lifecycle: canonical input hashing, the
 // approval rules, the ApprovalStore contract, and its memory and Postgres stores.
 
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { QueryResultRow } from "pg";
 
 import { withUserTransaction } from "@/lib/core/db";
-import type { AccessLevel } from "@/lib/core/db/accessLevel";
-import { isAccessLevel, isRecord, isThenable, readActor } from "@/lib/domain/agent/guards";
+import { isAccessLevel, type AccessLevel } from "@/lib/core/db/accessLevel";
+import { isRecord, isThenable, readActor } from "@/lib/domain/agent/guards";
 import { type AgentTelemetry, safeRecord } from "@/lib/domain/agent/observability";
+import { isAdminRole } from "@/lib/security/auth";
+import { timingSafeStringEqual } from "@/lib/security/crypto";
 
 // ---------------------------------------------------------------------------
 // Approval gate: hashing, rules, decisions, in-memory store
@@ -109,12 +111,6 @@ export function actionNeedsApproval(tool: string, input: unknown): boolean {
   return false;
 }
 
-function sameHash(left: string, right: string): boolean {
-  const a = Buffer.from(left);
-  const b = Buffer.from(right);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
 /**
  * Only a different L0 may approve or deny. L1–L3 are rejected before the
  * store is read, so a guess cannot reveal that a row exists.
@@ -128,7 +124,7 @@ export async function decideApproval(
 ): Promise<DecideResult> {
   const approver = readActor(approverCtx);
   if (!approver) return { ok: false, code: "INVALID_CONTEXT" };
-  if (approver.permissionLevel !== 0) return { ok: false, code: "APPROVER_FORBIDDEN" };
+  if (!isAdminRole(approver.permissionLevel)) return { ok: false, code: "APPROVER_FORBIDDEN" };
   try {
     const decided = store.decide(approvalId, approver, decision);
     const result = isThenable(decided) ? await decided : decided;
@@ -231,7 +227,7 @@ export class MemoryApprovalStore implements ApprovalStore {
     if (
       row.toolName !== binding.toolName ||
       row.requesterPermissionLevel !== binding.requesterPermissionLevel ||
-      !sameHash(row.inputHash, binding.inputHash)
+      !timingSafeStringEqual(row.inputHash, binding.inputHash)
     ) {
       return { ok: false, code: "APPROVAL_MISMATCH" };
     }

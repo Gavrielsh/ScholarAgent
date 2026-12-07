@@ -35,11 +35,11 @@ import {
   rerankDocuments,
   type CrossEncoderEnv,
   type RerankMode,
-} from "@/lib/domain/ingestion/rerankProvider";
+} from "@/lib/domain/retrieval/rerankProvider";
 import type { RagasJudgeFactory } from "@/lib/core/telemetry";
 import type { PermissionLevel } from "@/lib/security/auth";
 
-export const ARM_IDS = [
+const ARM_IDS = [
   "R1_sparse",
   "R2_dense",
   "R3_hybrid_rrf",
@@ -65,7 +65,7 @@ export function activeArmIds(env?: CrossEncoderEnv): readonly ArmId[] {
 export const STAGE1_LIMIT = 25;
 
 /** Each leg's DB fetch cap, identical across arms. */
-export const ARM_OVERFETCH = 200;
+const ARM_OVERFETCH = 200;
 
 export const RRF_K = 60;
 

@@ -29,7 +29,7 @@
 
 import { readFile } from "node:fs/promises";
 import type { RelevanceGrade } from "@/lib/core/irMetrics";
-import type { ArmId } from "@/lib/domain/ingestion/retrievalArms";
+import type { ArmId } from "@/lib/domain/retrieval/retrievalArms";
 
 /** One line of qrels.jsonl. */
 export interface QrelCandidate {

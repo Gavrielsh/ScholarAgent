@@ -13,11 +13,11 @@ import {
   type PermissionLevel,
   type UserContext,
 } from "@/lib/security/auth";
-import { insertRagAuditLog } from "@/lib/domain/admin/auditLogs";
+import { withAppRoleTransaction } from "@/lib/core/db";
 import {
   retrieveSimilarDocuments,
   type SimilarDocument,
-} from "@/lib/domain/ingestion/retrieval";
+} from "@/lib/domain/retrieval/retrieval";
 import { getLlmAdapter, type LlmMessage } from "@/lib/domain/chat/llm";
 import {
   computeDls,
@@ -38,7 +38,7 @@ import {
   NO_AUTHORISED_CONTEXT,
   resolveUserName,
 } from "@/lib/domain/chat/prompt";
-import { readCrossEncoderConfig, rerankDocuments } from "@/lib/domain/ingestion/rerankProvider";
+import { readCrossEncoderConfig, rerankDocuments } from "@/lib/domain/retrieval/rerankProvider";
 
 /**
  * Per-leg (vector / BM25) DB fetch depth, expressed as a multiple of the final
@@ -290,6 +290,21 @@ export async function runBaselineRagCore(input: BaselineRagInput): Promise<Basel
   });
 
   return { answer, retrievedChunks, dls, latencyMs, usage, executionCostUsd };
+}
+
+async function insertRagAuditLog(row: {
+  query: string;
+  userId: string;
+  retrievedChunkIds: string[];
+  latencyMs: number;
+}): Promise<void> {
+  await withAppRoleTransaction((client) =>
+    client.query(
+      `INSERT INTO audit_logs (query, user_id, retrieved_chunk_ids, latency_ms)
+       VALUES ($1, $2, $3::uuid[], $4)`,
+      [row.query, row.userId, row.retrievedChunkIds, row.latencyMs]
+    )
+  );
 }
 
 export async function recordBaselineRagMetrics(input: {

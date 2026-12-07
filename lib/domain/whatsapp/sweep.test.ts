@@ -5,6 +5,7 @@ import { deliverOutbound, reclaimStaleOutbox } from "@/lib/domain/whatsapp/outbo
 import { inboxSettlement, sweepOutbound } from "@/lib/domain/whatsapp/sweep";
 
 jest.mock("@/lib/core/db", () => ({
+  postgresCode: jest.requireActual("@/lib/core/db").postgresCode,
   withSenderTransaction: jest.fn(),
 }));
 

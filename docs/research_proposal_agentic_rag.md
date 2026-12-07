@@ -57,11 +57,11 @@ The system is implemented as a production-grade, event-driven enterprise applica
 | **Search Mechanism** | **Hybrid Search:** dense vector search + lexical search (`ts_rank_cd` over `to_tsvector('simple')`, OR-joined terms) fused by **Reciprocal Rank Fusion** (k = 60); small-to-big parent/child chunks | `lib/core/db.ts` (`executeRetrieval`, `reciprocalRankFusion`, `resolveParentChunks`), `migrations/004_parent_child_chunks.sql` |
 | **Security & Authorization** | Four-tier RBAC lookup plus database-enforced RLS: per transaction `set_config('app.user_permission_level', …, true)` followed by `SET LOCAL ROLE scholaragent_app` (`NOLOGIN NOSUPERUSER NOBYPASSRLS`); `FORCE ROW LEVEL SECURITY` on `knowledge_base`, `ingested_documents`, `chat_history` | `lib/security/auth.ts`, `lib/core/db.ts`, `migrations/001_initial_schema.sql` |
 | **Asynchronous Message Queue** | **BullMQ + Redis**: one queue for WhatsApp chat, one for document ingestion | `lib/core/queue.ts`, `lib/core/redis.ts`, `lib/domain/whatsapp/worker.ts`, `lib/domain/ingestion/worker.ts`, `docker/Dockerfile.worker` |
-| **Messaging & Gateway Interface** | WhatsApp Cloud API; HMAC-SHA256 verified against the raw body with a timing-safe compare; Redis `SET NX` idempotency claim | `app/api/whatsapp/webhook/route.ts`, `lib/security/crypto.ts`, `lib/domain/whatsapp/` |
-| **Orchestration** | Deterministic TypeScript orchestration: `processBaselineQuery` routes lexically into bounded handlers (knowledge RAG, chat history, L0/L1 admin flows) with session modes. The model makes no control decisions and there is no tool loop | `lib/domain/chat/agent.ts`, `lib/domain/chat/state.ts`, `lib/domain/chat/session/` |
+| **Messaging & Gateway Interface** | WhatsApp Cloud API; HMAC-SHA256 verified against the raw body with a timing-safe compare; idempotency through one `whatsapp_inbox` insert (unique `message_id`) | `app/api/whatsapp/webhook/route.ts`, `lib/security/crypto.ts`, `lib/domain/whatsapp/` |
+| **Orchestration** | Deterministic TypeScript orchestration: `processBaselineQuery` routes lexically into bounded handlers (knowledge RAG, chat history, L0/L1 admin flows) with session modes. The model makes no control decisions and there is no tool loop | `lib/domain/chat/agent.ts`, `lib/domain/chat/session/` |
 | **Safety Guardrails** | Deterministic pre-LLM distress handoff, privacy screens and PII redaction (`redactPii`) | `lib/security/guardrails.ts` |
 | **Supported LLM Providers** | **Unified adapter** over raw HTTP (no vendor SDK): Anthropic Claude (`claude-sonnet-4-6`; fast tier `claude-haiku-4-5`), Google Gemini (`gemini-3.5-flash`), OpenAI (`gpt-4o-mini`), and a deterministic Mock. Two retries (500 ms, 1,500 ms) on 429, 5xx and timeout | `lib/domain/chat/llm.ts` |
-| **ETL & Data Sanitization** | PDF / DOCX / TXT / MD / CSV extraction (no OCR: an image-only PDF is rejected), PII scrubbing (Israeli ID, phone numbers, emails), Hebrew-aware sentence chunking with heading detection, parent/child chunks (1,400 / 400, overlap 60) and a contextual header per chunk | `lib/domain/ingestion/pipeline.ts`, `lib/security/guardrails.ts` |
+| **ETL & Data Sanitization** | PDF / DOCX / TXT / MD / CSV extraction (no OCR: an image-only PDF is rejected), PII scrubbing (Israeli ID, phone numbers, emails), Hebrew-aware sentence chunking with heading detection, parent/child chunks (1,400 / 400, overlap 60) and a contextual header per chunk | `lib/domain/ingestion/parseIsolate.ts`, `lib/domain/ingestion/chunking.ts`, `lib/security/guardrails.ts` |
 | **Reconciliation** | Rebuilds chunks for registered documents that lost them, through the same parent/child + header helpers as live ingestion | `scripts/reconcile_documents.ts`, `backfillDocumentChunks` in `lib/core/db.ts` |
 | **Evaluation & Benchmark** | Evaluation harness over a 30-query golden dataset, RAGAS-style metrics, retrieval- and generation-stage Data Leakage Score, IR benchmark of four retrieval arms | `scripts/evaluate_runner.ts`, `scripts/data/golden_dataset.json`, `scripts/benchmark_retrieval.ts`, `lib/core/telemetry.ts`, `lib/core/irMetrics.ts` |
 | **Telemetry & Cost** | Optional Langfuse tracing; provider-reported token usage priced per model into `executionCostUsd` (an estimate; absent for mock or unpriced models) | `lib/core/telemetry.ts`, `lib/domain/chat/llm.ts` |
@@ -73,9 +73,9 @@ inward: domain logic may depend on security and core, but not the reverse.
 
 | Boundary | Responsibility | Contents |
 |---|---|---|
-| **`lib/core/`** | Technology-facing infrastructure with no business rules | `db.ts`, `db/accessLevel.ts`, `queue.ts`, `redis.ts`, `telemetry.ts`, `irMetrics.ts`, `env.ts`, `logger.ts`, `http/fetchWithTimeout.ts` |
+| **`lib/core/`** | Technology-facing infrastructure with no business rules | `db.ts`, `db/accessLevel.ts`, `queue.ts`, `redis.ts`, `telemetry.ts`, `irMetrics.ts`, `env.ts`, `logger.ts`, `http.ts` |
 | **`lib/security/`** | Cross-cutting security concerns enforced independently of any single domain | `auth.ts` (four-tier RBAC, user registry, phone normalization), `crypto.ts` (HMAC webhook verification), `guardrails.ts` (PII redaction, distress handoff, privacy screens), `extractUser.ts` (JWT identity) |
-| **`lib/domain/`** | Business domains | `admin/` (audit logs), `chat/` (agent, RAG, LLM adapters, `session/`), `ingestion/` (pipeline, embeddings, retrieval, worker), `whatsapp/` (webhook handling, worker, client) |
+| **`lib/domain/`** | Business domains | `agent/` (policy engine, approvals, crisis), `chat/` (agent, RAG incl. the audit-log insert, LLM adapters, `session/`), `ingestion/` (pipeline, chunking, embeddings, worker), `retrieval/` (retrieval arms, re-rank provider), `whatsapp/` (webhook handling, worker, client) |
 
 Two consequences of this layout are relevant to the security claims in Sections 4
 and 5. First, PII redaction and the inbound safety guardrails are independent
@@ -176,7 +176,7 @@ retrieval.
 ```
 
 ### 5.1 Pipeline Stages
-1. **Security & Ingestion Gateway:** Validates the webhook signature (`verifyMetaSignature` in `lib/security/crypto.ts`) with timing-safe comparison and claims the message id with a Redis `SET NX` (`lib/core/redis.ts`). Nothing that touches Postgres or an LLM runs in the route.
+1. **Security & Ingestion Gateway:** Validates the webhook signature (`verifyMetaSignature` in `lib/security/crypto.ts`) with timing-safe comparison and records the message id with one `whatsapp_inbox` insert (unique `message_id`), the route's only Postgres call. No LLM call runs in the route.
 2. **Deterministic Safety Filter:** `evaluateInboundSafety` (`lib/security/guardrails.ts`) intercepts distress and privacy-sensitive requests before any LLM execution. Distress is checked for every tier and returns a human-handoff response; the privacy screens are skipped for L0/L1.
 3. **Intent Routing (`processBaselineQuery`):** Lexical routing into specialized paths:
    - `RAG_INQUIRY`: knowledge-base retrieval followed by a single generation call. Greetings and out-of-domain requests are handled by the system-prompt rules of that same call.

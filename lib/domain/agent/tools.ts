@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 
 import { withUserTransaction } from "@/lib/core/db";
-import type { AccessLevel } from "@/lib/core/db/accessLevel";
+import { isAccessLevel, type AccessLevel } from "@/lib/core/db/accessLevel";
 import { logError, logInfo } from "@/lib/core/logger";
 import {
   actionNeedsApproval,
@@ -20,7 +20,6 @@ import {
   type CrisisStore,
 } from "@/lib/domain/agent/crisis";
 import {
-  isAccessLevel,
   isRecord,
   isThenable,
   POLICY_ID_PATTERN,
@@ -40,6 +39,8 @@ import {
   deleteAdminManagedUser,
   getAllManagedUsers,
   insertAdminManagedUser,
+  isAdminRole,
+  isElevatedRole,
   listResponderPhones,
   redactPhone,
 } from "@/lib/security/auth";
@@ -1158,7 +1159,7 @@ interface ManageResult {
 async function runManageUser(input: unknown, ctx: ToolContext, ports: ProductionPorts): Promise<ManageResult> {
   if (!isRecord(input)) return { outcome: "denied" };
   if (input.action === "list") {
-    if (ctx.permissionLevel !== 0) return { outcome: "denied" };
+    if (!isAdminRole(ctx.permissionLevel)) return { outcome: "denied" };
     return { outcome: "accepted", directory: await ports.listUsers() };
   }
   if (input.action === "add") {
@@ -1255,7 +1256,7 @@ export interface DistressEscalationInput {
  * and the verbatim message. A store failure still alerts.
  */
 export async function escalateDistress(input: DistressEscalationInput): Promise<DistressEscalationOutcome> {
-  if (input.permissionLevel <= 1) return "not_escalated";
+  if (isElevatedRole(input.permissionLevel)) return "not_escalated";
   try {
     const recorded = await getLiveToolRegistry().invoke(
       "escalate_crisis",
@@ -1368,7 +1369,7 @@ function formatManagerAlert(input: DistressEscalationInput, summary: string): st
 
 const livePorts: ProductionPorts = {
   async retrieve(query, permissionLevel) {
-    const { retrieveSimilarDocuments } = await import("@/lib/domain/ingestion/retrieval");
+    const { retrieveSimilarDocuments } = await import("@/lib/domain/retrieval/retrieval");
     const documents = await retrieveSimilarDocuments(query, permissionLevel);
     return documents.length;
   },

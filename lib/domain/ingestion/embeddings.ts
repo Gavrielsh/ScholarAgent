@@ -5,9 +5,9 @@ import {
   isHttpAbortedError,
   isHttpTimeoutError,
   parseJsonBody,
-} from "@/lib/core/http/fetchWithTimeout";
+} from "@/lib/core/http";
 import { logWarn } from "@/lib/core/logger";
-import { parsePositiveInt } from "@/lib/core/env";
+import { parseNonNegativeInt, parsePositiveInt } from "@/lib/core/env";
 
 // Embeddings via Google AI Studio (Gemini embedding models).
 interface GeminiEmbeddingResponse {
@@ -78,7 +78,6 @@ export function assertReembedProvider(allowMock: boolean): void {
   }
 }
 
-/** Never used in an error string — see `EMBEDDING_LABEL`. */
 const EMBEDDING_TIMEOUT_MS = parsePositiveInt(process.env.EMBEDDING_TIMEOUT_MS, 15_000);
 /** Batch calls carry up to `MAX_BATCH_SIZE` documents, so they get a wider budget. */
 const EMBEDDING_BATCH_TIMEOUT_MS = parsePositiveInt(
@@ -241,6 +240,42 @@ function isRetryable(err: unknown, signal?: AbortSignal): boolean {
   return message.includes("Rate limit") || message.includes("429");
 }
 
+type RetryOutcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+/**
+ * Runs `attempt` on the RETRY_DELAYS_MS schedule. A retryable failure logs
+ * `event` and sleeps before the next try; if the caller aborted during that
+ * sleep, the failure is rethrown. A non-retryable failure, or the last attempt
+ * failing, is returned rather than thrown, so each caller decides: embedText
+ * rethrows it, embedTextBatch falls back to sequential calls.
+ */
+async function withEmbeddingRetry<T>(
+  event: "embed_text_retry" | "embed_text_batch_retry",
+  attempt: () => Promise<T>,
+  signal?: AbortSignal
+): Promise<RetryOutcome<T>> {
+  for (let i = 0; i < RETRY_DELAYS_MS.length + 1; i++) {
+    try {
+      return { ok: true, value: await attempt() };
+    } catch (err: unknown) {
+      if (i < RETRY_DELAYS_MS.length && isRetryable(err, signal)) {
+        logWarn(event, errorMessage(err), {
+          attempt: i + 1,
+          delayMs: RETRY_DELAYS_MS[i],
+          timedOut: isHttpTimeoutError(err),
+        });
+        await abortableSleep(RETRY_DELAYS_MS[i], signal);
+        if (signal?.aborted) {
+          throw err;
+        }
+        continue;
+      }
+      return { ok: false, error: err };
+    }
+  }
+  throw new Error("Failed to embed text after maximum retries.");
+}
+
 function endpoint(path: string): string {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -264,8 +299,9 @@ export async function embedText(text: string, signal?: AbortSignal): Promise<num
   const cached = cacheGet(identity, trimmed);
   if (cached) return cached;
 
-  for (let attempt = 0; attempt < RETRY_DELAYS_MS.length + 1; attempt++) {
-    try {
+  const outcome = await withEmbeddingRetry(
+    "embed_text_retry",
+    async () => {
       const response = await fetchTextWithTimeout(endpoint("embedContent"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -295,23 +331,11 @@ export async function embedText(text: string, signal?: AbortSignal): Promise<num
 
       cacheSet(identity, trimmed, values);
       return values;
-    } catch (err: unknown) {
-      if (attempt < RETRY_DELAYS_MS.length && isRetryable(err, signal)) {
-        logWarn("embed_text_retry", errorMessage(err), {
-          attempt: attempt + 1,
-          delayMs: RETRY_DELAYS_MS[attempt],
-          timedOut: isHttpTimeoutError(err),
-        });
-        await abortableSleep(RETRY_DELAYS_MS[attempt], signal);
-        if (signal?.aborted) {
-          throw err;
-        }
-        continue;
-      }
-      throw err;
-    }
-  }
-  throw new Error("Failed to embed text after maximum retries.");
+    },
+    signal
+  );
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
 }
 
 /**
@@ -320,7 +344,8 @@ export async function embedText(text: string, signal?: AbortSignal): Promise<num
  * The previous implementation filtered blanks and then mapped over the filtered
  * array, so a single empty string shifted every subsequent vector by one and
  * silently attached the wrong embedding to the wrong chunk. Callers
- * (`uploader.ts`, `insertDocumentWithChunks`) only length-check the result, which
+ * (`embedChunksInBatches` below, scripts/reconcile_documents.ts) only
+ * length-check the result, which
  * would not catch that. Blanks are now rejected up front so the alignment
  * contract is total.
  */
@@ -355,10 +380,9 @@ export async function embedTextBatch(
   ];
 
   if (missingTexts.length > 0) {
-    let batchSuccess = false;
-
-    for (let attempt = 0; attempt < RETRY_DELAYS_MS.length + 1; attempt++) {
-      try {
+    const outcome = await withEmbeddingRetry(
+      "embed_text_batch_retry",
+      async () => {
         const response = await fetchTextWithTimeout(endpoint("batchEmbedContents"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -398,32 +422,16 @@ export async function embedTextBatch(
           }
           cacheSet(identity, missingTexts[idx], values);
         });
-
-        batchSuccess = true;
-        break;
-      } catch (err: unknown) {
-        if (attempt < RETRY_DELAYS_MS.length && isRetryable(err, signal)) {
-          logWarn("embed_text_batch_retry", errorMessage(err), {
-            attempt: attempt + 1,
-            delayMs: RETRY_DELAYS_MS[attempt],
-            timedOut: isHttpTimeoutError(err),
-          });
-          await abortableSleep(RETRY_DELAYS_MS[attempt], signal);
-          if (signal?.aborted) {
-            throw err;
-          }
-          continue;
-        }
-
-        logWarn("embed_text_batch_fallback_sequential", errorMessage(err), {
-          stack: err instanceof Error ? err.stack : undefined,
-        });
-        break;
-      }
-    }
+      },
+      signal
+    );
 
     // Fallback: execute sequentially if batch fails completely.
-    if (!batchSuccess) {
+    if (!outcome.ok) {
+      const err = outcome.error;
+      logWarn("embed_text_batch_fallback_sequential", errorMessage(err), {
+        stack: err instanceof Error ? err.stack : undefined,
+      });
       for (const t of missingTexts) {
         // embedText caches internally, so the reconstruction below still hits.
         await embedText(t, signal);
@@ -443,4 +451,65 @@ export async function embedTextBatch(
     }
     return vector;
   });
+}
+
+// -------------------------------------------------------------------------
+// Paced batch embedding for ingestion
+// -------------------------------------------------------------------------
+
+// ── Tuning ─────────────────────────────────────────────────────────────────
+/**
+ * Chunks are embedded in slices rather than in one call.
+ *
+ * `embedTextBatch` already retries a 429 with exponential backoff, but a single
+ * request carrying 300 chunks is *itself* what trips the free-tier quota, and
+ * every retry of it re-sends all 300. Small slices keep each request under the
+ * limit so throttling stays rare and cheap when it does happen.
+ */
+const EMBED_BATCH_SIZE = parsePositiveInt(process.env.DOCUMENT_EMBED_BATCH_SIZE, 16);
+/** Paced gap between slices; the free Gemini tier is requests-per-minute limited. */
+const EMBED_BATCH_PAUSE_MS = parseNonNegativeInt(process.env.DOCUMENT_EMBED_BATCH_PAUSE_MS, 250);
+/** Backstop against a 900-page PDF consuming an entire quota window. */
+export const MAX_CHUNKS_PER_DOCUMENT = parsePositiveInt(process.env.DOCUMENT_MAX_CHUNKS, 400);
+
+/**
+ * Embeds every chunk, in slices, preserving index alignment with `chunks`.
+ *
+ * `embedTextBatch` guarantees alignment within a slice; concatenating slices in
+ * order preserves it across them. That alignment is load-bearing — a shifted
+ * vector attaches the wrong embedding to the wrong text and silently poisons
+ * retrieval for the life of the row.
+ */
+export async function embedChunksInBatches(
+  texts: string[],
+  signal?: AbortSignal | null
+): Promise<number[][]> {
+  const vectors: number[][] = [];
+
+  for (let start = 0; start < texts.length; start += EMBED_BATCH_SIZE) {
+    if (signal?.aborted) {
+      throw new Error("Document ingestion cancelled before embedding finished.");
+    }
+
+    // Takes finished strings, not Chunks: the contextual header is part of what
+    // gets embedded, and building it needs the filename and classification
+    // level that only the caller has.
+    const slice = texts.slice(start, start + EMBED_BATCH_SIZE);
+    const batch = await embedTextBatch(slice, signal ?? undefined);
+
+    if (batch.length !== slice.length) {
+      throw new Error(
+        `Embedding count mismatch: got ${batch.length}, expected ${slice.length}.`
+      );
+    }
+
+    vectors.push(...batch);
+
+    const hasMore = start + EMBED_BATCH_SIZE < texts.length;
+    if (hasMore && EMBED_BATCH_PAUSE_MS > 0) {
+      await abortableSleep(EMBED_BATCH_PAUSE_MS, signal);
+    }
+  }
+
+  return vectors;
 }

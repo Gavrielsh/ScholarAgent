@@ -2,15 +2,20 @@ import { randomUUID } from "node:crypto";
 
 import { NextRequest, NextResponse } from "next/server";
 
+import { isAccessLevel } from "@/lib/core/db/accessLevel";
 import { parsePositiveInt } from "@/lib/core/env";
 import {
   isPayloadTooLargeError,
   readRequestBodyWithLimit,
   requestFromLimitedBody,
-} from "@/lib/core/http/readBodyWithLimit";
+} from "@/lib/core/http";
 import { logError, logWarn } from "@/lib/core/logger";
 import { assertMinimumLevel, canClassifyAtLevel, type PermissionLevel } from "@/lib/security/auth";
-import { extractUserContext, UnauthenticatedError } from "@/lib/security/extractUser";
+import {
+  AUTH_LOOKUP_FAILED_MESSAGE,
+  extractUserContext,
+  UnauthenticatedError,
+} from "@/lib/security/extractUser";
 import { enqueueHttpUploadJob } from "@/lib/domain/ingestion/worker";
 import {
   assertDocxZipBudget,
@@ -22,6 +27,7 @@ import {
   insertUploadJob,
   sanitizeUploadFilename,
   UPLOAD_CAP_MESSAGE,
+  UPLOAD_FORBIDDEN_MESSAGE,
   UPLOAD_TOO_LARGE_MESSAGE,
   UploadJobCapError,
 } from "@/lib/domain/ingestion/uploadJob";
@@ -47,8 +53,6 @@ const ALLOWED_MIME_TYPES = new Set<string>([
 
 // Only Manager (L1) and Admin (L0) may upload knowledge into the corpus.
 const MIN_UPLOAD_LEVEL: PermissionLevel = 1;
-
-const VALID_CLASSIFICATION_LEVELS: ReadonlySet<number> = new Set([0, 1, 2, 3]);
 
 function jsonError(
   status: number,
@@ -82,13 +86,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       return jsonError(401, err.message);
     }
     logError("upload_auth_failed", err);
-    return jsonError(500, "קריאת פרטי האימות נכשלה.");
+    return jsonError(500, AUTH_LOOKUP_FAILED_MESSAGE);
   }
 
   try {
     assertMinimumLevel(user, MIN_UPLOAD_LEVEL);
   } catch {
-    return jsonError(403, "רק צוות מטה ומנהלות הכשרה רשאים להעלות מסמכים.");
+    return jsonError(403, UPLOAD_FORBIDDEN_MESSAGE);
   }
 
   // ── 2. Bound the body, then parse multipart form ─────────────────────────
@@ -129,7 +133,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const classificationLevel = Number.parseInt(String(classificationRaw), 10);
   if (
     !Number.isInteger(classificationLevel) ||
-    !VALID_CLASSIFICATION_LEVELS.has(classificationLevel)
+    !isAccessLevel(classificationLevel)
   ) {
     return jsonError(
       400,

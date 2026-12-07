@@ -2,7 +2,6 @@
     "$schema": "./node_modules/knip/schema.json",
     "entry": [
       "scripts/*.ts",
-      "lib/domain/ingestion/parseChild.mjs",
           "scripts/worker_main.ts",
     "lib/domain/ingestion/parseChild.mjs"
     ],

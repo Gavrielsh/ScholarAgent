@@ -2,12 +2,11 @@
 // The document worker claims it through a definer; scholaragent_app cannot
 // read file_bytes and cannot move the status.
 
-import { query, withUserTransaction } from "@/lib/core/db";
-import type { AccessLevel } from "@/lib/core/db/accessLevel";
+import { postgresCode, query, withUserTransaction } from "@/lib/core/db";
+import { isAccessLevel, type AccessLevel } from "@/lib/core/db/accessLevel";
 import { EXTRACTION_FAILED_MESSAGE } from "@/lib/domain/ingestion/parseIsolate";
 
-export const UPLOAD_JOB_CAP = 10;
-export const UPLOAD_JOB_CAP_CODE = "UPL01";
+const UPLOAD_JOB_CAP_CODE = "UPL01";
 
 const FILENAME_MAX_CHARS = 512;
 
@@ -81,16 +80,6 @@ export interface UploadJobClaim {
   sizeBytes: number;
   attempts: number;
   fileBytes: Buffer;
-}
-
-interface PostgresErrorShape {
-  code?: unknown;
-}
-
-function postgresCode(err: unknown): string | undefined {
-  if (typeof err !== "object" || err === null || !("code" in err)) return undefined;
-  const code = (err as PostgresErrorShape).code;
-  return typeof code === "string" ? code : undefined;
 }
 
 function asStatus(value: string): UploadJobStatus {
@@ -192,7 +181,7 @@ export async function claimUploadJob(jobId: string): Promise<UploadJobClaim | nu
   const row = result.rows[0];
   if (!row) return null;
   const level = row.classification_level;
-  if (level !== 0 && level !== 1 && level !== 2 && level !== 3) {
+  if (!isAccessLevel(level)) {
     throw new Error("upload_job_classification_unreadable");
   }
   return {

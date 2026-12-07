@@ -29,6 +29,9 @@ export class ForbiddenAdminActionError extends Error {
   }
 }
 
+/** Empty staff report for an L1 requester, who sees L2 and L3 only. */
+export const NO_L2_L3_MESSAGES_TODAY_MESSAGE = "אין הודעות היום ממשתמשי L2 או L3.";
+
 const REPORT_TIMEZONE = process.env.CHAT_REPORT_TIMEZONE ?? "Asia/Jerusalem";
 
 /**
@@ -263,7 +266,7 @@ function formatStaffRowsForLlm(
     // Empty result sets are formatted, human-readable Hebrew — never thrown as errors.
     return isAdminRole(requesterPermissionLevel)
       ? "אין הודעות היום מאף אחד מהמשתמשים (L0 עד L3)."
-      : "אין הודעות היום ממשתמשי L2 או L3.";
+      : NO_L2_L3_MESSAGES_TODAY_MESSAGE;
   }
 
   const byUser = new Map<string, StaffChatRow[]>();
