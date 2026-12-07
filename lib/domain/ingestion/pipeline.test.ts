@@ -22,6 +22,7 @@ import {
 } from "@/lib/domain/ingestion/uploadJob";
 import { lookupUserByPhone } from "@/lib/security/auth";
 import { downloadWhatsAppMedia, sendWhatsAppTextMessage } from "@/lib/domain/whatsapp/client";
+import { insertDocumentWithChunks, type DocumentChunkRecord } from "@/lib/core/db";
 
 // Only the network, registry and parser edges are replaced. Everything else in
 // these modules stays real, so the pure tests below are unaffected.
@@ -37,6 +38,10 @@ jest.mock("@/lib/domain/whatsapp/client", () => ({
   ...jest.requireActual("@/lib/domain/whatsapp/client"),
   downloadWhatsAppMedia: jest.fn(),
   sendWhatsAppTextMessage: jest.fn(),
+}));
+jest.mock("@/lib/core/db", () => ({
+  ...jest.requireActual("@/lib/core/db"),
+  insertDocumentWithChunks: jest.fn(),
 }));
 jest.mock("@/lib/domain/whatsapp/dispatch", () => ({
   ...jest.requireActual("@/lib/domain/whatsapp/dispatch"),
@@ -439,5 +444,181 @@ describe("processDocumentIngestion — parse error replies", () => {
     await expect(processDocumentIngestion(event, ctx())).rejects.toBe(err);
     // Only the receipt went out; no failure reply.
     expect(send).toHaveBeenCalledTimes(1);
+  });
+});
+/**
+ * WhatsApp and HTTP upload write the corpus through the same steps. These pin
+ * what reaches `insertDocumentWithChunks` from each source: identical chunk
+ * bodies, vectors, hierarchy and shared metadata, with only the source-specific
+ * fields differing. The mock embedding provider keeps this off the network.
+ */
+describe("corpus writer parity — WhatsApp document vs HTTP upload", () => {
+  const send = sendWhatsAppTextMessage as jest.MockedFunction<typeof sendWhatsAppTextMessage>;
+  const extract = extractTextFromUpload as jest.MockedFunction<typeof extractTextFromUpload>;
+  const lookup = lookupUserByPhone as jest.MockedFunction<typeof lookupUserByPhone>;
+  const download = downloadWhatsAppMedia as jest.MockedFunction<typeof downloadWhatsAppMedia>;
+  const insert = insertDocumentWithChunks as jest.MockedFunction<typeof insertDocumentWithChunks>;
+  const ORIGINAL_PROVIDER = process.env.EMBEDDING_PROVIDER;
+
+  const TEXT = [
+    "# נוהל קליטת מתנדבים",
+    "כל מתנדב חדש עובר שיחת היכרות עם רכזת ההכשרה לפני תחילת הפעילות.",
+    "טלפון הרכזת הוא 050-1234567 ויש לפנות אליה בשעות הבוקר.",
+    "## הכשרה",
+    ...Array.from({ length: 30 }, (_, i) => `שלב ${i + 1} בהכשרה כולל תרגול מעשי ומשוב אישי מהרכזת.`),
+  ].join("\n");
+
+  const event = {
+    senderId: "972500000001",
+    messageId: "wamid.parity",
+    mediaId: "media-parity",
+    mimeType: "text/plain",
+    filename: "volunteers.txt",
+    caption: "#L2 נוהל",
+    sha256: "event-sha",
+  };
+  const ctx = () => ({ attempt: 1, maxAttempts: 3, signal: new AbortController().signal });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, "log").mockImplementation(() => undefined);
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    process.env.EMBEDDING_PROVIDER = "mock";
+    lookup.mockResolvedValue({
+      userId: "u-wa",
+      permissionLevel: 1,
+      roleName: "manager",
+      organizationId: "org-1",
+    } as Awaited<ReturnType<typeof lookupUserByPhone>>);
+    download.mockResolvedValue({
+      bytes: new ArrayBuffer(8),
+      mimeType: null,
+      sizeBytes: 2048,
+      sha256: "media-sha",
+    });
+    extract.mockResolvedValue(TEXT);
+    send.mockResolvedValue(undefined);
+    insert.mockImplementation(async (input) => ({
+      documentId: input.documentId,
+      insertedChunkIds: input.chunks.map((_, i) => `chunk-${i}`),
+      alreadyIngested: false,
+    }));
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (ORIGINAL_PROVIDER === undefined) delete process.env.EMBEDDING_PROVIDER;
+    else process.env.EMBEDDING_PROVIDER = ORIGINAL_PROVIDER;
+  });
+
+  const SOURCE_KEYS = [
+    "document_id",
+    "source",
+    "organization_id",
+    "wa_media_id",
+    "wa_message_id",
+    "original_size_bytes",
+    "uploaded_by",
+  ];
+
+  function shared(chunks: DocumentChunkRecord[]) {
+    return chunks.map(({ metadata, ...rest }) => ({
+      ...rest,
+      metadata: Object.fromEntries(
+        Object.entries(metadata).filter(([key]) => !SOURCE_KEYS.includes(key))
+      ),
+    }));
+  }
+
+  it("writes the same chunk bodies, vectors, hierarchy and shared metadata from both sources", async () => {
+    await expect(processDocumentIngestion(event, ctx())).resolves.toBe("sent");
+    const whatsapp = insert.mock.calls[0]![0];
+
+    await ingestDocument({
+      filename: event.filename,
+      mimeType: event.mimeType,
+      text: TEXT,
+      classificationLevel: 2,
+      uploadedByUserId: "u-http",
+      uploadedByPermissionLevel: 1,
+      source: "upload_api",
+      extraMetadata: { original_size_bytes: 2048 },
+    });
+    const http = insert.mock.calls[1]![0];
+
+    expect(whatsapp.chunks.length).toBeGreaterThan(2);
+    expect(shared(whatsapp.chunks)).toEqual(shared(http.chunks));
+    expect(whatsapp.embeddingIdentity).toBe(http.embeddingIdentity);
+    expect(whatsapp.classificationLevel).toBe(http.classificationLevel);
+    // PII is masked in the stored bodies on both paths.
+    expect(whatsapp.chunks.some((c) => c.text.includes("050-1234567"))).toBe(false);
+  });
+
+  it("stores the WhatsApp provenance on the document row and every chunk", async () => {
+    await processDocumentIngestion(event, ctx());
+    const row = insert.mock.calls[0]![0];
+
+    expect(row).toMatchObject({
+      source: "whatsapp",
+      filename: "volunteers.txt",
+      mimeType: "text/plain",
+      sizeBytes: 2048,
+      sha256: "media-sha",
+      externalMediaId: "media-parity",
+      externalMessageId: "wamid.parity",
+      uploadedByUserId: "u-wa",
+      uploadedByPhone: "972500000001",
+      classificationLevel: 2,
+      writePermissionLevel: 1,
+      documentMetadata: { organization_id: "org-1", uploaded_via: "whatsapp", caption: "#L2 נוהל" },
+      embeddingIdentity: "mock:mock:768",
+    });
+    for (const chunk of row.chunks) {
+      expect(chunk.metadata).toMatchObject({
+        document_id: row.documentId,
+        source: "whatsapp",
+        organization_id: "org-1",
+        wa_media_id: "media-parity",
+        wa_message_id: "wamid.parity",
+        original_size_bytes: 2048,
+        uploaded_by: "u-wa",
+      });
+    }
+    const replies = send.mock.calls.map((call) => call[0].body);
+    expect(replies).toEqual(["המסמך התקבל ונכנס לתור עיבוד.", "המסמך עובד בהצלחה וזמין במערכת."]);
+  });
+
+  it("falls back to Meta's checksum when the download carries none", async () => {
+    download.mockResolvedValue({ bytes: new ArrayBuffer(8), mimeType: null, sizeBytes: 9, sha256: null });
+    await processDocumentIngestion(event, ctx());
+    expect(insert.mock.calls[0]![0]).toMatchObject({ sha256: "event-sha", sizeBytes: 9 });
+  });
+
+  it("confirms success without a second write when the message was already ingested", async () => {
+    insert.mockImplementation(async () => ({
+      documentId: "existing-doc",
+      insertedChunkIds: [],
+      alreadyIngested: true,
+    }));
+    await expect(processDocumentIngestion(event, ctx())).resolves.toBe("sent");
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls.at(-1)![0].body).toBe("המסמך עובד בהצלחה וזמין במערכת.");
+  });
+
+  it("answers an oversized document with the too-large reply before embedding or writing", async () => {
+    extract.mockResolvedValue(
+      Array.from(
+        { length: 8_000 },
+        (_, i) => `זהו משפט מספר ${i} במסמך הבדיקה הארוך מאוד של הארגון.`
+      ).join(" ")
+    );
+
+    await expect(processDocumentIngestion(event, ctx())).resolves.toBe("sent");
+
+    expect(insert).not.toHaveBeenCalled();
+    expect(send.mock.calls.at(-1)![0].body).toBe(UPLOAD_TOO_LARGE_MESSAGE);
+    const warned = (console.warn as jest.Mock).mock.calls.map((call) => String(call[0]));
+    expect(warned.some((line) => line.includes("document_ingestion_rejected") && line.includes("-chunk ceiling."))).toBe(true);
   });
 });

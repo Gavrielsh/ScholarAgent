@@ -1,5 +1,6 @@
 // Document ingestion pipeline: ingestDocument stores a document whose text has
-// already been extracted. HTTP upload and the ingestion scripts call it.
+// already been extracted. It is the only corpus writer for new documents: HTTP
+// upload, WhatsApp documents and the ingestion scripts all call it.
 //
 // Chunking lives in chunking.ts and the WhatsApp document processor in
 // whatsappDocument.ts; callers import those modules directly.
@@ -56,6 +57,22 @@ export interface UploadDocumentInput {
    */
   externalMessageId?: string | null;
   /**
+   * Stored file size. Defaults to `extraMetadata.original_size_bytes` when that
+   * is a number.
+   */
+  sizeBytes?: number | null;
+  /** Provenance checksum (WhatsApp supplies Meta's). */
+  sha256?: string | null;
+  /** WhatsApp media handle the file was downloaded from. */
+  externalMediaId?: string | null;
+  /** Sender phone for WhatsApp uploads. */
+  uploadedByPhone?: string | null;
+  /**
+   * Metadata for the `ingested_documents` row. Defaults to `extraMetadata`,
+   * which always goes onto every chunk.
+   */
+  documentMetadata?: Record<string, unknown>;
+  /**
    * Cancellation from the caller — the HTTP request's own signal, so a client
    * that disconnects stops the embedding run instead of letting it finish and
    * bill for a document nobody is waiting on.
@@ -84,6 +101,11 @@ export interface UploadDocumentResult {
   documentId: string;
   chunkCount: number;
   insertedChunkIds: string[];
+  /**
+   * True when `externalMessageId` was already committed by an earlier attempt:
+   * nothing new was written and `documentId` is the existing document.
+   */
+  alreadyIngested: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -111,11 +133,10 @@ export async function ingestDocument(input: UploadDocumentInput): Promise<Upload
   });
 
   if (children.length === 0) {
-    return { documentId, chunkCount: 0, insertedChunkIds: [] };
+    return { documentId, chunkCount: 0, insertedChunkIds: [], alreadyIngested: false };
   }
 
-  // Same ceiling the WhatsApp path enforces (see extractChunks), applied to
-  // SEARCHABLE chunks because those are what cost embedding quota. Checked
+  // One ceiling for every source, applied to SEARCHABLE chunks because those are what cost embedding quota. Checked
   // before any network call, so an oversized file fails in milliseconds and
   // spends nothing.
   if (children.length > MAX_CHUNKS_PER_DOCUMENT) {
@@ -136,9 +157,11 @@ export async function ingestDocument(input: UploadDocumentInput): Promise<Upload
   }
 
   const sizeBytes =
-    typeof input.extraMetadata?.original_size_bytes === "number"
-      ? input.extraMetadata.original_size_bytes
-      : null;
+    input.sizeBytes !== undefined
+      ? input.sizeBytes
+      : typeof input.extraMetadata?.original_size_bytes === "number"
+        ? input.extraMetadata.original_size_bytes
+        : null;
 
   const result = await insertDocumentWithChunks({
     documentId,
@@ -146,14 +169,14 @@ export async function ingestDocument(input: UploadDocumentInput): Promise<Upload
     filename: input.filename,
     mimeType: input.mimeType,
     sizeBytes,
-    sha256: null,
-    externalMediaId: null,
+    sha256: input.sha256 ?? null,
+    externalMediaId: input.externalMediaId ?? null,
     externalMessageId: input.externalMessageId ?? null,
     uploadedByUserId: input.uploadedByUserId,
-    uploadedByPhone: null,
+    uploadedByPhone: input.uploadedByPhone ?? null,
     classificationLevel: input.classificationLevel,
     writePermissionLevel: input.uploadedByPermissionLevel,
-    documentMetadata: input.extraMetadata ?? {},
+    documentMetadata: input.documentMetadata ?? input.extraMetadata ?? {},
     embeddingIdentity: currentEmbeddingIdentity(),
     // Parents first (FK order); insertDocumentWithChunks asserts the ordering.
     chunks: buildParentChildRecords({
@@ -181,5 +204,6 @@ export async function ingestDocument(input: UploadDocumentInput): Promise<Upload
     // the generation step, not corpus entries in their own right.
     chunkCount: children.length,
     insertedChunkIds: result.insertedChunkIds,
+    alreadyIngested: result.alreadyIngested,
   };
 }

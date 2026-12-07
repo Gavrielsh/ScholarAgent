@@ -1,26 +1,16 @@
-// WhatsApp document ingestion: authorise the sender, download, parse, chunk,
-// embed, store, and reply. Loaded by the document worker's job processor.
+// WhatsApp document ingestion: authorise the sender, download, parse, hand the
+// text to the shared corpus writer (ingestDocument), and reply. Loaded by the
+// document worker's job processor.
 
-import { redactPii } from "@/lib/security/guardrails";
 import {
   isElevatedRole,
   lookupUserByPhone,
   redactPhone,
   type UserContext,
 } from "@/lib/security/auth";
-import { randomUUID } from "node:crypto";
-import {
-  insertDocumentWithChunks,
-  isUniqueViolation,
-  type DocumentChunkRecord,
-} from "@/lib/core/db";
+import { isUniqueViolation } from "@/lib/core/db";
 import { TerminalNotifyError, UserNotifiedFailureError } from "@/lib/core/queue";
 import { isAbortError, isHttpTimeoutError } from "@/lib/core/http";
-import {
-  currentEmbeddingIdentity,
-  embedChunksInBatches,
-  MAX_CHUNKS_PER_DOCUMENT,
-} from "@/lib/domain/ingestion/embeddings";
 import {
   DocumentParseError,
   EXTRACTION_FAILED_MESSAGE,
@@ -31,14 +21,12 @@ import {
   UPLOAD_TOO_LARGE_MESSAGE,
   UPLOAD_UNSUPPORTED_MESSAGE,
 } from "@/lib/domain/ingestion/uploadJob";
+import { resolveClassificationLevel } from "@/lib/domain/ingestion/chunking";
 import {
-  buildParentChildRecords,
-  chunkTextParentChild,
-  resolveClassificationLevel,
-  withContextualHeader,
-  type ChildChunk,
-  type Chunk,
-} from "@/lib/domain/ingestion/chunking";
+  DocumentLimitError,
+  ingestDocument,
+  type UploadDocumentResult,
+} from "@/lib/domain/ingestion/pipeline";
 
 import { logError, logInfo, logWarn } from "@/lib/core/logger";
 import {
@@ -182,13 +170,12 @@ function userParseError(err: DocumentParseError): DocumentIngestionUserError {
   return new DocumentIngestionUserError(EXTRACTION_FAILED_MESSAGE, err.message);
 }
 
-/** Download → parse → redact → chunk. Throws `DocumentIngestionUserError` on bad input. */
-async function extractChunks(
+/** Download → parse. Throws `DocumentIngestionUserError` on bad input. */
+async function extractText(
   event: ParsedInboundDocumentEvent,
   ctx: DocumentIngestionContext
 ): Promise<{
-  parents: Chunk[];
-  children: ChildChunk[];
+  text: string;
   sizeBytes: number;
   sha256: string | null;
 }> {
@@ -224,39 +211,71 @@ async function extractChunks(
     );
   }
 
-  // REUSE: redactPii before anything is embedded, logged, or persisted.
-  // chunkText redacts again internally; that is idempotent, and doing it here
-  // means the length/emptiness checks below run on already-masked text.
-  const redacted = redactPii(rawText);
+  return {
+    text: rawText,
+    sizeBytes: media.sizeBytes,
+    sha256: media.sha256 ?? event.sha256,
+  };
+}
 
-  // REUSE: the Hebrew/Latin-aware semantic chunker, in small-to-big mode.
-  const { parents, children } = chunkTextParentChild(redacted);
+/**
+ * The shared corpus writer, with its caller-correctable outcomes turned into
+ * WhatsApp replies: a document over the searchable-chunk ceiling gets the
+ * too-large reply, and one that chunks to nothing gets the no-text reply.
+ * Both are decided before any embedding call.
+ */
+async function storeDocument(
+  event: ParsedInboundDocumentEvent,
+  ctx: DocumentIngestionContext,
+  user: UserContext,
+  classificationLevel: UserContext["permissionLevel"],
+  extracted: { text: string; sizeBytes: number; sha256: string | null }
+): Promise<UploadDocumentResult> {
+  let result: UploadDocumentResult;
+  try {
+    result = await ingestDocument({
+      filename: event.filename,
+      mimeType: event.mimeType,
+      text: extracted.text,
+      classificationLevel,
+      uploadedByUserId: user.userId,
+      // authorizeSender admitted L0/L1 only; ingestDocument re-checks it.
+      uploadedByPermissionLevel: user.permissionLevel,
+      source: "whatsapp",
+      // On every chunk, after `source`.
+      extraMetadata: {
+        organization_id: user.organizationId ?? null,
+        wa_media_id: event.mediaId,
+        wa_message_id: event.messageId,
+        original_size_bytes: extracted.sizeBytes,
+      },
+      documentMetadata: {
+        organization_id: user.organizationId ?? null,
+        uploaded_via: "whatsapp",
+        caption: event.caption,
+      },
+      sizeBytes: extracted.sizeBytes,
+      sha256: extracted.sha256,
+      externalMediaId: event.mediaId,
+      // The idempotency key: a retry after a commit is reported as already ingested.
+      externalMessageId: event.messageId,
+      uploadedByPhone: event.senderId,
+      signal: ctx.signal,
+    });
+  } catch (err) {
+    if (err instanceof DocumentLimitError) {
+      throw new DocumentIngestionUserError(UPLOAD_TOO_LARGE_MESSAGE, err.message);
+    }
+    throw err;
+  }
 
-  if (children.length === 0) {
+  if (result.chunkCount === 0) {
     throw new DocumentIngestionUserError(
       NO_TEXT_MESSAGE,
       `Chunking produced nothing usable for ${event.filename}.`
     );
   }
-
-  // The ceiling counts SEARCHABLE chunks, so it keeps its original meaning
-  // after parent/child chunking. Children are ~400 chars against the previous
-  // ~1500, so a document near the old limit now yields roughly 3.5x as many —
-  // the cap is applied to children deliberately, as that is what drives
-  // embedding cost and index size.
-  if (children.length > MAX_CHUNKS_PER_DOCUMENT) {
-    throw new DocumentIngestionUserError(
-      UPLOAD_TOO_LARGE_MESSAGE,
-      `${children.length} chunks exceeds the ${MAX_CHUNKS_PER_DOCUMENT}-chunk ceiling.`
-    );
-  }
-
-  return {
-    parents,
-    children,
-    sizeBytes: media.sizeBytes,
-    sha256: media.sha256 ?? event.sha256,
-  };
+  return result;
 }
 
 /** Happy path. Throws on any failure; `processDocumentIngestion` owns the policy. */
@@ -275,68 +294,11 @@ async function handleDocumentIngestion(
 
   const classificationLevel = resolveClassificationLevel(event.caption, user.permissionLevel);
 
-  // ── STEP 2: download, parse, redact, chunk ────────────────────────────────
-  const { parents, children, sizeBytes, sha256 } = await extractChunks(event, ctx);
+  // ── STEP 2: download, parse ───────────────────────────────────────────────
+  const extracted = await extractText(event, ctx);
 
-  // Contextual header, applied before embedding and stored as part of `content`
-  // so the generated `content_tsv` carries it into the lexical leg too.
-  const headerContext = { filename: event.filename, classificationLevel };
-  const parentTexts = parents.map((chunk) => withContextualHeader(chunk, headerContext));
-  const childTexts = children.map((chunk) => withContextualHeader(chunk, headerContext));
-
-  // ── STEP 3: embed in rate-limit-friendly batches ──────────────────────────
-  // Children only — parent rows are stored with embedding = NULL.
-  const vectors = await embedChunksInBatches(childTexts, ctx.signal);
-
-  // Generated up front: every chunk's metadata embeds it, and the document row
-  // and its chunks must agree on the same id.
-  const documentId = randomUUID();
-
-  const chunkMetadata = {
-    source: "whatsapp",
-    organization_id: user.organizationId ?? null,
-    wa_media_id: event.mediaId,
-    wa_message_id: event.messageId,
-    original_size_bytes: sizeBytes,
-  };
-
-  // Parents first — the FK needs them inserted before their children.
-  const records: DocumentChunkRecord[] = buildParentChildRecords({
-    parents,
-    children,
-    parentTexts,
-    childTexts,
-    vectors,
-    documentId,
-    filename: event.filename,
-    mimeType: event.mimeType,
-    uploadedByUserId: user.userId,
-    classificationLevel,
-    extra: chunkMetadata,
-  });
-
-  // ── STEP 4: single transaction — document row + every chunk ───────────────
-  const result = await insertDocumentWithChunks({
-    documentId,
-    source: "whatsapp",
-    filename: event.filename,
-    mimeType: event.mimeType,
-    sizeBytes,
-    sha256,
-    externalMediaId: event.mediaId,
-    externalMessageId: event.messageId,
-    uploadedByUserId: user.userId,
-    uploadedByPhone: event.senderId,
-    classificationLevel,
-    writePermissionLevel: user.permissionLevel,
-    documentMetadata: {
-      organization_id: user.organizationId ?? null,
-      uploaded_via: "whatsapp",
-      caption: event.caption,
-    },
-    embeddingIdentity: currentEmbeddingIdentity(),
-    chunks: records,
-  });
+  // ── STEP 3: plan, cap, embed and write through the shared corpus writer ───
+  const result = await storeDocument(event, ctx, user, classificationLevel, extracted);
 
   logInfo("document_ingestion_completed", "Document stored in the knowledge base.", {
     senderId: redactPhone(event.senderId),
@@ -345,12 +307,12 @@ async function handleDocumentIngestion(
     filename: event.filename,
     mimeType: event.mimeType,
     classificationLevel,
-    chunkCount: children.length,
+    chunkCount: result.chunkCount,
     insertedChunks: result.insertedChunkIds.length,
     alreadyIngested: result.alreadyIngested,
   });
 
-  // ── STEP 5: close the loop ────────────────────────────────────────────────
+  // ── STEP 4: close the loop ────────────────────────────────────────────────
   return deliverDoc(event, "doc-success", SUCCESS_MESSAGE, ctx, ctx.signal);
 }
 
