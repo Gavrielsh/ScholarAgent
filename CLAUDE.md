@@ -363,7 +363,7 @@ lib/core/             db.identifier, db.lexical, db.embeddingIdentity, db.iterat
 lib/security/         auth, crypto, guardrails (incl. the tiered distress reply)
 lib/domain/agent/     approvals (incl. Postgres store), crisis (incl. Postgres store), observability,
                       tools (incl. guards, distress alerts, and live wiring)
-lib/domain/chat/      agent, answerChecks, knowledgeGaps, prompt, rerank, session/memoryWorker
+lib/domain/chat/      agent, answerChecks, knowledgeGaps, llm, prompt, rerank, session/memoryWorker
 lib/domain/ingestion/ embeddings, pipeline (incl. reconciled parent/child plan),
                       parseIsolate, uploadJob, worker, rerankProvider
 app/api/upload/       route (202 accept + job status)

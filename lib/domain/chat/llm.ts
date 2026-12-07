@@ -521,9 +521,14 @@ export class ClaudeAdapter implements LlmAdapter {
   }
 }
 
+/** Reads an env var, trimmed; unset, empty, or whitespace-only yields the fallback. */
+function envOrDefault(name: string, fallback: string): string {
+  const value = process.env[name]?.trim();
+  return value ? value : fallback;
+}
+
 /** Read once at module load; `resolveFastModel` returns it for the Claude provider. */
-export const CLAUDE_FAST_MODEL =
-  process.env.CLAUDE_FAST_MODEL?.trim() ?? DEFAULT_FAST_MODEL;
+export const CLAUDE_FAST_MODEL = envOrDefault("CLAUDE_FAST_MODEL", DEFAULT_FAST_MODEL);
 
 /**
  * Cheap/fast model tier, used by the L0/L1 chat-history summarisers and by the
@@ -545,7 +550,7 @@ export function resolveFastModel(): string {
     case "openai":
       return "gpt-4o-mini";
     case "gemini":
-      return process.env.GEMINI_FAST_MODEL ?? "gemini-3.5-flash";
+      return envOrDefault("GEMINI_FAST_MODEL", "gemini-3.5-flash");
     case "claude":
       return CLAUDE_FAST_MODEL;
     default:
