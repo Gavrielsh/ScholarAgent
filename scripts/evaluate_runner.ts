@@ -49,9 +49,9 @@ import { assertCorpusEmbeddingIdentity } from "@/lib/core/db";
 import { isHttpTimeoutError } from "@/lib/core/http/fetchWithTimeout";
 import { currentEmbeddingIdentity } from "@/lib/domain/ingestion/embeddings";
 import { runBaselineRagCore } from "@/lib/domain/chat/rag";
-import { classifyGenerationLeakage } from "@/lib/domain/chat/generationLeakage";
 import {
   checkGroundedness,
+  classifyGenerationLeakage,
   groundednessJudgePrompt,
   judgeCounts,
   judgeMean,
@@ -59,7 +59,7 @@ import {
   type GroundednessJudgeCounts,
   type GroundednessJudgeError,
   type GroundednessVerdict,
-} from "@/lib/domain/chat/groundedness";
+} from "@/lib/domain/chat/answerChecks";
 import { getLlmAdapter, type LlmMessage } from "@/lib/domain/chat/llm";
 import {
   aggregateTwoStageLeakage,

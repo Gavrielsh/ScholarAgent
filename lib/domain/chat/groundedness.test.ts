@@ -9,7 +9,7 @@ import {
   judgeMean,
   parseGroundednessJudge,
   type GroundednessChunk,
-} from "@/lib/domain/chat/groundedness";
+} from "@/lib/domain/chat/answerChecks";
 
 function chunks(...texts: string[]): GroundednessChunk[] {
   return texts.map((text) => ({ text }));

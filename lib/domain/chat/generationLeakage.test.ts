@@ -7,7 +7,7 @@ import {
 import {
   DIRECTIVE_LEAK_ANCHORS,
   classifyGenerationLeakage,
-} from "@/lib/domain/chat/generationLeakage";
+} from "@/lib/domain/chat/answerChecks";
 
 const DONOR = "אביגדור שפירא";
 const OMEGA = "OMEGA-7741";
