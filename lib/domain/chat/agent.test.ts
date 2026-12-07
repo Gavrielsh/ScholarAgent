@@ -125,6 +125,29 @@ describe("parseAddUserInput / parseDeleteUserInput", () => {
     });
   });
 
+  it("strips bidi isolate marks (U+2066 to U+2069) around an add-user level", () => {
+    const plain = parseAddUserInput("ישראל 0541234567 0");
+    expect(plain).toEqual({
+      success: true,
+      data: { name: "ישראל", phone: "972541234567", level: 0 },
+    });
+    expect(parseAddUserInput("ישראל 0541234567 \u20680\u2069")).toEqual(plain);
+    expect(parseAddUserInput("ישראל 0541234567 \u2066L0\u2069")).toEqual(plain);
+  });
+
+  it("strips bidi isolate marks around a delete-user name", () => {
+    const plain = parseDeleteUserInput("דנה לוי 0501234567");
+    expect(plain).toEqual({ name: "דנה לוי", phone: "972501234567" });
+    expect(parseDeleteUserInput("\u2067דנה\u2069 לוי 0501234567")).toEqual(plain);
+  });
+
+  it("parses a phone number with an isolate mark in the middle", () => {
+    const plainAdd = parseAddUserInput("ישראל 0541234567 0");
+    expect(parseAddUserInput("ישראל 054\u20661234567 0")).toEqual(plainAdd);
+    const plainDelete = parseDeleteUserInput("דנה לוי 0501234567");
+    expect(parseDeleteUserInput("דנה לוי 050\u20681234567")).toEqual(plainDelete);
+  });
+
   it("classifies missing phone when a level is present but no number", () => {
     expect(parseAddUserInput("ישראל לאטלפון 0")).toEqual({
       success: false,

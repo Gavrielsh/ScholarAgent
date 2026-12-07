@@ -206,7 +206,7 @@ export const ADD_PARSE_ERROR_MESSAGES: Record<ParseAddUserFailureReason, string>
 };
 
 /** WhatsApp injects these into RTL number runs; they make /^[0-3]$/ fail. */
-const BIDI_CONTROL_CHARS = /[\u200E\u200F\u202A-\u202E]/g;
+const BIDI_CONTROL_CHARS = /[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 
 function stripBidiControls(value: string): string {
   return value.replace(BIDI_CONTROL_CHARS, "");
