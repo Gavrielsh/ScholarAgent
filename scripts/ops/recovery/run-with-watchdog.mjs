@@ -1,5 +1,5 @@
 /**
- * Outer deadline for scripts/recovery_reliability.ts.
+ * Outer deadline for scripts/smoke/recovery_reliability.ts.
  *
  * The suite's own timer cannot fire when that process is blocked in a libuv
  * poll: an unref'd timer is not part of the poll timeout, and even a
@@ -20,7 +20,7 @@ const linux = process.platform !== "win32";
 
 const child = spawn(
   process.execPath,
-  ["--env-file-if-exists=.env.local", "--import", "tsx", "scripts/recovery_reliability.ts"],
+  ["--env-file-if-exists=.env.local", "--import", "tsx", "scripts/smoke/recovery_reliability.ts"],
   {
     cwd: process.cwd(),
     env: process.env,

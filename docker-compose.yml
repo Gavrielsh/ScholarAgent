@@ -1,7 +1,7 @@
 services:
   # Local development and thesis benchmarking database. Runs in the default
   # profile alongside redis so `docker compose up -d` brings up everything the
-  # test suite, the migration runner and scripts/evaluate_runner.ts need, with
+  # test suite, the migration runner and scripts/eval/evaluate_runner.ts need, with
   # no external network latency in the measurements.
   #
   # The image must carry pgvector: 002_corpus_and_retrieval.sql declares vector(768)
@@ -162,7 +162,7 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.worker
-    command: ["node", "--import", "tsx", "scripts/doc_worker.ts"]
+    command: ["node", "--import", "tsx", "scripts/workers/doc_worker.ts"]
     container_name: scholaragent-doc-worker
     restart: unless-stopped
     stop_grace_period: 40s

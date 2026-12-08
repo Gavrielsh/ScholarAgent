@@ -159,7 +159,7 @@ function cacheSet(identity: string, text: string, value: number[]): void {
  *
  * ## Why a mock does not weaken the RLS gate
  *
- * `scripts/seed_eval_canaries.ts` probes each canary with `embedText` over the
+ * `scripts/eval/seed_eval_canaries.ts` probes each canary with `embedText` over the
  * canary's OWN content, so the query vector is bit-identical to the stored one:
  * cosine distance 0, rank 1, for any embedding function that is deterministic.
  * The positive control therefore still proves reachability, and the negative
@@ -344,7 +344,7 @@ export async function embedText(text: string, signal?: AbortSignal): Promise<num
  * The previous implementation filtered blanks and then mapped over the filtered
  * array, so a single empty string shifted every subsequent vector by one and
  * silently attached the wrong embedding to the wrong chunk. Callers
- * (`embedChunksInBatches` below, scripts/reconcile_documents.ts) only
+ * (`embedChunksInBatches` below, scripts/ops/reconcile_documents.ts) only
  * length-check the result, which
  * would not catch that. Blanks are now rejected up front so the alignment
  * contract is total.

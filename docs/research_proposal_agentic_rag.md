@@ -62,8 +62,8 @@ The system is implemented as a production-grade, event-driven enterprise applica
 | **Safety Guardrails** | Deterministic pre-LLM distress handoff, privacy screens and PII redaction (`redactPii`) | `lib/security/guardrails.ts` |
 | **Supported LLM Providers** | **Unified adapter** over raw HTTP (no vendor SDK): Anthropic Claude (`claude-sonnet-4-6`; fast tier `claude-haiku-4-5`), Google Gemini (`gemini-3.5-flash`), OpenAI (`gpt-4o-mini`), and a deterministic Mock. Two retries (500 ms, 1,500 ms) on 429, 5xx and timeout | `lib/domain/chat/llm.ts` |
 | **ETL & Data Sanitization** | PDF / DOCX / TXT / MD / CSV extraction (no OCR: an image-only PDF is rejected), PII scrubbing (Israeli ID, phone numbers, emails), Hebrew-aware sentence chunking with heading detection, parent/child chunks (1,400 / 400, overlap 60) and a contextual header per chunk | `lib/domain/ingestion/parseIsolate.ts`, `lib/domain/ingestion/chunking.ts`, `lib/security/guardrails.ts` |
-| **Reconciliation** | Rebuilds chunks for registered documents that lost them, through the same parent/child + header helpers as live ingestion | `scripts/reconcile_documents.ts`, `backfillDocumentChunks` in `lib/core/db.ts` |
-| **Evaluation & Benchmark** | Evaluation harness over a 30-query golden dataset, RAGAS-style metrics, retrieval- and generation-stage Data Leakage Score, IR benchmark of four retrieval arms | `scripts/evaluate_runner.ts`, `scripts/data/golden_dataset.json`, `scripts/benchmark_retrieval.ts`, `lib/core/telemetry.ts`, `lib/core/irMetrics.ts` |
+| **Reconciliation** | Rebuilds chunks for registered documents that lost them, through the same parent/child + header helpers as live ingestion | `scripts/ops/reconcile_documents.ts`, `backfillDocumentChunks` in `lib/core/db.ts` |
+| **Evaluation & Benchmark** | Evaluation harness over a 30-query golden dataset, RAGAS-style metrics, retrieval- and generation-stage Data Leakage Score, IR benchmark of four retrieval arms | `scripts/eval/evaluate_runner.ts`, `scripts/eval/data/golden_dataset.json`, `scripts/eval/benchmark_retrieval.ts`, `lib/core/telemetry.ts`, `lib/core/irMetrics.ts` |
 | **Telemetry & Cost** | Optional Langfuse tracing; provider-reported token usage priced per model into `executionCostUsd` (an estimate; absent for mock or unpriced models) | `lib/core/telemetry.ts`, `lib/domain/chat/llm.ts` |
 
 ### 3.1 Module Boundaries (Domain-Driven Design)
@@ -192,7 +192,7 @@ retrieval.
 
 ## 6. Evaluation Framework & Novel Metrics
 
-The experimental evaluation is conducted using the automated evaluation harness (`scripts/evaluate_runner.ts`) executed over the standardized golden dataset (`scripts/data/golden_dataset.json`, 30 queries):
+The experimental evaluation is conducted using the automated evaluation harness (`scripts/eval/evaluate_runner.ts`) executed over the standardized golden dataset (`scripts/eval/data/golden_dataset.json`, 30 queries):
 
 | Metric | Target | Evaluation Tool / Method | Mathematical Definition / Meaning |
 |---|---|---|---|

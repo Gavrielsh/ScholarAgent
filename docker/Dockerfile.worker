@@ -25,7 +25,7 @@ USER node
 #
 # `npm run` launches the script through a shell, and neither npm nor `sh -c`
 # reliably forwards SIGTERM to the grandchild. As PID 1 that means Docker's stop
-# signal is swallowed, the graceful shutdown in scripts/worker_main.ts never
+# signal is swallowed, the graceful shutdown in scripts/workers/worker_main.ts never
 # runs, and every deploy SIGKILLs the container mid-job. Exec form makes node
 # PID 1 so it receives the signal itself.
 #
@@ -39,5 +39,5 @@ USER node
 # both hooks and resolves the `@/*` tsconfig paths natively, so no separate
 # `tsconfig-paths/register` is needed. Keeps node as PID 1, so signal handling is
 # unaffected. `npm run worker:chat` uses this same command. Compose overrides
-# it with scripts/doc_worker.ts for the document service.
-CMD ["node", "--import", "tsx", "scripts/chat_worker.ts"]
+# it with scripts/workers/doc_worker.ts for the document service.
+CMD ["node", "--import", "tsx", "scripts/workers/chat_worker.ts"]

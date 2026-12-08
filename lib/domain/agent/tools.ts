@@ -291,7 +291,7 @@ function isManagedTarget(value: unknown): value is 1 | 2 | 3 {
 // ---------------------------------------------------------------------------
 
 // Typed tool registry. The live WhatsApp path reaches `invoke` through
-// `getLiveToolRegistry` below. `scripts/evaluate_runner.ts` does not import this module.
+// `getLiveToolRegistry` below. `scripts/eval/evaluate_runner.ts` does not import this module.
 // `invoke` is the only way to run a tool, and it never trusts a caller-supplied
 // permission level without checking it against the closed set 0 | 1 | 2 | 3
 // first. `-1` and `null` both pass a raw `<=` comparison in JavaScript, so
@@ -796,7 +796,7 @@ export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry 
 // ---------------------------------------------------------------------------
 
 // The six organizational tools. The exported executors stay side-effect free so
-// unit tests and `scripts/evaluate_runner.ts` do not touch Postgres or WhatsApp.
+// unit tests and `scripts/eval/evaluate_runner.ts` do not touch Postgres or WhatsApp.
 // `createOrganizationalRegistry({ executors })` is how the live orchestrator
 // replaces a stub. `requiresApproval` stays false: an L0-classified ingest is
 // gated per action by `actionNeedsApproval`, which `approvalScope` advertises

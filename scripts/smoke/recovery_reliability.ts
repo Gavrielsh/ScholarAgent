@@ -8,7 +8,7 @@
  * role leases and would take these jobs. Embeddings and the chat model are
  * forced to mock. Graph calls go to a local server. The hang parser is used
  * only when NODE_ENV is not production and the path stays inside
- * scripts/recovery/. Fixture phones are 13 digits. Nothing here is logged.
+ * scripts/ops/recovery/. Fixture phones are 13 digits. Nothing here is logged.
  *
  * Docker delivers SIGTERM, and that is what this suite sends on Linux. Windows
  * `child.kill("SIGTERM")` terminates the process without running the handler,
@@ -48,7 +48,7 @@ process.env.LLM_PROVIDER = "mock";
 process.env.EMBEDDING_PROVIDER = "mock";
 
 const PID_FILE = path.join(os.tmpdir(), "scholaragent-recovery-hang.pid");
-const HANG_SCRIPT = path.join(process.cwd(), "scripts", "recovery", "hang-parse.mjs");
+const HANG_SCRIPT = path.join(process.cwd(), "scripts", "ops", "recovery", "hang-parse.mjs");
 const TEXT_DELAY_MS = 3_000;
 const SHORT_LOCK = {
   WHATSAPP_JOB_TIMEOUT_MS: "8000",
@@ -133,7 +133,7 @@ function spawnWorker(
   role: "chat" | "doc",
   extra: Record<string, string | undefined>
 ): Running {
-  const script = role === "chat" ? "scripts/chat_worker.ts" : "scripts/doc_worker.ts";
+  const script = role === "chat" ? "scripts/workers/chat_worker.ts" : "scripts/workers/doc_worker.ts";
   const env: Record<string, string | undefined> = { ...process.env };
   delete env.REDIS_USERNAME;
   delete env.REDIS_PASSWORD;
@@ -588,7 +588,7 @@ async function cleanup(): Promise<void> {
 async function main(): Promise<void> {
   // Referenced on purpose. unref() leaves the timer out of the libuv poll
   // timeout, so a process blocked on Postgres, Redis, or a child never runs
-  // the callback. The outer scripts/recovery/run-with-watchdog.mjs is what
+  // the callback. The outer scripts/ops/recovery/run-with-watchdog.mjs is what
   // SIGKILLs the process group when this loop cannot wake at all.
   const watchdog = setTimeout(() => {
     fs.writeSync(1, `\n  recovery exceeded 6 minutes during: ${activeCheck}\n`);

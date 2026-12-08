@@ -25,15 +25,15 @@ local_data/*
 !local_data/eval_corpus/
 
 # Regenerated benchmark/evaluation artifacts (`npm run benchmark` / `evaluate`).
-# Written as `scripts/output/*` rather than `scripts/output/`: a trailing-slash
+# Written as `scripts/eval/output/*` rather than `scripts/eval/output/`: a trailing-slash
 # pattern excludes the directory itself, so a later negation cannot re-include
 # anything inside.
-scripts/output/*
+scripts/eval/output/*
 # ...except the files committed as evidence for the thesis's reported
 # benchmark and evaluation numbers.
-!scripts/output/.gitkeep
-!scripts/output/benchmark_summary.md
-!scripts/output/evaluation_results_2026-11-18_11-04-54.csv
+!scripts/eval/output/.gitkeep
+!scripts/eval/output/benchmark_summary.md
+!scripts/eval/output/evaluation_results_2026-11-18_11-04-54.csv
 
 # Editor and assistant state — machine-local, not project configuration
 .cursor/

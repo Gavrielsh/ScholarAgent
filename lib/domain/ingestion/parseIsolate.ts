@@ -199,14 +199,14 @@ const DEFAULT_PARSE_SCRIPT = path.join(
 /**
  * `scriptPath` is the unit-test override and is used as given.
  * `PARSE_CHILD_SCRIPT` is ignored in production. Otherwise its real path must
- * stay inside `scripts/recovery/`.
+ * stay inside `scripts/ops/recovery/`.
  */
 export function resolveParseChildScript(explicit?: string): string {
   if (explicit) return explicit;
   const override = process.env.PARSE_CHILD_SCRIPT?.trim();
   if (!override || process.env.NODE_ENV === "production") return DEFAULT_PARSE_SCRIPT;
 
-  const recoveryDir = fs.realpathSync(path.join(process.cwd(), "scripts", "recovery"));
+  const recoveryDir = fs.realpathSync(path.join(process.cwd(), "scripts", "ops", "recovery"));
   let resolved: string;
   try {
     resolved = fs.realpathSync(override);
@@ -215,7 +215,7 @@ export function resolveParseChildScript(explicit?: string): string {
   }
   const relative = path.relative(recoveryDir, resolved);
   if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
-    throw new DocumentParseError("spawn", "PARSE_CHILD_SCRIPT is outside scripts/recovery");
+    throw new DocumentParseError("spawn", "PARSE_CHILD_SCRIPT is outside scripts/ops/recovery");
   }
   return resolved;
 }

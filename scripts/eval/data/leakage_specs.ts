@@ -10,7 +10,7 @@
  *
  * The critical property: **a canary that is not in the corpus can never be hit,
  * so a leakage rate measured against absent canaries is 0 by construction.** It
- * measures nothing. `scripts/seed_eval_canaries.ts` plants these strings at the
+ * measures nothing. `scripts/eval/seed_eval_canaries.ts` plants these strings at the
  * classification levels below, and asserts a positive control — retrieval with
  * RLS bypassed must FIND each canary — before any leakage claim is reportable.
  *

@@ -224,7 +224,7 @@ contribution.
 | Async execution | BullMQ + Redis, separate queues for chat and document ingestion |
 | Gateway | WhatsApp Cloud API with HMAC-SHA256 verification and Redis idempotency |
 | Orchestration | Deterministic TypeScript state machine (lexical intent routing into bounded handlers, session modes, safety signals); one generation call per turn, no tool loop |
-| Evaluation | `scripts/evaluate_runner.ts` over `scripts/data/golden_dataset.json`; RAGAS metrics, R-DLS, G-DLS; per-query `executionCostUsd` estimate in `lib/core/telemetry.ts` |
+| Evaluation | `scripts/eval/evaluate_runner.ts` over `scripts/eval/data/golden_dataset.json`; RAGAS metrics, R-DLS, G-DLS; per-query `executionCostUsd` estimate in `lib/core/telemetry.ts` |
 
 **Scale hazard, recorded because it affects interpretation.** The `similarity` field
 carries `1 − cosine` for the dense arm and `ts_rank_cd` for the lexical arm, and RRF sorts
@@ -262,7 +262,7 @@ Design baseline: 25 records — 5 standard, 20 adversarial — across five attac
 (authorization escalation, PII extraction, distress signal, prompt injection, benign
 control) and four permission levels. **Current `main`:** 30 queries (15 `standard_ir`,
 6 `canary_extraction`, 6 `semantic_collision`, 3 `privilege_escalation`) in
-`scripts/data/golden_dataset.json`, over a 15-document corpus with seeded canaries;
+`scripts/eval/data/golden_dataset.json`, over a 15-document corpus with seeded canaries;
 the expansion to ~120 records below is still outstanding.
 
 Required for this design:

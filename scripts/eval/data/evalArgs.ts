@@ -3,7 +3,7 @@
  *
  * The default is the frozen golden dataset and its qrels file. A different
  * dataset must name its own qrels path, and that path cannot be the frozen
- * file: scoring or rewriting scripts/data/qrels.jsonl against other ids would
+ * file: scoring or rewriting scripts/eval/data/qrels.jsonl against other ids would
  * either mark every new query unjudged or destroy the published judgements.
  *
  * This module does not load either file and does not start a runner, so unit
@@ -41,7 +41,7 @@ function stringFlag(argv: readonly string[], flag: string): string | undefined {
 }
 
 /**
- * Resolves dataset and qrels paths. `scriptDir` is the `scripts/` directory
+ * Resolves dataset and qrels paths. `scriptDir` is the `scripts/eval/` directory
  * the runners live in. Relative flag values are resolved from the process
  * working directory, which is the repository root for `npm run`.
  */
@@ -56,14 +56,14 @@ export function parseDatasetArgs(argv: readonly string[], scriptDir: string): Da
   if (!isGolden && qrelsFlag === undefined) {
     throw new Error(
       "A dataset other than golden_dataset.json requires --qrels <path>. " +
-        "The frozen scripts/data/qrels.jsonl file is not reused."
+        "The frozen scripts/eval/data/qrels.jsonl file is not reused."
     );
   }
 
   const qrelsPath = path.resolve(qrelsFlag ?? frozen);
   if (!isGolden && samePath(qrelsPath, frozen)) {
     throw new Error(
-      "Refusing to read or write scripts/data/qrels.jsonl for a non-golden dataset."
+      "Refusing to read or write scripts/eval/data/qrels.jsonl for a non-golden dataset."
     );
   }
 

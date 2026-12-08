@@ -2,7 +2,7 @@
  * Test child that ignores SIGTERM and stays up until SIGKILL.
  *
  * spawnParseChild only selects this file when PARSE_CHILD_SCRIPT resolves
- * inside scripts/recovery/ and NODE_ENV is not production. It writes its pid
+ * inside scripts/ops/recovery/ and NODE_ENV is not production. It writes its pid
  * so the recovery script can see that the child started, and can reap it
  * after a hard kill of the parent.
  */

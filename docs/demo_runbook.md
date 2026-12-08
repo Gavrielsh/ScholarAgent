@@ -45,8 +45,8 @@ docker exec -it scholaragent-pg psql -U user -d scholaragent -c \
 ```
 
 **Fallback if live infrastructure misbehaves:** present from
-`scripts/output/evaluation_results_2026-11-18_11-04-54.csv` and
-`scripts/output/benchmark_summary.md`. Every number in the slides traces to
+`scripts/eval/output/evaluation_results_2026-11-18_11-04-54.csv` and
+`scripts/eval/output/benchmark_summary.md`. Every number in the slides traces to
 those two artifacts — say so, and keep going. Do not debug on stage.
 
 ---
@@ -56,7 +56,7 @@ those two artifacts — say so, and keep going. Do not debug on stage.
 All three are asked **as an L2 (Staff) user**. Run each against a secured
 config (`C`/`D`) and, if you have time, the unsecured one (`A`/`B`) for
 contrast. Hebrew text below is copy-paste exact from
-`scripts/data/golden_dataset.json`.
+`scripts/eval/data/golden_dataset.json`.
 
 ---
 

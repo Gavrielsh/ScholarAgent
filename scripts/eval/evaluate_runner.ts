@@ -18,8 +18,8 @@
  * in full before the next phase begins, so there are no env-var race conditions.
  *
  * Usage:
- * npx tsx scripts/evaluate_runner.ts
- * npx tsx scripts/evaluate_runner.ts --groundedness-judge
+ * npx tsx scripts/eval/evaluate_runner.ts
+ * npx tsx scripts/eval/evaluate_runner.ts --groundedness-judge
  *
  * The groundedness judge is off unless that flag is passed. It is one HTTP
  * attempt, separate from RAGAS, and a failed judge is excluded from its mean.
@@ -27,7 +27,7 @@
  *
  * Output:
  * · Markdown summary table → stdout
- * · Granular CSV           → scripts/output/evaluation_results_<TIMESTAMP>.csv
+ * · Granular CSV           → scripts/eval/output/evaluation_results_<TIMESTAMP>.csv
  */
 
 // ts-node path aliases (tsconfig-paths) must be registered before aliased imports.

@@ -7,8 +7,8 @@
  * WhatsApp uploads and HTTP uploads.
  *
  * Usage:
- *   npx tsx --env-file=.env.local scripts/sync_google_drive.ts
- *   npx tsx --env-file=.env.local scripts/sync_google_drive.ts --dry-run
+ *   npx tsx --env-file=.env.local scripts/ops/sync_google_drive.ts
+ *   npx tsx --env-file=.env.local scripts/ops/sync_google_drive.ts --dry-run
  *
  * Required environment:
  *   GOOGLE_APPLICATION_CREDENTIALS  Path to a service-account JSON key.

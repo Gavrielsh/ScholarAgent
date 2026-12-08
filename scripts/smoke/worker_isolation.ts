@@ -8,7 +8,7 @@
  * not run docker. Stop `npm run worker:chat` and `npm run worker:doc`
  * first — they would steal the probe jobs and hold the leases.
  *
- * This does not spawn scripts/chat_worker.ts. That process exits without
+ * This does not spawn scripts/workers/chat_worker.ts. That process exits without
  * WhatsApp credentials and would consume real queue traffic. The exit-1
  * condition is WorkerLease.acquire() returning false.
  */

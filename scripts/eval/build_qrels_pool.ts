@@ -3,7 +3,7 @@
  *
  * Runs the active retrieval arms over every golden-dataset query with RLS
  * BYPASSED, takes the union of what they return, and writes one candidate per
- * line to scripts/data/qrels.jsonl with `grade: null` for a human to fill in.
+ * line to scripts/eval/data/qrels.jsonl with `grade: null` for a human to fill in.
  * R5 is included only when a cross-encoder is configured.
  *
  * RLS is bypassed deliberately. Pooling under a tier would truncate the relevant

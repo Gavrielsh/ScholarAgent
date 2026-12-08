@@ -30,7 +30,7 @@
  * than something to edit by hand.
  *
  * Usage:
- *   npx tsx scripts/ingest_directory.ts
+ *   npx tsx scripts/ops/ingest_directory.ts
  *   npm run ingest -- --base local_data/eval_corpus
  */
 

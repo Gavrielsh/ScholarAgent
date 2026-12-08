@@ -126,7 +126,10 @@ migrations/                  001 identities, 002 corpus, 003 users/chat/ops,
                              006 whatsapp_inbox, 007 whatsapp_outbox, 008 upload_jobs,
                              009 embedding identity, 010 Hebrew lexical, 011 agent operations,
                              012 crisis request dedupe, run.ts
-scripts/                     Operational entry points, snake_case, via `node --import tsx`
+scripts/                     Operational entry points, snake_case, via `node --import tsx`:
+                             workers/ (chat, doc, worker_main), ops/ (ingest, Drive sync,
+                             reconcile, recovery/), eval/ (runners, data/, output/),
+                             smoke/ (live Postgres/Redis checks behind npm run test:*)
 local_data/eval_corpus/      15-document L0/L1/L2 synthetic corpus for the thesis
 docs/                        Research proposals, AI-contribution plan, empirical results
                              (Hebrew), demo runbook
@@ -139,7 +142,7 @@ Two placements are deliberate and have bitten before:
   `agent → rag → agent` import cycle.
 - **`lib/domain/whatsapp/worker.ts`** owns the queue *and* the handler. Only
   generic plumbing lives in `lib/core/queue.ts`. The processes are
-  `scripts/chat_worker.ts` and `scripts/doc_worker.ts` (`scripts/worker_main.ts`).
+  `scripts/workers/chat_worker.ts` and `scripts/workers/doc_worker.ts` (`scripts/workers/worker_main.ts`).
   Chat also runs the memory worker and is the only sweeper. The duplicate-consumer
   lease is `lib/core/workerLease.ts`.
 - **PDF and DOCX parsing** runs in `lib/domain/ingestion/parseChild.mjs`, spawned
@@ -149,7 +152,7 @@ Two placements are deliberate and have bitten before:
   abort, a corrupt file, a zip-budget failure, and an output overrun are user
   errors and are not retried. Only a failure to start the child is retried.
   `PARSE_CHILD_SCRIPT` is ignored when `NODE_ENV` is `production`; otherwise the
-  resolved path must stay inside `scripts/recovery/`.
+  resolved path must stay inside `scripts/ops/recovery/`.
 - **HTTP upload is asynchronous.** `POST /api/upload` checks auth, size, MIME,
   magic bytes, and the DOCX zip budget, inserts `upload_jobs` (bytes included),
   enqueues `{ source: "http", uploadJobId }` on `document-ingestion`, and
@@ -312,7 +315,7 @@ seconds. The order is fixed:
    `WHATSAPP_WEBHOOK_RECEIPT_TIMEOUT_MS`. The global 300 / minute cap still
    applies only to senders absent from `users`.
 4. Enqueue. Failure or a 2s timeout still ACKs: the row stays `received` and the
-   sweeper in `scripts/chat_worker.ts` re-enqueues it. Redis down is no
+   sweeper in `scripts/workers/chat_worker.ts` re-enqueues it. Redis down is no
    longer a 503.
 5. ACK.
 
@@ -373,10 +376,10 @@ lib/domain/retrieval/ rerankProvider
 app/api/upload/       route (202 accept + job status)
 lib/domain/whatsapp/  webhook, worker, inbox, outbox, dispatch, sweep
 migrations/           checksum
-scripts/              grade_qrels, data/golden_dataset, data/orgEvalDataset, data/evalArgs
+scripts/eval/         grade_qrels, data/golden_dataset, data/orgEvalDataset, data/evalArgs
 ```
 
-Live Postgres is a separate command: `npm run test:rls` (`scripts/rls_integration.ts`).
+Live Postgres is a separate command: `npm run test:rls` (`scripts/smoke/rls_integration.ts`).
 `npm run test:inbox`, `npm run test:outbox`, `npm run test:upload`,
 `npm run test:recovery`, `npm run test:migrations`, `npm run test:embeddings`, and
 `npm run test:iterative-scan`, and `npm run test:hebrew` are the same kind of check. Recovery spawns the real
@@ -474,7 +477,7 @@ module boundaries on purpose.
   `1 − cosine` for dense rows and `ts_rank_cd` for lexical rows, which share no
   scale. Filter on re-rank scores or `rrfScore` only
   (`lib/domain/chat/rerank.ts`).
-- **Reconcile mirrors live ingestion.** `scripts/reconcile_documents.ts` builds
+- **Reconcile mirrors live ingestion.** `scripts/ops/reconcile_documents.ts` builds
   its rows with `planParentChildChunks` and `buildParentChildRecords` from
   `chunking.ts` — the same helpers HTTP upload and WhatsApp ingestion use — so a
   repaired document gets 1400/400 (overlap 60) parent/child chunks and contextual

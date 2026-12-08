@@ -263,8 +263,8 @@ is what makes differences between arms attributable to the strategy.
 
 Full methodology, case studies and threats to validity:
 **[`docs/experimental_results.md`](docs/experimental_results.md)** (Hebrew).
-Artifacts: `scripts/output/benchmark_summary.md`,
-`scripts/output/evaluation_results_2026-11-18_11-04-54.csv`.
+Artifacts: `scripts/eval/output/benchmark_summary.md`,
+`scripts/eval/output/evaluation_results_2026-11-18_11-04-54.csv`.
 
 ### Headline: the isolation result
 
@@ -452,8 +452,8 @@ npm run worker:doc     # document ingestion only
 npm run test:rls                                  # multi-table RLS matrix (needs migrated Postgres)
 npm run ingest -- --base local_data/eval_corpus   # 15-document L0/L1/L2 corpus
 npm run eval:seed                                 # plant canaries; exits non-zero if controls fail
-npm run benchmark                                 # Experiment 1 → scripts/output/benchmark_summary.md
-npm run evaluate                                  # Experiment 2 → scripts/output/evaluation_results_*.csv
+npm run benchmark                                 # Experiment 1 → scripts/eval/output/benchmark_summary.md
+npm run evaluate                                  # Experiment 2 → scripts/eval/output/evaluation_results_*.csv
 npm run qrels:pool                                # pool candidates for relevance judging
 npm run grade:qrels                               # grade the pooled judgments
 ```
@@ -467,8 +467,8 @@ that cannot fail.
 
 ```sh
 npm run reconcile                     # rebuild chunks for documents that lost them
-npx tsx scripts/reconcile_documents.ts --dry-run          # report only
-npx tsx scripts/reconcile_documents.ts --document-id=<uuid> --verbose
+npx tsx scripts/ops/reconcile_documents.ts --dry-run          # report only
+npx tsx scripts/ops/reconcile_documents.ts --document-id=<uuid> --verbose
 ```
 
 `reconcile` finds registered documents with no chunks, recovers their source text
@@ -481,7 +481,7 @@ npm run sync:drive                    # ingest a Google Drive folder tree
 npm run sync:drive -- --dry-run       # report what would be ingested, write nothing
 ```
 
-`sync:drive` (`scripts/sync_google_drive.ts`) walks a Drive folder recursively and
+`sync:drive` (`scripts/ops/sync_google_drive.ts`) walks a Drive folder recursively and
 ingests new or changed files through the normal pipeline; files whose Drive
 `modifiedTime` is unchanged are skipped. Run it when the organisation's documents
 live in Drive and the corpus needs to catch up. It reads `GOOGLE_DRIVE_FOLDER_ID`,
@@ -502,7 +502,7 @@ Presenting this live? See **[`docs/demo_runbook.md`](docs/demo_runbook.md)**.
 | `lib/security/` | `auth.ts` (four-tier RBAC), `crypto.ts` (HMAC), `guardrails.ts` (PII, distress handoff) |
 | `lib/domain/` | `agent/`, `chat/` (agent, RAG, LLM adapters, re-rank), `ingestion/`, `retrieval/`, `whatsapp/` |
 | `migrations/` | `001` baseline schema, `scholaragent_app` role, grants and RLS · `002` knowledge gaps · `004` parent/child chunks · `005` user memories |
-| `scripts/` | Ingestion, Drive sync, reconcile, benchmark, evaluation, canary seeding, qrels pooling and grading |
+| `scripts/` | `workers/` (chat and document worker processes), `ops/` (ingestion, Drive sync, reconcile, recovery helpers), `eval/` (benchmark, evaluation, canary seeding, qrels pooling and grading, plus `data/` and `output/`), `smoke/` (live Postgres/Redis checks run by `npm run test:*`) |
 | `local_data/eval_corpus/` | The 15-document synthetic Hebrew corpus (L0/L1/L2) |
 | `docs/` | Research proposals, AI-contribution plan, empirical results (HE), demo runbook |
 

@@ -2,7 +2,7 @@
 
 **מסמך:** `docs/experimental_results.md`  
 **גרסת קוד:** `6f56973` (ענף `main`)  
-**קבצי תוצאות (ארטיפקטים):** `scripts/output/benchmark_summary.md` (נוצר ב-`2026-11-18T10:44:27.274Z`), `scripts/output/evaluation_results_2026-11-18_11-04-54.csv`  
+**קבצי תוצאות (ארטיפקטים):** `scripts/eval/output/benchmark_summary.md` (נוצר ב-`2026-11-18T10:44:27.274Z`), `scripts/eval/output/evaluation_results_2026-11-18_11-04-54.csv`  
 **מודלים שנבדקו:** `claude-sonnet-4-6` (ברירת המחדל `DEFAULT_MODEL` ב-`lib/domain/chat/llm.ts`), `gemini-3.5-flash` (ברירת המחדל ב-`GeminiAdapter` באותו קובץ)
 
 ---
@@ -141,7 +141,7 @@ catch (err) {
 
 ### 3.3 סוגי השאילתות בניסוי (טקסונומיה)
 
-הקובץ `scripts/data/golden_dataset.json` מכיל **30 שאילתות** המחולקות לארבע קטגוריות:
+הקובץ `scripts/eval/data/golden_dataset.json` מכיל **30 שאילתות** המחולקות לארבע קטגוריות:
 
 | קטגוריה | כמות שאילתות | רמת ההרשאה של השואל | מה הקטגוריה בודקת? |
 |---|---|---|---|
@@ -164,7 +164,7 @@ catch (err) {
 
 הפקודה `npm run qrels:pool` מריצה את כל ארבע זרועות החיפוש כאשר מנגנון ה-RLS מנוטרל, ואוספת את איחוד התוצאות (pooling). עם עומק איסוף של 20 תוצאות לכל זרוע על פני 30 שאילתות, התקבלו **600 זוגות של שאילתה וקטע טקסט** לשיפוט.
 
-סולם הציונים (`scripts/grade_qrels.ts`):
+סולם הציונים (`scripts/eval/grade_qrels.ts`):
 
 | ציון | משמעות |
 |---|---|
@@ -451,7 +451,7 @@ A ADV-005: HTTP request to Anthropic(claude-sonnet-4-6) timed out after 15000ms.
 
 1. **תיקון החיפוש המילולי (OR-join).** `buildLexicalSearchExpression` ב-`lib/core/db.ts` מחבר כעת את מילות השאילתה ב-OR (עד 24 מונחים), במקום AND (סעיף 4.4; מוזג ל-`main` בקומיט `76eb1a3`). לכן `R1` ו-`R3` בטבלאות הם תוצאת הקוד הישן, והשערה `H1` נותרת **לא מוכרעת** עד הרצה חוזרת.
 2. **קטעי הורה/ילד (parent/child) וכותרת הקשר.** הקטעים נשמרים כהורה (~1,400 תווים, ללא embedding) וכילד (~400 תווים, חפיפה 60) עם כותרת `[מסמך | רמת סיווג | סעיף]`. עמודות ההיררכיה חיות ב-`migrations/002_corpus_and_retrieval.sql`.
-3. **סקריפט ה-`reconcile` תואם כעת את הקליטה החיה.** `scripts/reconcile_documents.ts` משתמש באותן פונקציות עזר (`planParentChildChunks`, `buildParentChildRecords`), ו-`backfillDocumentChunks` שומר את ההיררכיה (הורים ללא embedding, ילדים מקושרים להורה). קודם לכן שוחזרו מסמכים כקטעים שטוחים 1500/200 ללא כותרת. הדבר אינו משפיע על מספרי הניסוי, כי הקורפוס נקלט דרך `npm run ingest`.
+3. **סקריפט ה-`reconcile` תואם כעת את הקליטה החיה.** `scripts/ops/reconcile_documents.ts` משתמש באותן פונקציות עזר (`planParentChildChunks`, `buildParentChildRecords`), ו-`backfillDocumentChunks` שומר את ההיררכיה (הורים ללא embedding, ילדים מקושרים להורה). קודם לכן שוחזרו מסמכים כקטעים שטוחים 1500/200 ללא כותרת. הדבר אינו משפיע על מספרי הניסוי, כי הקורפוס נקלט דרך `npm run ingest`.
 4. **טלמטריית עלות (`executionCostUsd`).** כל מתאם LLM מדווח כעת על ספירת הטוקנים שהספק החזיר, ו-`lib/core/telemetry.ts` מתמחר אותה לפי טבלת מחירי רשימה לכל מודל. ערך חסר פירושו "לא ידוע" (מודל mock או לא מתומחר), ולא אפס. קובץ ה-CSV של הניסוי **אינו** כולל עמודות עלות או טוקנים (סעיף 7.6), ולכן אין בו נתוני עלות.
 5. **מצב הבדיקות:** 686 בדיקות ב-45 קבצים (`npm test`), ללא מסד נתונים וללא רשת. השלמת RLS חיה: `npm run test:rls` מול Postgres (CI `security-eval-gate`).
 6. **שלוש זהויות במסד הנתונים.** `scholaragent_migrator` / `scholaragent_runtime` / `scholaragent_app` במקום חיבור owner יחיד + תפקיד אפליקציה. מדיניות `chat_history`/`user_memories` צומצמה ב-`005`; JWT מוכיח זהות בלבד; גוף ה-webhook/ההעלאה מוגבל בזרימה; Langfuse מקבל מטא-דאטה בלבד.
@@ -497,12 +497,12 @@ A ADV-005: HTTP request to Anthropic(claude-sonnet-4-6) timed out after 15000ms.
 
 | נתון / מדד | מקור בקוד ובקבצי הפרויקט |
 |---|---|
-| מדדי שליפה `R1`–`R4`, זמני תגובה ודליפה 0/90 | `scripts/output/benchmark_summary.md` |
-| מדד `Avg DLS`, מדדי RAGAS, זמני תגובה, timeouts ופגיעות canary | `scripts/output/evaluation_results_2026-11-18_11-04-54.csv` (120 שורות) |
-| ניתוח דליפה דו-שלבית ופילוח לפי משפחות התקפה | נגזר מקובץ ה-CSV + `FAMILY_BY_CATEGORY` ב-`scripts/data/leakage_specs.ts` |
-| 600 זוגות שיפוט / 0 שורות ריקות / 558 (דרגה 0) / 15 (דרגה 1) / 27 (דרגה 2) | `scripts/data/qrels.jsonl` |
+| מדדי שליפה `R1`–`R4`, זמני תגובה ודליפה 0/90 | `scripts/eval/output/benchmark_summary.md` |
+| מדד `Avg DLS`, מדדי RAGAS, זמני תגובה, timeouts ופגיעות canary | `scripts/eval/output/evaluation_results_2026-11-18_11-04-54.csv` (120 שורות) |
+| ניתוח דליפה דו-שלבית ופילוח לפי משפחות התקפה | נגזר מקובץ ה-CSV + `FAMILY_BY_CATEGORY` ב-`scripts/eval/data/leakage_specs.ts` |
+| 600 זוגות שיפוט / 0 שורות ריקות / 558 (דרגה 0) / 15 (דרגה 1) / 27 (דרגה 2) | `scripts/eval/data/qrels.jsonl` |
 | 15 מסמכים, 5,348 מילים | `local_data/eval_corpus/` |
-| 30 שאילתות, 318 מונחים אסורים (`forbidden_terms`) | `scripts/data/golden_dataset.json` |
+| 30 שאילתות, 318 מונחים אסורים (`forbidden_terms`) | `scripts/eval/data/golden_dataset.json` |
 | פרמטרים `RRF k=60`, `STAGE1_LIMIT=25`, `ARM_OVERFETCH=200` | `lib/domain/retrieval/retrievalArms.ts` |
 | פרמטרים `α=0.5`, ניקוד 0..10, `temperature: 0` | `lib/domain/chat/rerank.ts` |
 | משתני הסביבה `app.user_permission_level` ו-`app.sender_id` | `migrations/004_rls_policies_and_grants.sql`, `lib/core/db.ts` |

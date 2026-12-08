@@ -42,18 +42,18 @@
  *
  * Usage:
  *   npm run reconcile
- *   npx tsx scripts/reconcile_documents.ts --dry-run
- *   npx tsx scripts/reconcile_documents.ts --limit=25 --verbose
- *   npx tsx scripts/reconcile_documents.ts --document-id=<uuid>
- *   npx tsx scripts/reconcile_documents.ts --source-dir=./local_data/documents
- *   npx tsx scripts/reconcile_documents.ts --allow-media-download
+ *   npx tsx scripts/ops/reconcile_documents.ts --dry-run
+ *   npx tsx scripts/ops/reconcile_documents.ts --limit=25 --verbose
+ *   npx tsx scripts/ops/reconcile_documents.ts --document-id=<uuid>
+ *   npx tsx scripts/ops/reconcile_documents.ts --source-dir=./local_data/documents
+ *   npx tsx scripts/ops/reconcile_documents.ts --allow-media-download
  *
  * Exits 1 if any document failed, so a cron or CI wrapper notices.
  */
 
 // dotenv runs before the library imports below on purpose: several of them read
 // process.env at module scope, and ts-node/tsx emit CommonJS requires in source
-// order (same pattern as scripts/ingest_directory.ts).
+// order (same pattern as scripts/ops/ingest_directory.ts).
 import path from "node:path";
 import dotenv from "dotenv";
 dotenv.config({ path: ".env.local" });
@@ -151,7 +151,7 @@ interface Options {
 }
 
 const USAGE = `
-Usage: npx tsx scripts/reconcile_documents.ts [options]
+Usage: npx tsx scripts/ops/reconcile_documents.ts [options]
 
   --dry-run                 Report what would be rebuilt; embed and write nothing.
   --limit=N                 Maximum documents to process (default ${DEFAULT_LIMIT}).

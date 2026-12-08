@@ -4,7 +4,7 @@
 // path does not call out and evaluate_runner stays on the RLS-ranked list.
 //
 // Kept separate from lib/domain/chat/agent.ts: the orchestrator calls into this
-// module, and scripts/evaluate_runner.ts calls `runBaselineRagCore` directly
+// module, and scripts/eval/evaluate_runner.ts calls `runBaselineRagCore` directly
 // without ever touching intent routing or the admin handlers.
 
 import {
@@ -69,7 +69,7 @@ export interface BaselineRagInput {
    * Optional, and absent on purpose in the evaluation harness: `UserContext`
    * carries no phone number, so only the WhatsApp path can supply it. With it
    * unset no memory is read and the prompt is byte-identical to before this
-   * feature existed, which keeps scripts/evaluate_runner.ts comparable to the
+   * feature existed, which keeps scripts/eval/evaluate_runner.ts comparable to the
    * recorded results in docs/experimental_results.md.
    */
   senderId?: string | null;

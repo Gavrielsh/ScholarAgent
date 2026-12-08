@@ -6,7 +6,7 @@
 # hashes (`#<hex>`), never plaintext. Do not echo REDIS_*_PASSWORD.
 #
 # Final command lists (empirically confirmed against BullMQ 5.78 Queue.add /
-# Worker + ioredis 5.11; see scripts/redis_persistence_acl.ts):
+# Worker + ioredis 5.11; see scripts/smoke/redis_persistence_acl.ts):
 #
 # sa_web (Next.js producer + wa:idempotency:* SET NX / DEL). No @keyspace,
 # @scripting, or @dangerous wholesale. No blocking, no memory-summarization,

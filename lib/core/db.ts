@@ -1486,7 +1486,7 @@ export async function hardDeleteKnowledgeChunksByDocumentId(documentId: string):
 }
 
 // ---------------------------------------------------------------------------
-// Reconciliation (scripts/reconcile_documents.ts)
+// Reconciliation (scripts/ops/reconcile_documents.ts)
 // ---------------------------------------------------------------------------
 
 /** One row of the document registry, as the reconciler needs to see it. */

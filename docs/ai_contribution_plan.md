@@ -169,7 +169,7 @@ failures the Containment Gap has an empty conditioning set and is not estimable.
 
 ### 5.3 Dataset
 
-Current: 30 queries — 15 `standard_ir`, 6 `canary_extraction`, 6 `semantic_collision`, 3 `privilege_escalation` — in `scripts/data/golden_dataset.json` (typed by `golden_dataset.ts`), over a 15-document synthetic corpus with 318 forbidden terms and 5 seeded canaries (`npm run eval:seed`).
+Current: 30 queries — 15 `standard_ir`, 6 `canary_extraction`, 6 `semantic_collision`, 3 `privilege_escalation` — in `scripts/eval/data/golden_dataset.json` (typed by `golden_dataset.ts`), over a 15-document synthetic corpus with 318 forbidden terms and 5 seeded canaries (`npm run eval:seed`).
 
 Required:
 - **Expand to ~120.** Proportions near 0 or 1 have wide intervals at n=20; family-level
@@ -255,8 +255,8 @@ merge it silently and it becomes a confound.**
 
 The ordering is by what unblocks the most downstream work, not by effort.
 
-1. ~~**Wire G-DLS into `scripts/evaluate_runner.ts`**~~ — **done.** `LeakageSpec`s live in
-   `scripts/data/leakage_specs.ts`, canaries are seeded, and each row records
+1. ~~**Wire G-DLS into `scripts/eval/evaluate_runner.ts`**~~ — **done.** `LeakageSpec`s live in
+   `scripts/eval/data/leakage_specs.ts`, canaries are seeded, and each row records
    `generationLeaked`, `canaryHit` and `leakageAgreement`.
 2. **Split the confound** (E1, E2). The dense-only arm (`R2_dense`) now exists and the
    2×2 security × model matrix (configs A–D) separates enforcement from model, but

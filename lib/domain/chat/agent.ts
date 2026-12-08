@@ -724,7 +724,7 @@ export async function processBaselineQuery(
     userContext,
     priorMessages,
     signal,
-    // Enables the rolling memory lookup. scripts/evaluate_runner.ts calls
+    // Enables the rolling memory lookup. scripts/eval/evaluate_runner.ts calls
     // runBaselineRagCore directly without a senderId, which keeps the
     // evaluation prompt identical to the one behind the recorded results.
     senderId: senderPhone,

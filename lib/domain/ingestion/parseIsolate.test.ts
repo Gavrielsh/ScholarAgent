@@ -324,7 +324,7 @@ function setNodeEnv(value: string | undefined): void {
 describe("resolveParseChildScript", () => {
   const previousNodeEnv = process.env.NODE_ENV;
   const previousScript = process.env.PARSE_CHILD_SCRIPT;
-  const hang = path.join(process.cwd(), "scripts", "recovery", "hang-parse.mjs");
+  const hang = path.join(process.cwd(), "scripts", "ops", "recovery", "hang-parse.mjs");
   const outside = path.join(process.cwd(), "lib", "domain", "ingestion", "parseChild.mjs");
 
   afterEach(() => {
@@ -341,13 +341,13 @@ describe("resolveParseChildScript", () => {
     );
   });
 
-  it("rejects a script whose real path is outside scripts/recovery", () => {
+  it("rejects a script whose real path is outside scripts/ops/recovery", () => {
     setNodeEnv("test");
     process.env.PARSE_CHILD_SCRIPT = outside;
     expect(() => resolveParseChildScript()).toThrow(DocumentParseError);
   });
 
-  it("accepts a script that stays inside scripts/recovery", () => {
+  it("accepts a script that stays inside scripts/ops/recovery", () => {
     setNodeEnv("test");
     process.env.PARSE_CHILD_SCRIPT = hang;
     expect(resolveParseChildScript()).toBe(fs.realpathSync(hang));

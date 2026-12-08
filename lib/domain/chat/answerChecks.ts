@@ -1,5 +1,5 @@
 // Deterministic answer checks for the evaluation harness
-// (scripts/evaluate_runner.ts): groundedness, its optional judge parser, and
+// (scripts/eval/evaluate_runner.ts): groundedness, its optional judge parser, and
 // generation-leakage classification. Neither runs on the chat path.
 //
 // Merged from groundedness.ts and generationLeakage.ts. Each section keeps its
